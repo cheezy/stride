@@ -3007,6 +3007,275 @@ function Get-StrideRoute {
     return $route
 }
 
+# (D473) Rewrite a shell command so that Get-StrideRoute cannot lose its place in
+# it: one output line per simple command, one token per shell word, no quotes, no
+# heredoc bodies, no comments and no redirections. A command, process or complex
+# parameter substitution becomes the opaque token $_STRIDE_SUBST_, and the
+# commands INSIDE a command substitution are printed as lines of their own,
+# because the shell runs them too. Any other character a quoted span holds that
+# the scan would read as syntax becomes `_`.
+#
+# Returns '' when the command does not parse (an unterminated quote or
+# substitution), because text read in the wrong quote state must never decide
+# anything. The twin of stride-hook.sh's _stride_normal_command, rule for rule;
+# that function says why it exists. The runs taken here by IndexOfAny are only
+# for speed: a PowerShell call per character is slow on a large payload.
+function Get-StrideNormalCommand {
+    param([string]$CommandText)
+
+    $text = $CommandText
+    $n = $text.Length
+    # Frames: 'c' a command list, 'q' a double quote, 'p' ${...}, 'a' arithmetic.
+    # Own is the command frame whose word a character read here joins; Mute drops
+    # it instead (the inside of ${...} is not part of the word).
+    $st = @{ I = 0; Bad = $false
+             F = [System.Collections.Generic.List[object]]::new()
+             Out = [System.Collections.Generic.List[string]]::new()
+             Docs = [System.Collections.Generic.Queue[object]]::new() }
+
+    function Push-Frame([string]$Type, [string]$Close) {
+        $f = @{ T = $Type; K = $Close; Depth = 0 }
+        if ($Type -ceq 'c') {
+            $f.Own = $f; $f.Mute = $false; $f.Line = ''
+            $f.Word = [System.Text.StringBuilder]::new()
+            $f.Has = $false; $f.Redir = $false; $f.Drop = $false
+        } else {
+            $parent = $st.F[$st.F.Count - 1]
+            $f.Own = $parent.Own
+            $f.Mute = if ($Type -ceq 'q') { $parent.Mute } else { $true }
+        }
+        [void]$st.F.Add($f)
+    }
+    function Pop-Frame { $st.F.RemoveAt($st.F.Count - 1) }
+    function Get-At([int]$Index) {
+        if ($Index -lt $n) { return [string]$text[$Index] }
+        return ''
+    }
+    function Add-Text([string]$Value) {
+        $f = $st.F[$st.F.Count - 1]
+        if ($f.Mute) { return }
+        $f.Own.Has = $true
+        # A URL is short: past 4096 characters a word is payload.
+        $room = 4096 - $f.Own.Word.Length
+        if ($room -le 0) { return }
+        if ($Value.Length -gt $room) { $Value = $Value.Substring(0, $room) }
+        [void]$f.Own.Word.Append($Value)
+    }
+    function Add-Literal([string]$Value) {
+        if ($Value.Length -gt 4096) { $Value = $Value.Substring(0, 4096) }
+        Add-Text ($Value -creplace '[^A-Za-z0-9_/:?#.,%+=@~-]', '_')
+    }
+    function Close-Word($F) {
+        if (-not $F.Has) { return }
+        if ($F.Redir) { $F.Redir = $false }
+        else {
+            $w = if ($F.Word.Length) { $F.Word.ToString() } else { '_' }
+            $F.Line = if ($F.Line -ceq '') { $w } else { $F.Line + ' ' + $w }
+        }
+        [void]$F.Word.Clear(); $F.Has = $false
+    }
+    function Close-Line($F) {
+        Close-Word $F
+        $F.Redir = $false
+        if ($F.Line -cne '' -and -not $F.Drop) { [void]$st.Out.Add($F.Line) }
+        $F.Line = ''
+    }
+    # I is on the opening quote of a single-quoted or $-quoted string; leaves I
+    # on the closing one.
+    function Read-Single([bool]$Ansi) {
+        $f = $st.F[$st.F.Count - 1]
+        if (-not $f.Mute) { $f.Own.Has = $true }
+        $from = $st.I + 1
+        while ($true) {
+            $stops = if ($Ansi) { [char[]]"'\" } else { [char[]]"'" }
+            $at = if ($from -lt $n) { $text.IndexOfAny($stops, $from) } else { -1 }
+            if ($at -lt 0) { $st.Bad = $true; $st.I = $n; return }
+            if ($at -gt $from) { Add-Literal $text.Substring($from, $at - $from) }
+            if ($text[$at] -ceq [char]"'") { $st.I = $at; return }
+            Add-Literal '_'; $from = $at + 2
+        }
+    }
+    # I is on a '$'; leaves I on the last character it consumed.
+    function Read-Dollar([bool]$InDq) {
+        $c = Get-At ($st.I + 1)
+        if ($c -ceq '(') {
+            Add-Text '$_STRIDE_SUBST_'
+            if ((Get-At ($st.I + 2)) -ceq '(') { $st.I += 2; Push-Frame 'a' '' }
+            else { $st.I++; Push-Frame 'c' ')' }
+            return
+        }
+        if ($c -ceq '{') {
+            $m = [regex]::new('\G[A-Za-z0-9_]{1,256}\}').Match($text, $st.I + 2)
+            if ($m.Success) { Add-Text ('${' + $m.Value); $st.I += 1 + $m.Length; return }
+            Add-Text '$_STRIDE_SUBST_'; $st.I++; Push-Frame 'p' ''; return
+        }
+        if ($c -ceq "'" -and -not $InDq) { $st.I++; Read-Single $true; return }
+        if ($c -ceq '"' -and -not $InDq) {
+            $st.I++
+            $f = $st.F[$st.F.Count - 1]
+            if (-not $f.Mute) { $f.Own.Has = $true }
+            Push-Frame 'q' ''; return
+        }
+        Add-Text '$'
+    }
+    function Read-Tick {
+        $f = $st.F[$st.F.Count - 1]
+        if ($f.Own.K -ceq '`') {
+            if ($f.T -cne 'c') { $st.Bad = $true; return }
+            Close-Line $f; Pop-Frame; return
+        }
+        Add-Text '$_STRIDE_SUBST_'; Push-Frame 'c' '`'
+    }
+    # I is on the second '<' of a heredoc opener. The delimiter follows
+    # Get-StrideHeredocDelim; one it cannot derive makes the text unparsable.
+    function Read-HeredocOpener {
+        $dash = $false
+        if ((Get-At ($st.I + 1)) -ceq '-') { $dash = $true; $st.I++ }
+        while ((Get-At ($st.I + 1)) -cmatch '^[ \t]$') { $st.I++ }
+        $q = ''; $w = ''; $any = $false
+        while ($st.I + 1 -lt $n) {
+            $c = Get-At ($st.I + 1); $e = Get-At ($st.I + 2)
+            if ($q -ceq '' -and $c -cmatch '^[ \t\r\n;&|<>()]$') { break }
+            $any = $true
+            if ($c -ceq '\' -and $q -cne "'") {
+                if ($e -ceq '' -or $e -ceq "`n") { $st.Bad = $true; return }
+                if ($q -ceq 'a' -and "'`"\".IndexOf($e) -lt 0) { $st.Bad = $true; return }
+                if ($q -ceq '"' -and '$`"\'.IndexOf($e) -lt 0) { $w += $c }
+                else { $st.I++; $w += $e }
+            }
+            elseif ($q -cne '') { if ($c -ceq $(if ($q -ceq 'a') { "'" } else { $q })) { $q = '' } else { $w += $c } }
+            elseif ($c -ceq '$' -and ($e -ceq "'" -or $e -ceq '"')) { $st.I++; $q = $(if ($e -ceq '"') { $e } else { 'a' }) }
+            elseif ($c -ceq "'" -or $c -ceq '"') { $q = $c }
+            else { $w += $c }
+            $st.I++
+        }
+        if (-not $any -or $q -cne '') { $st.Bad = $true; return }
+        $st.Docs.Enqueue(@{ Delim = $w; Dash = $dash })
+    }
+    # I is on a newline: skip the bodies of every heredoc opened before it.
+    function Skip-HeredocBodies {
+        while ($st.Docs.Count) {
+            $doc = $st.Docs.Dequeue()
+            while ($st.I + 1 -lt $n) {
+                $from = $st.I + 1
+                $end = $text.IndexOf([char]10, $from)
+                if ($end -lt 0) { $end = $n }
+                $line = $text.Substring($from, $end - $from)
+                if ($doc.Dash) { $line = $line.TrimStart([char]9) }
+                if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+                $st.I = $end
+                if ($line -ceq $doc.Delim) { break }
+            }
+        }
+    }
+    # I is on a '<' or '>' in a command frame.
+    function Read-Redirect([string]$Op) {
+        $f = $st.F[$st.F.Count - 1]
+        if ($f.Word.ToString() -cmatch '\A[0-9]+\z') { [void]$f.Word.Clear(); $f.Has = $false }
+        $two = Get-At ($st.I + 1)
+        if ($two -ceq '(' -and -not $f.Has) {
+            Add-Text '$_STRIDE_SUBST_'; $st.I++; Push-Frame 'c' ')'; return
+        }
+        Close-Word $f
+        if ($Op -ceq '<' -and $two -ceq '<') {
+            if ((Get-At ($st.I + 2)) -ceq '<') { $st.I += 2; $f.Redir = $true; return }
+            $st.I++; Read-HeredocOpener; return
+        }
+        $f.Redir = $true
+        if ($two -ceq '>' -or $two -ceq '|' -or $two -ceq '&') { $st.I++ }
+    }
+
+    $plain = [regex]::new('\G[A-Za-z0-9_/:?.,%+=@~{}!-][A-Za-z0-9_/:?#.,%+=@~{}!-]*')
+    Push-Frame 'c' ''
+    for ($st.I = 0; $st.I -lt $n -and -not $st.Bad; $st.I++) {
+        $c = [string]$text[$st.I]
+        $f = $st.F[$st.F.Count - 1]
+        if ($f.T -ceq 'q') {
+            if ($c -ceq '"') { Pop-Frame }
+            elseif ($c -ceq '\') {
+                $st.I++
+                $e = Get-At $st.I
+                if ($e -cne '' -and $e -cne "`n") { Add-Literal $e }
+            }
+            elseif ($c -ceq '$') { Read-Dollar $true }
+            elseif ($c -ceq '`') { Read-Tick }
+            else {
+                $end = $text.IndexOfAny([char[]]'"\$`', $st.I)
+                if ($end -lt 0) { $end = $n }
+                Add-Literal $text.Substring($st.I, $end - $st.I)
+                $st.I = $end - 1
+            }
+            continue
+        }
+        if ($f.T -ceq 'p' -or $f.T -ceq 'a') {
+            if ($c -ceq '\') { $st.I++ }
+            elseif ($c -ceq '"') { Push-Frame 'q' '' }
+            elseif ($c -ceq '$') { Read-Dollar $false }
+            elseif ($c -ceq '`') { Read-Tick }
+            elseif ($c -ceq "'" -and $f.T -ceq 'p' -and $st.F[$st.F.Count - 2].T -cne 'q') { Read-Single $false }
+            elseif ($f.T -ceq 'p' -and $c -ceq '}') { Pop-Frame }
+            elseif ($f.T -ceq 'a' -and $c -ceq '(') { $f.Depth++ }
+            elseif ($f.T -ceq 'a' -and $c -ceq ')') {
+                if ($f.Depth -gt 0) { $f.Depth-- }
+                elseif ((Get-At ($st.I + 1)) -ceq ')') { $st.I++; Pop-Frame }
+                else { $st.Bad = $true }                    # $( (a) ), not arithmetic
+            }
+            continue
+        }
+        if ($c -ceq '\') {
+            $st.I++
+            $e = Get-At $st.I
+            if ($e -cne '' -and $e -cne "`n") { Add-Literal $e }
+        }
+        elseif ($c -ceq ' ' -or $c -ceq "`t" -or $c -ceq "`r") { Close-Word $f }
+        elseif ($c -ceq "`n") { Close-Line $f; Skip-HeredocBodies }
+        elseif ($c -ceq '#' -and -not $f.Has) {
+            $stops = if ($f.K -ceq '`') { [char[]]"`n``" } else { [char[]]"`n" }
+            $end = $text.IndexOfAny($stops, $st.I)
+            $st.I = if ($end -lt 0) { $n - 1 } else { $end - 1 }
+        }
+        elseif ($c -ceq "'") { Read-Single $false }
+        elseif ($c -ceq '"') { $f.Has = $true; Push-Frame 'q' '' }
+        elseif ($c -ceq '$') { Read-Dollar $false }
+        elseif ($c -ceq '`') { Read-Tick }
+        elseif ($c -ceq '<' -or $c -ceq '>') { Read-Redirect $c }
+        elseif ($c -ceq '&' -and (Get-At ($st.I + 1)) -ceq '>') { Close-Word $f; $st.I++; Read-Redirect '>' }
+        elseif ($c -ceq ';' -or $c -ceq '&' -or $c -ceq '|') { Close-Line $f }
+        elseif ($c -ceq '(') {
+            if (-not $f.Has -and $f.Line -ceq '' -and (Get-At ($st.I + 1)) -ceq '(') { $st.I++; Push-Frame 'a' '' }
+            elseif ($f.Word.ToString() -cmatch '=\z') {     # array=(words)
+                Push-Frame 'c' ')'
+                $st.F[$st.F.Count - 1].Drop = $true
+            }
+            else { Close-Line $f; Push-Frame 'c' ')' }
+        }
+        elseif ($c -ceq ')') { Close-Line $f; if ($f.K -ceq ')') { Pop-Frame } }
+        else {
+            $m = $plain.Match($text, $st.I)
+            if ($m.Success) { Add-Text $m.Value; $st.I += $m.Length - 1 }
+            elseif ($c -ceq '#') { Add-Text '#' }
+            else { Add-Text '_' }
+        }
+    }
+    if ($st.Bad -or $st.F.Count -ne 1) { return '' }
+    Close-Line $st.F[0]
+    return ($st.Out -join "`n")
+}
+
+# (D473) The endpoint of a lifecycle call the shell WOULD issue but
+# Get-StrideRoute cannot route, or ''. The caller refuses such a command before
+# it is sent. The rules are the router's own, applied to the normalised text, so
+# a quoted payload, a heredoc body, an echo or a grep is no more a lifecycle call
+# here than it is there. This can refuse a command; it can never run a section
+# or pick a task id.
+function Get-StrideUnroutedLifecycle {
+    param([string]$CommandText)
+    if (-not $CommandText -or $CommandText -cnotlike '*/api/tasks/*') { return '' }
+    if ($CommandText -cnotmatch 'curl|wget') { return '' }
+    if ($CommandText -cnotmatch 'complete|mark_reviewed|claim') { return '' }
+    return (Get-StrideRoute -Phase '' -CommandText (Get-StrideNormalCommand $CommandText)).Endpoint
+}
+
 # Exit early if no phase argument
 if (-not $Phase) { exit 0 }
 
@@ -3530,6 +3799,16 @@ function Get-StrideGuardEscapedGtBlanked {
     return ''
 }
 
+# Refuse the pending Bash call with a STATIC message: the block decision on
+# stdout, the same text on stderr, exit 2.
+function Deny-StrideCommand {
+    param([string]$Message)
+    $payload = [ordered]@{ decision = 'block'; reason = $Message }
+    Write-Output ($payload | ConvertTo-Json -Compress)
+    [Console]::Error.WriteLine("stride-hook: $Message")
+    exit 2
+}
+
 if ($Phase -eq 'pre') {
     $guardKind = Get-StrideUnsafeCurlKind $Command
     if ($guardKind) {
@@ -3549,10 +3828,7 @@ if ($Phase -eq 'pre') {
         } else {
             $guardMsg = 'Refused: this Stride API curl pipes into a transformer (jq, head, awk, grep or sed), which alters or truncates what the Stride hook reads from stdout. The hook needs the response verbatim to capture your file diff and refresh the env cache, so the diff is dropped silently and the task completes with an empty changed_files and no error. tee is the one blessed pipe, because it passes stdout through unchanged. Use: curl ... | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
         }
-        $payload = [ordered]@{ decision = 'block'; reason = $guardMsg }
-        Write-Output ($payload | ConvertTo-Json -Compress)
-        [Console]::Error.WriteLine("stride-hook: $guardMsg")
-        exit 2
+        Deny-StrideCommand $guardMsg
     }
 }
 
@@ -3569,6 +3845,14 @@ if ($Phase -eq 'pre') {
 
 $StrideRoute = Get-StrideRoute -Phase $Phase -CommandText $Command
 $HookName = $StrideRoute.HookName
+
+# (D473) A lifecycle call the router could not read is refused here, before it is
+# sent: letting it through skips its sections and loses its diff with no error.
+# Windows PowerShell 5.1 escapes the message's '<' and '>' in the JSON; see the
+# note in the guard above.
+if ($Phase -eq 'pre' -and -not $StrideRoute.Endpoint -and (Get-StrideUnroutedLifecycle $Command)) {
+    Deny-StrideCommand 'Refused: this command sends a Stride lifecycle call (claim, complete or mark_reviewed) in a form the Stride hook cannot route, so its hook sections would be skipped and its changed_files diff lost with no error. Nothing was sent. The usual causes are a command substitution in the URL, a substitution or a multi-line payload before the URL, quotes inside an earlier substitution, and an apostrophe in a comment. Put the URL before the payload, as a literal or as a quoted variable base followed by the literal path, keep the payload in a file, and read any other value from a helper script in its own unquoted assignment first. Use: T=$(/path/to/token.sh); curl -sS -X PATCH "$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim" -H "Authorization: Bearer $T" -H ''Content-Type: application/json'' -d @payload.json | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
+}
 
 # Not a Stride API call — exit cleanly
 if (-not $HookName) { exit 0 }

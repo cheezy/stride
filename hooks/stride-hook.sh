@@ -1438,12 +1438,24 @@ record_diff_upload_state() {
 # entirely. Everything it cannot parse routes NOWHERE: running the wrong section
 # runs real git state changes, running none only misses a gate.
 #
-# ACCEPTED MISSES — forms that DO issue a lifecycle request but route nowhere.
-# All fail closed, none is reachable from payload or diff text, and each is a
-# decision rather than an oversight:
-#   * a lifecycle call made by anything but curl/wget — `bash -c 'curl …'`,
-#     `echo $URL | xargs curl`, python/requests;
-#   * a URL assembled by command substitution, e.g. "$(echo $U)/api/tasks/1/complete";
+# REFUSED INSTEAD (D473) — forms this scan cannot route but the PreToolUse guard
+# recognises and refuses, so a lifecycle request in one of them is never sent
+# with its sections silently skipped (stride_unrouted_lifecycle, below):
+#   * a URL assembled by command substitution, e.g. "$(echo $U)/api/tasks/1/complete",
+#     or any other `$(`, or a multi-line quoted payload, before the curl's URL;
+#   * a curl after a quoted command substitution or an apostrophe in a comment,
+#     either of which can leave this scan in the wrong quote state;
+#   * an arithmetic left shift on a line BEFORE the call, `V=$((1<<3))`: the
+#     heredoc walk reads `<<` outside quotes as an opener and swallows to the
+#     matching word. (On the SAME line it is harmless — opener lines are kept.)
+#
+# ACCEPTED MISSES — forms that DO issue a lifecycle request but route nowhere
+# and are not refused either. None is reachable from payload or diff text, and
+# each is a decision rather than an oversight:
+#   * a lifecycle call made by anything but curl/wget — `bash -c 'curl …'`, a
+#     curl inside a script file, `echo $URL | xargs curl`, python/requests;
+#   * a URL whose /api/tasks/<id>/<action> path is not spelled out in one word
+#     or one variable, e.g. B="$U/api/tasks" then "$B/1/complete";
 #   * a URL variable ASSIGNED TWICE in one command — which branch bash took is
 #     not knowable here, and guessing decides both the section and the task the
 #     changed_files diff is PUT to, so resolution is declined outright;
@@ -1451,9 +1463,12 @@ record_diff_upload_state() {
 #     one placed immediately before the URL swallows it. Keying the option table
 #     off the client would double the surface that must stay byte-identical
 #     between this file and the .ps1 mirror;
-#   * an arithmetic left shift on a line BEFORE the call, `V=$((1<<3))`: the
-#     heredoc walk reads `<<` outside quotes as an opener and swallows to the
-#     matching word. (On the SAME line it is harmless — opener lines are kept.)
+#   * a URL variable assigned through a builtin (`export U=…`, `declare U=…`) in
+#     a command of its own, because only a bare assignment is recorded;
+#   * curl's `--json` without `-X`, which the method rule does not read as a
+#     body, so the call looks like a GET;
+#   * a `$(curl …)` in an unquoted heredoc body, which bash runs: heredoc bodies
+#     are payload text here, and reading them as commands is what D220 removed.
 
 # Advance $_SR_Q ("" | sq | dq) across the quote characters of $1. With a second
 # argument, stop as soon as the state returns to "" and leave the unconsumed
@@ -1982,6 +1997,226 @@ stride_route_command() {
     post:complete)      STRIDE_ROUTE_HOOK=before_review ;;
     pre:complete)       STRIDE_ROUTE_HOOK=after_doing ;;
   esac
+  return 0
+}
+
+# (D473) Rewrite a shell command so that _stride_scan_stream cannot lose its
+# place in it: one output line per simple command, one token per shell word, no
+# quotes, no heredoc bodies, no comments and no redirections. A command, process
+# or complex parameter substitution becomes the opaque token $_STRIDE_SUBST_, and
+# the commands INSIDE a command substitution are printed as lines of their own,
+# because the shell runs them too. Any other character a quoted span holds that
+# the scan would read as syntax (a space, a semicolon, a brace) becomes `_`.
+#
+# D471 is why this exists. Its runner wrote the URL as
+# "$(/path/url.sh)/api/tasks/9137/complete": the scan treats a `$(` as the start
+# of a new command, so it forgot the curl before reaching the URL, no section
+# ran, and the completion landed with no gate and no diff.
+#
+# Reads the command on stdin. Prints NOTHING when the command does not parse (an
+# unterminated quote or substitution), because text read in the wrong quote
+# state must never decide anything. stride-hook.ps1's Get-StrideNormalCommand is
+# its twin, rule for rule.
+#
+# awk, character by character in the C locale: the pure-bash quote walk costs
+# seconds on a quote-dense command. The text is cut into 512-byte chunks first,
+# because a substr() on the whole string is linear in its length.
+_stride_normal_command() {
+  LC_ALL=C awk '
+    function ch(i) { return (i > n) ? "" : substr(C[int((i - 1) / 512)], (i - 1) % 512 + 1, 1) }
+    # Frames: "c" a command list, "q" a double quote, "p" ${...}, "a" arithmetic.
+    # OWN[d] is the command frame whose word a character read in frame d joins;
+    # MUTE[d] drops it instead (the inside of ${...} is not part of the word).
+    function push(t, close_by) {
+      d++; T[d] = t; K[d] = close_by
+      if (t == "c") {
+        OWN[d] = d; MUTE[d] = 0; L[d] = ""; W[d] = ""; N[d] = 0; H[d] = 0; R[d] = 0; DROP[d] = 0
+      } else {
+        OWN[d] = OWN[d - 1]; DEPTH[d] = 0
+        MUTE[d] = (t == "q") ? MUTE[d - 1] : 1
+      }
+    }
+    function add(text,   f) {
+      if (MUTE[d]) return
+      f = OWN[d]; H[f] = 1
+      # A URL is short: past 4096 characters a word is payload, and appending to
+      # it one character at a time would be quadratic.
+      if (N[f] < 4096) { W[f] = W[f] text; N[f] += length(text) }
+    }
+    function lit(c) { add(c ~ /[A-Za-z0-9_\/:?#.,%+=@~-]/ ? c : "_") }
+    function endword(f) {
+      if (!H[f]) return
+      if (R[f]) R[f] = 0
+      else L[f] = L[f] (L[f] == "" ? "" : " ") (W[f] == "" ? "_" : W[f])
+      W[f] = ""; N[f] = 0; H[f] = 0
+    }
+    function endline(f) {
+      endword(f); R[f] = 0
+      if (L[f] != "" && !DROP[f]) OUT[++nout] = L[f]
+      L[f] = ""
+    }
+    # i is on the opening quote of a single-quoted or $-quoted string.
+    function single(ansi,   c) {
+      if (!MUTE[d]) H[OWN[d]] = 1
+      for (i++; i <= n; i++) {
+        c = ch(i)
+        if (c == "\047") return
+        if (ansi && c == "\\") { i++; lit("_"); continue }
+        lit(c)
+      }
+      bad = 1
+    }
+    # i is on a "$"; leaves i on the last character it consumed.
+    function dollar(in_dq,   c, j, name) {
+      c = ch(i + 1)
+      if (c == "(") {
+        add("$_STRIDE_SUBST_")
+        if (ch(i + 2) == "(") { i += 2; push("a", "") } else { i++; push("c", ")") }
+        return
+      }
+      if (c == "{") {
+        name = ""
+        for (j = i + 2; ch(j) ~ /[A-Za-z0-9_]/ && length(name) < 256; j++) name = name ch(j)
+        if (name != "" && ch(j) == "}") { add("${" name "}"); i = j; return }
+        add("$_STRIDE_SUBST_"); i++; push("p", ""); return
+      }
+      if (c == "\047" && !in_dq) { i++; single(1); return }
+      if (c == "\"" && !in_dq) { i++; if (!MUTE[d]) H[OWN[d]] = 1; push("q", ""); return }
+      add("$")
+    }
+    function tick() {
+      if (K[OWN[d]] == "`") {
+        if (T[d] != "c") { bad = 1; return }
+        endline(d); d--; return
+      }
+      add("$_STRIDE_SUBST_"); push("c", "`")
+    }
+    # i is on the second "<" of a heredoc opener. The delimiter follows
+    # _stride_hd_delim; one it cannot derive makes the whole text unparsable.
+    function heredoc(   c, e, q, w, any, dash) {
+      if (ch(i + 1) == "-") { dash = 1; i++ }
+      while (ch(i + 1) == " " || ch(i + 1) == "\t") i++
+      for (; i < n; i++) {
+        c = ch(i + 1); e = ch(i + 2)
+        if (q == "" && c ~ /[ \t\r\n;&|<>()]/) break
+        any = 1
+        if (c == "\\" && q != "\047") {
+          if (e == "" || e == "\n") { bad = 1; return }
+          if (q == "a" && !index("\047\"\\", e)) { bad = 1; return }
+          if (q == "\"" && !index("$`\"\\", e)) { w = w c; continue }
+          i++; w = w e; continue
+        }
+        if (q != "") { if (c == (q == "a" ? "\047" : q)) q = ""; else w = w c; continue }
+        if (c == "$" && (e == "\047" || e == "\"")) { i++; q = (e == "\"") ? e : "a"; continue }
+        if (c == "\047" || c == "\"") q = c; else w = w c
+      }
+      if (!any || q != "") { bad = 1; return }
+      HD[++hdn] = w; HDASH[hdn] = dash
+    }
+    # i is on a newline: skip the bodies of every heredoc opened before it.
+    function bodies(   line, c) {
+      for (; hd < hdn; hd++) {
+        while (i < n) {
+          line = ""
+          for (i++; i <= n; i++) {
+            c = ch(i)
+            if (c == "\n") break
+            if (c == "\t" && line == "" && HDASH[hd + 1]) continue
+            if (length(line) <= length(HD[hd + 1]) + 1) line = line c
+          }
+          sub(/\r$/, "", line)
+          if (line == HD[hd + 1]) break
+        }
+      }
+    }
+    # i is on a "<" or ">" in a command frame.
+    function redirect(c,   two) {
+      if (W[d] ~ /^[0-9]+$/) { W[d] = ""; N[d] = 0; H[d] = 0 }
+      two = ch(i + 1)
+      if (two == "(" && !H[d]) { add("$_STRIDE_SUBST_"); i++; push("c", ")"); return }
+      endword(d)
+      if (c == "<" && two == "<") {
+        if (ch(i + 2) == "<") { i += 2; R[d] = 1; return }
+        i++; heredoc(); return
+      }
+      R[d] = 1
+      if (two == ">" || two == "|" || two == "&") i++
+    }
+    BEGIN { RS = "\001"; s = "" }
+    { s = s $0 }
+    END {
+      n = length(s)
+      for (i = 0; i * 512 < n; i++) C[i] = substr(s, i * 512 + 1, 512)
+      d = -1; nout = 0; bad = 0; hd = 0; hdn = 0
+      push("c", "")
+      for (i = 1; i <= n && !bad; i++) {
+        c = ch(i); t = T[d]
+        if (t == "q") {
+          if (c == "\"") d--
+          else if (c == "\\") { i++; if (i <= n && ch(i) != "\n") lit(ch(i)) }
+          else if (c == "$") dollar(1)
+          else if (c == "`") tick()
+          else lit(c)
+          continue
+        }
+        if (t == "p" || t == "a") {
+          if (c == "\\") i++
+          else if (c == "\"") push("q", "")
+          else if (c == "$") dollar(0)
+          else if (c == "`") tick()
+          else if (c == "\047" && t == "p" && T[d - 1] != "q") single(0)
+          else if (t == "p" && c == "}") d--
+          else if (t == "a" && c == "(") DEPTH[d]++
+          else if (t == "a" && c == ")") {
+            if (DEPTH[d] > 0) DEPTH[d]--
+            else if (ch(i + 1) == ")") { i++; d-- }
+            else bad = 1                        # $( (a) ), not arithmetic
+          }
+          continue
+        }
+        if (c == "\\") { i++; if (i <= n && ch(i) != "\n") lit(ch(i)) }
+        else if (c == " " || c == "\t" || c == "\r") endword(d)
+        else if (c == "\n") { endline(d); bodies() }
+        else if (c == "#" && !H[d]) {
+          while (i < n && ch(i + 1) != "\n" && !(K[d] == "`" && ch(i + 1) == "`")) i++
+        }
+        else if (c == "\047") single(0)
+        else if (c == "\"") { H[d] = 1; push("q", "") }
+        else if (c == "$") dollar(0)
+        else if (c == "`") tick()
+        else if (c == "<" || c == ">") redirect(c)
+        else if (c == "&" && ch(i + 1) == ">") { endword(d); i++; redirect(">") }
+        else if (c == ";" || c == "&" || c == "|") endline(d)
+        else if (c == "(") {
+          if (!H[d] && L[d] == "" && ch(i + 1) == "(") { i++; push("a", "") }
+          else if (W[d] ~ /=$/) { push("c", ")"); DROP[d] = 1 }   # array=(words)
+          else { endline(d); push("c", ")") }
+        }
+        else if (c == ")") { endline(d); if (K[d] == ")") d-- }
+        else add(c ~ /[A-Za-z0-9_\/:?#.,%+=@~{}!-]/ ? c : "_")
+      }
+      if (bad || d != 0) exit
+      endline(0)
+      for (i = 1; i <= nout; i++) print OUT[i]
+    }
+  ' 2>/dev/null || true
+}
+
+# (D473) Print the endpoint of a lifecycle call the shell WOULD issue from $1 but
+# stride_route_command cannot route; print nothing otherwise. The caller refuses
+# such a command before it is sent, because a completion that is sent but not
+# routed skips after_doing and drops its diff with no error.
+#
+# The rules are the router's own: the normalised text goes through the same
+# _stride_scan_stream, so a quoted payload, a heredoc body, an echo or a grep is
+# no more a lifecycle call here than it is there. Only the lexing differs. This
+# can refuse a command; it can never run a section or pick a task id.
+stride_unrouted_lifecycle() {
+  case "$1" in */api/tasks/*) : ;; *) return 0 ;; esac
+  case "$1" in *curl*|*wget*) : ;; *) return 0 ;; esac
+  case "$1" in *complete*|*mark_reviewed*|*claim*) : ;; *) return 0 ;; esac
+  _ul_hit=$(printf '%s' "$1" | _stride_normal_command | _stride_scan_stream)
+  printf '%s' "${_ul_hit%%:*}"
   return 0
 }
 
@@ -6285,6 +6520,22 @@ _stride_guard_blank_escaped_gt() {
   return 1
 }
 
+# Refuse the pending Bash call with $1, a STATIC message: the block decision on
+# stdout, the same text on stderr, exit 2.
+stride_guard_refuse() {
+  # The reason is a static string chosen by the caller, so no caller-controlled
+  # data is interpolated -- but "static" is not the same as "needs no escaping":
+  # every message quotes the tee path, so the value carries literal double quotes
+  # that would close the JSON string early. Escaping them here is what keeps the
+  # no-jq path emitting the same valid, compact object the jq path does.
+  if [ "$HAS_JQ" != "true" ] \
+    || ! printf '%s' "$1" | jq -Rsc '{decision:"block",reason:.}' 2>/dev/null; then
+    printf '{"decision":"block","reason":"%s"}\n' "${1//\"/\\\"}"
+  fi
+  printf 'stride-hook: %s\n' "$1" >&2
+  exit 2
+}
+
 if [ "$PHASE" = "pre" ]; then
   STRIDE_GUARD_KIND=$(stride_guard_unsafe_reason "$COMMAND" || true)
   if [ -n "$STRIDE_GUARD_KIND" ]; then
@@ -6297,20 +6548,7 @@ if [ "$PHASE" = "pre" ]; then
     else
       STRIDE_GUARD_MSG="Refused: this Stride API curl pipes into a transformer (jq, head, awk, grep or sed), which alters or truncates what the Stride hook reads from stdout. The hook needs the response verbatim to capture your file diff and refresh the env cache, so the diff is dropped silently and the task completes with an empty changed_files and no error. tee is the one blessed pipe, because it passes stdout through unchanged. Use: curl ... | tee \"\$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json\""
     fi
-    if [ "$HAS_JQ" = "true" ]; then
-      printf '%s' "$STRIDE_GUARD_MSG" | jq -Rsc '{decision:"block",reason:.}' 2>/dev/null \
-        || printf '{"decision":"block","reason":"%s"}\n' "$STRIDE_GUARD_MSG"
-    else
-      # Hand-rolled JSON. The reason is a static string chosen above, so no
-      # caller-controlled data is interpolated -- but "static" is not the same
-      # as "needs no escaping": both messages quote the tee path, so the value
-      # carries literal double quotes that would close the JSON string early.
-      # Escaping them here is what keeps the no-jq path emitting the same valid,
-      # compact object the jq path does.
-      printf '{"decision":"block","reason":"%s"}\n' "${STRIDE_GUARD_MSG//\"/\\\"}"
-    fi
-    printf 'stride-hook: %s\n' "$STRIDE_GUARD_MSG" >&2
-    exit 2
+    stride_guard_refuse "$STRIDE_GUARD_MSG"
   fi
 fi
 
@@ -6333,6 +6571,13 @@ HOOK_NAME="$STRIDE_ROUTE_HOOK"
 # (W1453) Set when an after_goal entry is routed; defers the after_review
 # env-cache cleanup so the agent can still read GOAL_* for the follow-up PATCH.
 AFTER_GOAL_ROUTED=false
+
+# (D473) A lifecycle call the router could not read is refused here, before it is
+# sent: letting it through skips its sections and loses its diff with no error.
+if [ "$PHASE" = "pre" ] && [ -z "$STRIDE_ROUTE_ENDPOINT" ] \
+  && [ -n "$(stride_unrouted_lifecycle "$COMMAND")" ]; then
+  stride_guard_refuse "Refused: this command sends a Stride lifecycle call (claim, complete or mark_reviewed) in a form the Stride hook cannot route, so its hook sections would be skipped and its changed_files diff lost with no error. Nothing was sent. The usual causes are a command substitution in the URL, a substitution or a multi-line payload before the URL, quotes inside an earlier substitution, and an apostrophe in a comment. Put the URL before the payload, as a literal or as a quoted variable base followed by the literal path, keep the payload in a file, and read any other value from a helper script in its own unquoted assignment first. Use: T=\$(/path/to/token.sh); curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim\" -H \"Authorization: Bearer \$T\" -H 'Content-Type: application/json' -d @payload.json | tee \"\$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json\""
+fi
 
 # Not a Stride API call — exit cleanly
 if [ -z "$HOOK_NAME" ]; then

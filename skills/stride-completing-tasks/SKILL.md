@@ -239,6 +239,11 @@ with **no error**. Four rules, always:
      | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"
    ```
 
+**Write the URL so the hook can route it (D473):** literal, or a `"$VAR"` base
+plus the literal path, before the payload. A `$(…)` in or before the URL hides
+the call from the hook, so the guard refuses it and nothing is sent. Put such a
+value in its own unquoted assignment first.
+
 **Capture the response (D118).** The `tee` above writes the full response to
 `$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json` and passes it through to
 stdout; outside the orchestrator, `mkdir -p "$CLAUDE_PROJECT_DIR/.stride"` first.

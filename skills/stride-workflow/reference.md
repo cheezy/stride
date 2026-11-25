@@ -97,6 +97,7 @@ STEP 2: Claim
   [Other]       Execute before_doing manually, then POST claim
   Curl rule (every claim and complete curl): pipe only into tee -- -o, > /dev/null,
     or any transformer pipe silently empties changed_files / marks the base unproven
+    URL: literal, or "$VAR" plus the literal path; a $(...) in or before it is refused (D473)
   Claim failed (Backlog / already claimed / blocked)? --> terminal STOP: report it and
     end the turn; NEVER build a task whose claim did not succeed
   |

@@ -406,6 +406,11 @@ always:
      | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"
    ```
 
+**Write the URL so the hook can route it (D473):** literal, or a `"$VAR"` base
+plus the literal path, before the payload. A `$(…)` in or before the URL hides
+the call from the hook, so the guard refuses it and nothing is sent. Put such a
+value in its own unquoted assignment first.
+
 **Capture the response (D118/W1609).** The `tee` above lets the PostToolUse hook
 read an untruncated copy when the harness truncates the claim stdout. The claim
 response drives the env-cache refresh (`TASK_ID`, `TASK_IDENTIFIER`,

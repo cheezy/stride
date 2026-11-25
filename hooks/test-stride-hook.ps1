@@ -9551,7 +9551,7 @@ foreach ($f in $g29Ast.FindAll({ param($n) $n -is [System.Management.Automation.
 # the entry points and pull in any hook function a seeded body names, to a
 # fixpoint.
 $g29Seed = @('Get-StrideRoute', 'Get-TaskIdFromCommand', 'Get-StrideHeredocDelim',
-             'Remove-StrideHeredocBodies')
+             'Remove-StrideHeredocBodies', 'Get-StrideUnroutedLifecycle', 'Get-StrideNormalCommand')
 $g29Want = New-Object System.Collections.Generic.HashSet[string]
 foreach ($n in $g29Seed) { $null = $g29Want.Add($n) }
 $g29Grew = $true
@@ -9588,6 +9588,49 @@ if ($g29Missing.Count -gt 0) {
 } else {
     Write-Host "  PASS: 29-harness: $($g29Found.Count) routing functions extracted from the real hook (closure of $($g29Seed.Count) entry points)" -ForegroundColor Green
     $script:PASS++
+
+    # 29f/29g (D473): the same rows as the bash suite's 22f and 22g.
+    $g29Lf = "`n"
+    $g29Norm = ''
+    foreach ($g29Cmd in @(
+        'curl "$(/u.sh)/api/tasks/1/complete" -H "A: b;c"',
+        'curl `cat u`/x',
+        'U="${A:-"$(b c)"}/x" curl "${U}/$V"',
+        'a=$((1+(2*3))) b $(( x )) c',
+        ('a # it''s "x' + $g29Lf + 'b'),
+        'a > f 2>&1 b &> g; c <<< "d e" < <(f g) h',
+        ('cat <<A <<-''B C'' | d' + $g29Lf + '$(no "' + $g29Lf + 'A' + $g29Lf + "`t`tB C" + $g29Lf + 'e'),
+        ('x "$(cat <<''E''' + $g29Lf + 'it''s ) "' + $g29Lf + 'E' + $g29Lf + ')" y'),
+        'a ''b c''\ d $''e\''f'' \$g "\$h" ''$i''',
+        'arr=(p $(q r)) s; (t && u) | v',
+        ('a \' + $g29Lf + '  b'),
+        ('cat <<$''x\''y'' <<$"z" <<"a\$\b"' + $g29Lf + '$x' + $g29Lf + 'x''y' + $g29Lf + '$z' + $g29Lf + 'z' + $g29Lf + 'a$b' + $g29Lf + 'a$\b' + $g29Lf + 'q'),
+        ('cat <<$''a\nb''' + $g29Lf + 'anb' + $g29Lf + 'q'),
+        'a "b',
+        'a $(b',
+        'a ''b')) {
+        $g29Text = Get-StrideNormalCommand $g29Cmd
+        if ($g29Text) { $g29Text += $g29Lf }
+        $g29Norm += $g29Text.Replace($g29Lf, '/') + '|'
+    }
+    Assert-Eq "29f: the normalised command text" `
+        '/u.sh/curl $_STRIDE_SUBST_/api/tasks/1/complete -H A:_b_c/|cat u/curl $_STRIDE_SUBST_/x/|b c/U=$_STRIDE_SUBST_/x curl ${U}/$V/|a=$_STRIDE_SUBST_ b $_STRIDE_SUBST_ c/|a/b/|a b/f g/c h/|cat/d/e/|cat/x $_STRIDE_SUBST_ y/|a b_c_d e_f _g _h _i/|q r/arr= s/t/u/v/|a b/|cat/q/|||||' `
+        $g29Norm
+
+    $g29Unrouted = ''
+    foreach ($g29Cmd in @(
+        'curl -X PATCH "$(u)/api/tasks/9/complete" -d @p',
+        'curl -X POST "$(u)/api/tasks/claim" -d @p',
+        'curl -X PATCH "$(u)/api/tasks/9/mark_reviewed"',
+        'curl "$(u)/api/tasks/9/complete"',
+        'curl -X PATCH "$(u)/api/tasks/9/completed" -d @p',
+        'echo "$(u)/api/tasks/9/complete" curl',
+        'bash -c "curl -X PATCH $(u)/api/tasks/9/complete"',
+        'curl -X PUT "$(u)/api/tasks/9/changed_files" -d "$(printf %s "curl -X PATCH https://h/api/tasks/9/complete")"')) {
+        $g29Unrouted += (Get-StrideUnroutedLifecycle $g29Cmd) + '|'
+    }
+    Assert-Eq "29g: which unrouted commands are lifecycle calls" `
+        'complete|claim|mark_reviewed||||||' $g29Unrouted
 
     # 29a: the routing table itself. Each row is a command and the endpoint it
     # must produce - the ps1 form of sh 22a. Get-StrideRoute returns an OBJECT,
@@ -11017,6 +11060,74 @@ Assert-Contains "33: the redirect refusal says stderr alone is fine" "2>&1" $r.S
 Assert-Contains "33: the redirect refusal carries a block decision on stdout" '"decision":"block"' $r.Stdout
 Assert-NotContains "33: the redirect refusal never echoes the token" "G33RSECRET" ($r.Stdout + $r.Stderr)
 Assert-NotContains "33: the redirect refusal never echoes the redirect target" "g33redirtarget" ($r.Stdout + $r.Stderr)
+
+# --- D473: a lifecycle call the router cannot read -------------------------
+# Mirrors the bash suite's D473 cases. D471's runner built its URL with a command
+# substitution, so the router saw no curl, no section ran and the diff was lost
+# while the task completed. The first case is D471's command, shape for shape.
+$g33N = 0
+foreach ($g33Cmd in @(
+    'curl -sS -A "curl/8.7.1" -X PATCH "$(/s/url.sh)/api/tasks/9137/complete?response_view=slim" -H "Authorization: Bearer $(/s/tok.sh)" -H ''Content-Type: application/json'' -d @/s/p.json | tee /p/.stride/.last-api-response.json',
+    'curl -X PATCH "`/s/url.sh`/api/tasks/1/complete" -d @p.json',
+    'curl -X PATCH "$STRIDE_API_URL/api/tasks/$(cat id)/complete" -d @p.json',
+    'curl -X PATCH -d "$(cat p.json)" https://h/api/tasks/1/complete',
+    'U="$(/s/url.sh)/api/tasks/1/complete"; curl -X PATCH "$U" -d @p.json',
+    'U=$(cat f | grep -oE ''[^* ]+''); curl -X PATCH "$U/api/tasks/1/complete" -d @p.json',
+    'R="$(curl -X PATCH https://h/api/tasks/1/complete -d @p.json)"',
+    "# do not let this one's quote hide it`ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json",
+    ("curl -sS \`n  -X PATCH \`n  " + '"$(/s/url.sh)/api/tasks/1/complete"' + " \`n  -d @p.json"),
+    'curl -X POST "$(/s/url.sh)/api/tasks/claim" -d @p.json',
+    'curl -X PATCH "$(/s/url.sh)/api/tasks/1/mark_reviewed"',
+    "curl -X PATCH -d '{`n  `"a`": 1`n}' \`n  https://h/api/tasks/1/complete",
+    ('V=$((1<<3))' + "`ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json"))) {
+    $g33N++
+    $r = Invoke-G33 $g33Cmd
+    Assert-Exit "33: unroutable lifecycle call $g33N is refused" 2 $r.ExitCode
+    Assert-Contains "33: unroutable lifecycle call $g33N says why" "cannot route" $r.Stderr
+}
+
+# The wording assertions read STDERR, for the reason given above the redirect ones.
+$r = Invoke-G33 'curl -X PATCH "$(/s/url.sh)/api/tasks/1/complete" -H "Authorization: Bearer stride_dev_G33USECRET" -d @p.json'
+Assert-Contains "33: the unroutable refusal says nothing was sent" "Nothing was sent" $r.Stderr
+Assert-Contains "33: the unroutable refusal gives the accepted URL form" "/api/tasks/<id>/complete?response_view=slim" $r.Stderr
+Assert-Contains "33: the unroutable refusal names the blessed capture path" "last-api-response" $r.Stderr
+Assert-Contains "33: the unroutable refusal carries a block decision on stdout" '"decision":"block"' $r.Stdout
+Assert-NotContains "33: the unroutable refusal never echoes the token" "G33USECRET" ($r.Stdout + $r.Stderr)
+Assert-NotContains "33: the unroutable refusal never echoes the command" "/s/url" ($r.Stdout + $r.Stderr)
+
+# The command the refusal tells the agent to use must itself route, or the
+# message sends every reader to a second refusal. Read from the message itself,
+# and run through the hook: a form it could not route would be refused.
+$g33Form = ($r.Stderr -split 'Use: ')[-1].Trim().Replace('<id>', '77')
+Assert-Contains "33: the refusal ends with a command to use" "/api/tasks/77/complete" $g33Form
+$r = Invoke-G33 $g33Form
+Assert-Exit "33: the form the refusal recommends is not refused" 0 $r.ExitCode
+
+# Text that only MENTIONS such a call is not one, and is left alone.
+$g33N = 0
+foreach ($g33Cmd in @(
+    'echo "curl -X PATCH $(u)/api/tasks/1/complete"',
+    'grep -n ''curl -X PATCH "$(u)/api/tasks/1/complete"'' notes.md',
+    'curl "$(u)/api/tasks/1/complete"',
+    'curl -X PUT "$(u)/api/tasks/1/changed_files" -d ''{"diff":"curl -X PATCH https://h/api/tasks/1/complete"}''',
+    'curl -X PUT "$(u)/api/tasks/1/changed_files" -d "$(printf %s ''curl -X PATCH https://h/api/tasks/1/complete'')"',
+    'curl -X PATCH "$(u)/api/tasks/1" -d "{\"n\":\"$(v)/api/tasks/1/complete\"}"',
+    ('git commit -m "$(cat <<''EOF''' + "`n" + 'curl -X PATCH "$(u)/api/tasks/1/complete" it''s text' + "`nEOF`n" + ')"'),
+    ('cat > n.md <<''EOF''' + "`n" + 'curl -X PATCH "$(u)/api/tasks/1/complete"' + "`nEOF"),
+    ('# curl -X PATCH "$(u)/api/tasks/1/complete"' + "`nls"),
+    'bash complete.sh # curl $(u)/api/tasks/1/complete',
+    'curl -X PATCH "$(u)/api/tasks/1/complete')) {
+    $g33N++
+    $r = Invoke-G33 $g33Cmd
+    Assert-Exit "33: lifecycle mention $g33N is not refused" 0 $r.ExitCode
+    Assert-Eq "33: lifecycle mention $g33N is silent" "" ($r.Stdout + $r.Stderr).Trim()
+}
+
+# Refusing belongs to PreToolUse alone: by the post phase the request was sent.
+$g33Payload = @{ tool_input = @{ command = 'curl -X PATCH "$(u)/api/tasks/1/complete" -d @p.json' } } | ConvertTo-Json -Compress
+$r = Invoke-HookScript -InputJson $g33Payload -Phase 'post' -ProjectDir $g33Proj
+Assert-Exit "33: an unroutable call is not refused in the post phase" 0 $r.ExitCode
+Assert-Eq "33: an unroutable call is silent in the post phase" "" ($r.Stdout + $r.Stderr).Trim()
 
 # ============================================================
 # Test Group 34: W2123 — loop state recorded on completion

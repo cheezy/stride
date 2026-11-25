@@ -7333,6 +7333,54 @@ ID_OUT=$(
 )
 assert_eq "22b: task ids come only from accepted request URLs" "7777|||" "$ID_OUT"
 
+# 22f (D473): the normaliser the unrouted-lifecycle refusal reads. One line per
+# simple command, one token per word; quotes, comments, redirections and heredoc
+# bodies are gone, and a substitution is an opaque token whose own commands are
+# printed as lines. The last four rows do not parse, so they print nothing.
+# stride-hook.ps1's suite pins the same rows (29f), so the twins cannot drift.
+NORM_OUT=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  n() { printf '%s' "$1" | _stride_normal_command | tr '\n' '/'; printf '|'; }
+  n 'curl "$(/u.sh)/api/tasks/1/complete" -H "A: b;c"'
+  n 'curl `cat u`/x'
+  n 'U="${A:-"$(b c)"}/x" curl "${U}/$V"'
+  n 'a=$((1+(2*3))) b $(( x )) c'
+  n $'a # it\'s "x\nb'
+  n 'a > f 2>&1 b &> g; c <<< "d e" < <(f g) h'
+  n $'cat <<A <<-\'B C\' | d\n$(no "\nA\n\t\tB C\ne'
+  n $'x "$(cat <<\'E\'\nit\'s ) "\nE\n)" y'
+  n $'a \'b c\'\\ d $\'e\\\'f\' \\$g "\\$h" \'$i\''
+  n 'arr=(p $(q r)) s; (t && u) | v'
+  n $'a \\\n  b'
+  n $'cat <<$\'x\\\'y\' <<$"z" <<"a\\$\\b"\n$x\nx\'y\n$z\nz\na$b\na$\\b\nq'
+  n $'cat <<$\'a\\nb\'\nanb\nq'
+  n 'a "b'
+  n 'a $(b'
+  n $'a \'b'
+)
+assert_eq "22f: the normalised command text" \
+  '/u.sh/curl $_STRIDE_SUBST_/api/tasks/1/complete -H A:_b_c/|cat u/curl $_STRIDE_SUBST_/x/|b c/U=$_STRIDE_SUBST_/x curl ${U}/$V/|a=$_STRIDE_SUBST_ b $_STRIDE_SUBST_ c/|a/b/|a b/f g/c h/|cat/d/e/|cat/x $_STRIDE_SUBST_ y/|a b_c_d e_f _g _h _i/|q r/arr= s/t/u/v/|a b/|cat/q/|||||' \
+  "$NORM_OUT"
+
+# 22g (D473): which unrouted text is a lifecycle call. The rules are the router's,
+# so what it calls a mention is still a mention here.
+UNROUTED_OUT=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  u() { stride_unrouted_lifecycle "$1"; printf '|'; }
+  u 'curl -X PATCH "$(u)/api/tasks/9/complete" -d @p'
+  u 'curl -X POST "$(u)/api/tasks/claim" -d @p'
+  u 'curl -X PATCH "$(u)/api/tasks/9/mark_reviewed"'
+  u 'curl "$(u)/api/tasks/9/complete"'
+  u 'curl -X PATCH "$(u)/api/tasks/9/completed" -d @p'
+  u 'echo "$(u)/api/tasks/9/complete" curl'
+  u 'bash -c "curl -X PATCH $(u)/api/tasks/9/complete"'
+  u 'curl -X PUT "$(u)/api/tasks/9/changed_files" -d "$(printf %s "curl -X PATCH https://h/api/tasks/9/complete")"'
+)
+assert_eq "22g: which unrouted commands are lifecycle calls" \
+  "complete|claim|mark_reviewed||||||" "$UNROUTED_OUT"
+
 # ============================================================
 # Test Group 23: D226 — per-task snapshot base isolation
 # ============================================================
@@ -11355,6 +11403,98 @@ else
   echo -e "  ${GREEN}PASS${RESET}: 32: the redirect refusal never echoes the command"
   PASS=$((PASS + 1))
 fi
+
+# --- D473: a lifecycle call the router cannot read -------------------------
+# D471's runner built its URL with a command substitution. The router saw no
+# curl, so after_doing and before_review never ran and the diff was lost while
+# the task completed. Such a call is now refused before it is sent. The first
+# case is D471's command, shape for shape.
+G32_N=0
+for G32_CMD in \
+  'curl -sS -A \"curl/8.7.1\" -X PATCH \"$(/s/url.sh)/api/tasks/9137/complete?response_view=slim\" -H \"Authorization: Bearer $(/s/tok.sh)\" -H '"'Content-Type: application/json'"' -d @/s/p.json | tee /p/.stride/.last-api-response.json' \
+  'curl -X PATCH \"`/s/url.sh`/api/tasks/1/complete\" -d @p.json' \
+  'curl -X PATCH \"$STRIDE_API_URL/api/tasks/$(cat id)/complete\" -d @p.json' \
+  'curl -X PATCH -d \"$(cat p.json)\" https://h/api/tasks/1/complete' \
+  'U=\"$(/s/url.sh)/api/tasks/1/complete\"; curl -X PATCH \"$U\" -d @p.json' \
+  'U=$(cat f | grep -oE '"'[^* ]+'"'); curl -X PATCH \"$U/api/tasks/1/complete\" -d @p.json' \
+  'R=\"$(curl -X PATCH https://h/api/tasks/1/complete -d @p.json)\"' \
+  '# do not let this one'"'"'s quote hide it\ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json' \
+  'curl -sS \\\n  -X PATCH \\\n  \"$(/s/url.sh)/api/tasks/1/complete\" \\\n  -d @p.json' \
+  'curl -X POST \"$(/s/url.sh)/api/tasks/claim\" -d @p.json' \
+  'curl -X PATCH \"$(/s/url.sh)/api/tasks/1/mark_reviewed\"' \
+  'curl -X PATCH -d '"'"'{\n  \"a\": 1\n}'"'"' \\\n  https://h/api/tasks/1/complete' \
+  'V=$((1<<3))\ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json'
+do
+  G32_N=$((G32_N + 1))
+  g32_run "$G32_CMD"
+  assert_exit "32: unroutable lifecycle call $G32_N is refused" 2 "$G32_RC"
+  assert_contains "32: unroutable lifecycle call $G32_N says why" "cannot route" "$G32_ERR"
+done
+
+g32_run 'curl -X PATCH \"$(/s/url.sh)/api/tasks/1/complete\" -H \"Authorization: Bearer stride_dev_G32USECRET\" -d @p.json'
+assert_contains "32: the unroutable refusal says nothing was sent" "Nothing was sent" "$G32_ERR"
+assert_contains "32: the unroutable refusal gives the accepted URL form" '/api/tasks/<id>/complete?response_view=slim' "$G32_ERR"
+assert_contains "32: the unroutable refusal names the blessed capture path" "last-api-response" "$G32_ERR"
+assert_contains "32: the unroutable refusal carries a block decision" '"decision":"block"' "$G32_OUT"
+if printf '%s%s' "$G32_OUT" "$G32_ERR" | grep -q 'G32USECRET\|/s/url'; then
+  echo -e "  ${RED}FAIL${RESET}: 32: the unroutable refusal echoed the command"
+  FAIL=$((FAIL + 1))
+else
+  echo -e "  ${GREEN}PASS${RESET}: 32: the unroutable refusal never echoes the command"
+  PASS=$((PASS + 1))
+fi
+
+# With no jq the block decision is hand-rolled, and must still be valid JSON.
+if command -v jq > /dev/null 2>&1; then
+  G32_OUT=$(printf '{"tool_input":{"command":"%s"}}' 'curl -X PATCH $(u)/api/tasks/1/complete -d @p.json' \
+    | (
+        # shellcheck disable=SC2329  # called by the hook, which inherits it
+        command() { [ "$2" = jq ] && return 1; builtin command "$@"; }
+        export -f command
+        CLAUDE_PROJECT_DIR="$G32_PROJ" bash "$HOOK_SCRIPT" pre 2>/dev/null
+      ))
+  assert_eq "32: the no-jq unroutable refusal is valid JSON" "block" \
+    "$(printf '%s' "$G32_OUT" | jq -r .decision 2>/dev/null)"
+fi
+
+# The command the refusal tells the agent to use must itself route, or the
+# message sends every reader to a second refusal. Read from the message itself.
+g32_run 'curl -X PATCH $(u)/api/tasks/1/complete -d @p.json'
+G32_FORM=${G32_ERR##*Use: }
+G32_ACCEPTED=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  stride_route_command pre "${G32_FORM/<id>/77}"
+  printf '%s/%s' "$STRIDE_ROUTE_HOOK" "$STRIDE_ROUTE_TASK_ID"
+)
+assert_eq "32: the form the refusal recommends routes" "after_doing/77" "$G32_ACCEPTED"
+
+# Text that only MENTIONS such a call is not one, and is left alone.
+G32_N=0
+for G32_CMD in \
+  'echo \"curl -X PATCH $(u)/api/tasks/1/complete\"' \
+  'grep -n '"'"'curl -X PATCH \"$(u)/api/tasks/1/complete\"'"'"' notes.md' \
+  'curl \"$(u)/api/tasks/1/complete\"' \
+  'curl -X PUT \"$(u)/api/tasks/1/changed_files\" -d '"'"'{\"diff\":\"curl -X PATCH https://h/api/tasks/1/complete\"}'"'" \
+  'curl -X PUT \"$(u)/api/tasks/1/changed_files\" -d \"$(printf %s '"'curl -X PATCH https://h/api/tasks/1/complete'"')\"' \
+  'curl -X PATCH \"$(u)/api/tasks/1\" -d \"{\\\"n\\\":\\\"$(v)/api/tasks/1/complete\\\"}\"' \
+  'git commit -m \"$(cat <<'"'EOF'"'\ncurl -X PATCH \"$(u)/api/tasks/1/complete\" it'"'"'s text\nEOF\n)\"' \
+  'cat > n.md <<'"'EOF'"'\ncurl -X PATCH \"$(u)/api/tasks/1/complete\"\nEOF' \
+  '# curl -X PATCH \"$(u)/api/tasks/1/complete\"\nls' \
+  'bash complete.sh # curl $(u)/api/tasks/1/complete' \
+  'curl -X PATCH \"$(u)/api/tasks/1/complete'
+do
+  G32_N=$((G32_N + 1))
+  g32_run "$G32_CMD"
+  assert_exit "32: lifecycle mention $G32_N is not refused" 0 "$G32_RC"
+  assert_eq "32: lifecycle mention $G32_N is silent" "" "$G32_OUT$G32_ERR"
+done
+
+# Refusing belongs to PreToolUse alone: by the post phase the request was sent.
+G32_OUT=$(printf '{"tool_input":{"command":"%s"}}' 'curl -X PATCH \"$(u)/api/tasks/1/complete\" -d @p.json' \
+  | CLAUDE_PROJECT_DIR="$G32_PROJ" bash "$HOOK_SCRIPT" post 2>&1)
+assert_exit "32: an unroutable call is not refused in the post phase" 0 "$?"
+assert_eq "32: an unroutable call is silent in the post phase" "" "$G32_OUT"
 
 
 # ============================================================

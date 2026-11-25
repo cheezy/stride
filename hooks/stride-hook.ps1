@@ -2741,7 +2741,7 @@ function Remove-StrideHeredocBodies {
 # A fresh shell segment: new command position, no client, no URL yet.
 function New-StrideSegment {
     return @{ Pos = $true; Client = ''; Method = ''; Implied = '';
-              Endpoint = ''; TaskId = ''; UrlSeen = $false; Next = '' }
+              Endpoint = ''; TaskId = ''; UrlSeen = $false; Next = ''; Redir = $false }
 }
 
 # Classify a candidate URL ARGUMENT. Only the FIRST argument-position token
@@ -2756,27 +2756,28 @@ function Set-StrideSegmentUrl {
     # (D220) Pitfall 2 — the URL "may be written in a shell variable rather than
     # as a literal". `URL="$STRIDE_API_URL/api/tasks/$TASK_ID/complete"; curl -X
     # PATCH "$URL"` routed before this change and must keep routing.
-    if ($u.StartsWith('$')) {
+    if ($u -cmatch '\A\$') {
         $n = $u.Substring(1)
-        if ($n.StartsWith('{')) { $n = $n.Substring(1) }
-        if ($n.EndsWith('}'))   { $n = $n.Substring(0, $n.Length - 1) }
+        if ($n -cmatch '\A\{') { $n = $n.Substring(1) }
+        if ($n -cmatch '\}\z') { $n = $n.Substring(0, $n.Length - 1) }
         if ($n -cmatch '^[A-Za-z0-9_]+$' -and $Vars.ContainsKey($n)) { $u = $Vars[$n] }
     }
-    if ($u -cnotlike '*/api/tasks/*') { return }
+    if (-not $u.Contains('/api/tasks/')) { return }
     $Seg.UrlSeen = $true
     $u = ($u -split '\?')[0]
     $u = ($u -split '#')[0]
     # Strip ONE trailing slash, as the sh mirror's ${u%/} does.
-    if ($u.EndsWith('/')) { $u = $u.Substring(0, $u.Length - 1) }
-    $i = $u.IndexOf('/api/tasks/')
+    if ($u -cmatch '/\z') { $u = $u.Substring(0, $u.Length - 1) }
+    $i = $u.IndexOf('/api/tasks/', [System.StringComparison]::Ordinal)
+    if ($i -lt 0) { return }            # only in the query or the fragment
     $rest = $u.Substring($i + '/api/tasks/'.Length)
-    if ($rest -ceq 'claim') { $Seg.Endpoint = 'claim'; $Seg.TaskId = ''; return }
+    if ($rest.Equals('claim')) { $Seg.Endpoint = 'claim'; $Seg.TaskId = ''; return }
     $slash = $rest.IndexOf('/')
     if ($slash -lt 0) { return }
     $id  = $rest.Substring(0, $slash)
     $act = $rest.Substring($slash + 1)
-    if ($act -cne 'complete' -and $act -cne 'mark_reviewed') { return }
-    if ($id -ceq '') { return }
+    if (-not ($act.Equals('complete') -or $act.Equals('mark_reviewed'))) { return }
+    if ($id.Length -eq 0) { return }
     $Seg.Endpoint = $act
     # (D127) Only a NUMERIC id is authoritative; $TASK_ID interpolation leaves it
     # empty and callers fall back to the env cache, exactly as before D220.
@@ -2805,33 +2806,202 @@ function Test-StrideSegment {
     param($Seg)
     if ($Seg.Client -ceq '' -or $Seg.Endpoint -ceq '') { return $null }
     $m = $Seg.Method
-    if ($m -ceq '') { $m = $Seg.Implied }
-    if ($m -ceq '') { $m = 'GET' }
+    if ($m.Length -eq 0) { $m = $Seg.Implied }
+    if ($m.Length -eq 0) { $m = 'GET' }
     $m = ($m -replace '["'']', '').ToUpperInvariant()
     # -X "$METHOD" cannot be resolved statically. Allow it — a silent non-firing
     # after_doing removes the quality gate entirely — but only when the call also
     # carries a BODY, which every documented lifecycle curl does and a read-only
     # probe of the same URL does not.
-    if ($m -ceq '' -or $m.Contains('$') -or $m.Contains('`')) {
+    if ($m.Length -eq 0 -or $m.Contains('$') -or $m.Contains('`')) {
         $m = if ($Seg.Implied -cne '') { 'UNKNOWN' } else { 'GET' }
     }
     if ($Seg.Endpoint -ceq 'claim') {
-        if ($m -cne 'POST' -and $m -cne 'UNKNOWN') { return $null }
+        if (-not ($m.Equals('POST') -or $m.Equals('UNKNOWN'))) { return $null }
     } else {
-        if ($m -cne 'PATCH' -and $m -cne 'POST' -and $m -cne 'UNKNOWN') { return $null }
+        if (-not ($m.Equals('PATCH') -or $m.Equals('POST') -or $m.Equals('UNKNOWN'))) { return $null }
     }
     return [pscustomobject]@{ Endpoint = $Seg.Endpoint; TaskId = $Seg.TaskId }
 }
 
-# THE single routing entry point (D220). $Phase is pre|post ('' for an id-only
-# query). Returns Endpoint / HookName / TaskId; all routing sites read it, so
-# they cannot drift apart.
-function Get-StrideRoute {
-    param([string]$Phase, [string]$CommandText)
+# Decide a segment at the point where its command ENDS. curl refuses an option
+# with no word left to be its value and sends nothing, so nothing may route
+# (D478). Not for a `$(` or a backtick, where the pending value has only begun, and
+# not for wget, where the word may be one of the flags the table reads as curl's.
+function Test-StrideSegmentEnd {
+    param($Seg)
+    if ($Seg.Redir) { return $null }
+    if ($Seg.Next -cne '' -and -not ($Seg.Client -ceq 'wget' -and $Seg.Next -ceq 'value')) { return $null }
+    return Test-StrideSegment $Seg
+}
 
-    $route = [pscustomobject]@{ Endpoint = ''; HookName = ''; TaskId = '' }
-    # Fast path: the overwhelming majority of Bash calls never mention the API.
-    if (-not $CommandText -or ($CommandText -cnotlike '*/api/tasks/*')) { return $route }
+# Read one word of short options, alone (`-d`) or bundled (`-sSd`), the way curl
+# does: letter by letter up to the first one that takes a value. The rest of the
+# word is that value; only when nothing is left does the next word become it, so
+# `-sSd @p` consumes `@p` and `-sSd@p` consumes nothing (D478). Every curl letter
+# that takes a value is listed, because a letter this table does not know leaves
+# its value to be read as the request URL.
+#
+# A `$` or a backtick ends the reading: what the shell puts there is not known
+# here, so its letters decide nothing. An upload (T) is a body, but curl sends it
+# as PUT, which no lifecycle endpoint accepts. The table is the same for wget, but
+# what a body letter implies is not: to wget d and F are flags, and reading them as
+# a POST would run a section for a plain GET.
+#
+# Lengths and .Equals, not -ceq: PowerShell compares strings linguistically, so a
+# word made only of ignorable characters would equal the empty one.
+function Set-StrideShortOptions {
+    param($Seg, [string]$Token)
+    $word = $Token.Substring(1)
+    $at = $word.IndexOfAny('AbcCdDeEFHKmoPQrtTuUwxXyYz$`'.ToCharArray())
+    $flags = if ($at -lt 0) { $word } else { $word.Substring(0, $at) }
+    if ($flags.IndexOf([char]'G') -ge 0) { $Seg.Method = 'GET' }
+    if ($at -lt 0) { return }
+    $letter = [string]$word[$at]
+    if ($letter -ceq '$' -or $letter -ceq '`') { return }
+    $value = $word.Substring($at + 1)
+    if ($letter -ceq 'X') {
+        if ($value.Length -gt 0) { $Seg.Method = $value } else { $Seg.Next = 'method' }
+        return
+    }
+    if ($Seg.Client -ceq 'curl' -and $Seg.Implied -ceq '') {
+        if ($letter -ceq 'd' -or $letter -ceq 'F') { $Seg.Implied = 'POST' }
+        elseif ($letter -ceq 'T') { $Seg.Implied = 'PUT' }
+    }
+    if ($value.Length -eq 0) { $Seg.Next = 'value' }
+}
+
+# Read one option word of a client's command; return $false when it is not an
+# option. The long options of curl 8.22 that take a value are listed, for the reason
+# the short ones are, and then wget's that curl does not have. `--method PATCH` in
+# two words sets no method, as before D478: wget's `-O file` is a curl flag here, so
+# reading more wget calls as lifecycle ones would let that file name be the URL.
+#
+# StartsWith with Ordinal, not -clike, which is linguistic: `--json` and a zero-width
+# joiner before the `=` would match '--json=*' here and not in the sh mirror.
+function Set-StrideOption {
+    param($Seg, [string]$Token, $Vars)
+    $o = $Token
+    $ord = [System.StringComparison]::Ordinal
+    if ($o.StartsWith('--expand-', $ord)) { $o = '--' + $o.Substring(9) }
+    $dataOpt = @('--data','--data-raw','--data-binary','--data-ascii',
+        '--data-urlencode','--json','--form','--form-string','--post-data',
+        '--post-file','--body-data','--body-file')
+    if ($o.Equals('--request'))    { $Seg.Next = 'method'; return $true }
+    if ($o.Equals('--url'))        { $Seg.Next = 'url'; return $true }
+    if ($o.Equals('--get'))        { $Seg.Method = 'GET'; return $true }
+    if ($o.StartsWith('--method=', $ord))  { $Seg.Method = $o.Substring(9);  return $true }
+    if ($o.StartsWith('--request=', $ord)) { $Seg.Method = $o.Substring(10); return $true }
+    if ($o.StartsWith('--url=', $ord)) { Set-StrideSegmentUrl $Seg $o.Substring(6) $Vars; return $true }
+    if ([Array]::IndexOf($dataOpt, $o) -ge 0) {
+        if ($Seg.Implied -ceq '') { $Seg.Implied = 'POST' }
+        $Seg.Next = 'value'; return $true
+    }
+    if ($o.Equals('--upload-file')) {
+        if ($Seg.Implied -ceq '') { $Seg.Implied = 'PUT' }
+        $Seg.Next = 'value'; return $true
+    }
+    foreach ($p in @('--data=','--data-raw=','--data-binary=','--data-ascii=',
+            '--data-urlencode=','--json=','--post-data','--post-file','--body-data',
+            '--body-file')) {
+        if ($o.StartsWith($p, $ord)) {
+            if ($Seg.Implied -ceq '') { $Seg.Implied = 'POST' }
+            return $true
+        }
+    }
+    $optValue = @(
+        '--abstract-unix-socket','--alt-svc','--aws-sigv4','--cacert','--capath',
+        '--cert','--cert-type','--ciphers','--config','--connect-timeout',
+        '--connect-to','--continue-at','--cookie','--cookie-jar',
+        '--create-file-mode','--crlfile','--curves','--delegation',
+        '--dns-interface','--dns-ipv4-addr','--dns-ipv6-addr','--dns-servers',
+        '--doh-url','--dump-header','--ech','--egd-file','--engine',
+        '--etag-compare','--etag-save','--expect100-timeout','--ftp-account',
+        '--ftp-alternative-to-user','--ftp-method','--ftp-port',
+        '--ftp-ssl-ccc-mode','--happy-eyeballs-timeout-ms','--haproxy-clientip',
+        '--header','--hostpubmd5','--hostpubsha256','--hsts','--httpsig-algo',
+        '--httpsig-headers','--httpsig-key','--httpsig-keyid','--interface',
+        '--ip-tos','--ipfs-gateway','--keepalive-cnt','--keepalive-time','--key',
+        '--key-type','--knownhosts','--krb','--libcurl','--limit-rate',
+        '--local-port','--login-options','--mail-auth','--mail-from','--mail-rcpt',
+        '--max-filesize','--max-redirs','--max-time','--netrc-file','--noproxy',
+        '--oauth2-bearer','--output','--output-dir','--parallel-max',
+        '--parallel-max-host','--pass','--pinnedpubkey','--preproxy','--proto',
+        '--proto-default','--proto-redir','--proxy','--proxy-cacert',
+        '--proxy-capath','--proxy-cert','--proxy-cert-type','--proxy-ciphers',
+        '--proxy-crlfile','--proxy-header','--proxy-key','--proxy-key-type',
+        '--proxy-pass','--proxy-pinnedpubkey','--proxy-service-name',
+        '--proxy-tls13-ciphers','--proxy-tlsauthtype','--proxy-tlspassword',
+        '--proxy-tlsuser','--proxy-user','--proxy1.0','--pubkey','--quote',
+        '--random-file','--range','--rate','--referer','--request-target',
+        '--resolve','--retry','--retry-delay','--retry-max-time','--sasl-authzid',
+        '--service-name','--sigalgs','--socks4','--socks4a','--socks5',
+        '--socks5-gssapi-service','--socks5-hostname','--speed-limit',
+        '--speed-time','--ssl-sessions','--stderr','--telnet-option',
+        '--tftp-blksize','--time-cond','--tls-max','--tls13-ciphers',
+        '--tlsauthtype','--tlspassword','--tlsuser','--trace','--trace-ascii',
+        '--trace-config','--unix-socket','--upload-flags','--url-query','--user',
+        '--user-agent','--variable','--vlan-priority','--write-out',
+        # wget
+        '--accept','--accept-regex','--append-output','--base','--bind-address',
+        '--bind-dns-address','--ca-certificate','--ca-directory','--certificate',
+        '--certificate-type','--compression','--crl-file','--cut-dirs',
+        '--default-page','--directory-prefix','--dns-timeout','--domains',
+        '--exclude-directories','--exclude-domains','--execute','--follow-tags',
+        '--ftp-password','--ftp-user','--hsts-file','--http-password','--http-user',
+        '--ignore-tags','--include-directories','--input-file','--input-metalink',
+        '--level','--load-cookies','--local-encoding','--max-redirect',
+        '--metalink-index','--method','--output-document','--output-file',
+        '--password','--prefer-family','--preferred-location','--private-key',
+        '--private-key-type','--progress','--proxy-password','--quota',
+        '--read-timeout','--regex-type','--reject','--reject-regex',
+        '--rejected-log','--remote-encoding','--report-speed',
+        '--restrict-file-names','--retry-on-http-error','--save-cookies',
+        '--secure-protocol','--start-pos','--timeout','--tries','--wait',
+        '--waitretry','--warc-dedup','--warc-file','--warc-header',
+        '--warc-max-size','--warc-tempdir')
+    if ([Array]::IndexOf($optValue, $o) -ge 0) { $Seg.Next = 'value'; return $true }
+    if ($o -cmatch '^-[^-]') { Set-StrideShortOptions $Seg $o; return $true }
+    return $o.StartsWith('-', $ord)
+}
+
+# Read one word of a client's command: a redirection, the value a pending option
+# waits for, or an option. Return $false when it is none of them, so it may be the
+# URL.
+#
+# The shell takes redirections away before the client sees its words, so one is
+# never an option's value: `-sSd 2>&1` leaves -sSd without one, and
+# `-sSH 2> f hdr` gives it `hdr`. Nor is its target a request URL:
+# `curl ... > /tmp/api/tasks/9/complete` must not be read as one. `<(` and `>(`
+# are not redirections but words.
+function Set-StrideWord {
+    param($Seg, [string]$Token, $Vars)
+    if ($Seg.Redir) { $Seg.Redir = $false; return $true }      # its target
+    $w = $Token
+    if ($w -cmatch '[<>]' -and $w -cnotmatch '\A[<>]\(') {
+        # An unquoted operator at the end of the word takes the next one as target.
+        if ($script:StrideQuoteState -ceq '' -and $w -cnotmatch '\\[<>]\z' -and
+            $w -cmatch '([<>]|[<>]&|>\||<<-)\z') { $Seg.Redir = $true }
+        if ($w -cmatch '\A([0-9]*[<>]|&>)') { return $true }
+        # One glued to an option word: `-sSd>f`.
+        if ($w -cmatch '\A-' -and $w -cnotmatch '["''\\]' -and $w -cnotmatch '[<>]\(') {
+            $w = $w -creplace '(&>|[<>]).*\z', ''
+        }
+    }
+    if ($Seg.Next -cne '') {
+        if ($Seg.Next -ceq 'method') { $Seg.Method = $w }
+        elseif ($Seg.Next -ceq 'url') { Set-StrideSegmentUrl $Seg $w $Vars }
+        $Seg.Next = ''
+        return $true
+    }
+    if (Set-StrideOption $Seg $w $Vars) { return $true }
+    return ($w.IndexOf([char]'<') -ge 0 -or $w.IndexOf([char]'>') -ge 0)   # attached: url>f
+}
+
+# The first real lifecycle call in heredoc-stripped text, or $null. The twin of
+# stride-hook.sh's _stride_scan_stream.
+function Get-StrideScanHit {
+    param([string]$Text)
 
     $script:StrideQuoteState = ''
     $seg  = New-StrideSegment
@@ -2841,28 +3011,12 @@ function Get-StrideRoute {
     # case-insensitively, which would resolve $url against a URL= assignment that
     # bash would never resolve — a fail-open divergence from the sh mirror.
     $vars = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
-    $optValue = @('-H','--header','-o','--output','-u','--user','-A','--user-agent',
-        '-e','--referer','-b','--cookie','-c','--cookie-jar','-w','--write-out',
-        '-m','--max-time','--connect-timeout','--retry','--retry-delay','-x','--proxy',
-        '-E','--cert','--key','--cacert','--capath','-K','--config','--resolve',
-        '--interface','--limit-rate','--oauth2-bearer','-D','--dump-header','--trace',
-        '--trace-ascii','--stderr','--netrc-file','--form-string','--cert-type',
-        '--key-type','--pinnedpubkey','--proxy-user','--noproxy','--unix-socket',
-        '--output-dir','--range','-r')
-    # A redirection target is not a request URL. This pattern reproduces the sh
-    # mirror's case list EXACTLY, including every file descriptor 0-9 — an
-    # enumeration of only 0-2 left `3> /path/api/tasks/9/complete` unconsumed,
-    # so the redirect target reached the URL classifier and supplied both the
-    # section and the task id.
-    $redirOp = '^(>|>>|>\||<|&>|&>>|&|[0-9](>|>>|<|>&))$'
-    $dataOpt = @('-d','--data','--data-raw','--data-binary','--data-ascii',
-        '--data-urlencode','-F','--form','-T','--upload-file')
     $prefix = @('env','sudo','command','builtin','exec','nohup','nice','stdbuf',
         'timeout','time','if','while','until')
     $sep = @(';',';;','&','&&','|','||','|&','(',')','{','}','!',
         'then','else','elif','do','done','fi')
 
-    foreach ($rawIn in [regex]::Split((Remove-StrideHeredocBodies $CommandText), "\r?\n")) {
+    foreach ($rawIn in [regex]::Split($Text, "\r?\n")) {
         # Drop a trailing CR before anything else, exactly as the sh mirror does,
         # so a CRLF command's URL token is not left with a \r that no tail matches.
         $raw = if ($rawIn.EndsWith("`r")) { $rawIn.Substring(0, $rawIn.Length - 1) } else { $rawIn }
@@ -2878,7 +3032,7 @@ function Get-StrideRoute {
             if ($script:StrideQuoteState -cne '') { continue }
             $line = $script:StrideQuoteRest
         } else {
-            $hit = Test-StrideSegment $seg
+            $hit = Test-StrideSegmentEnd $seg
             if ($hit) { break }
             $seg = New-StrideSegment
         }
@@ -2889,12 +3043,14 @@ function Get-StrideRoute {
         # API path, or the FIRST of two assignments is hidden and the second
         # looks like a first — no sentinel, and a branch-dependent URL resolves.
         if ($line -cnotlike '*/api/tasks/*' -and $vars.Count -eq 0 -and
-            $line -cnotmatch '(^|\s)[A-Za-z_][A-Za-z0-9_]*=') {
+            $line -cnotmatch '(^|[ \t])[A-Za-z_][A-Za-z0-9_]*=') {
             Update-StrideQuoteState -Text $line; continue
         }
 
-        foreach ($t in ($line -split '\s+')) {
-            if ($t -ceq '') { continue }
+        # Space and tab only, as the sh mirror's word splitting: \s would also split
+        # on a no-break space, and read a header's second half as the URL.
+        foreach ($t in ($line -split '[ \t]+')) {
+            if ($t.Length -eq 0) { continue }
             $tok = $t
             $qb = $script:StrideQuoteState
             Update-StrideQuoteState -Text $tok
@@ -2907,16 +3063,16 @@ function Get-StrideRoute {
                 $hit = Test-StrideSegment $seg
                 if ($hit) { break }
                 $seg = New-StrideSegment
-                if ($tok -ceq '') { continue }
+                if ($tok.Length -eq 0) { continue }
             } elseif ($tok.Contains('`')) {
                 $tok = $tok.Substring($tok.LastIndexOf('`') + 1)
                 $hit = Test-StrideSegment $seg
                 if ($hit) { break }
                 $seg = New-StrideSegment
-                if ($tok -ceq '') { continue }
+                if ($tok.Length -eq 0) { continue }
             }
-            if ($sep -ccontains $tok) {
-                $hit = Test-StrideSegment $seg
+            if ([Array]::IndexOf($sep, $tok) -ge 0) {
+                $hit = Test-StrideSegmentEnd $seg
                 if ($hit) { break }
                 $seg = New-StrideSegment
                 continue
@@ -2925,28 +3081,37 @@ function Get-StrideRoute {
                 # `URL=...;` puts the assignment and the separator in one token.
                 $pre = $tok.Substring(0, $tok.IndexOf(';'))
                 if ($pre -cmatch '^[A-Za-z_][A-Za-z0-9_]*=') { Add-StrideVar $vars $pre }
-                $hit = Test-StrideSegment $seg
+                # The text before the `;` still belongs to this command, as an
+                # option or an option's value. A URL glued to the `;` is dropped,
+                # as before D478: the guard refuses that call, and reading it here
+                # would let a quoted `a;b` supply the URL.
+                if ($seg.Client -cne '' -and $pre.Length -gt 0) {
+                    if ($seg.Next -ceq 'url' -or
+                        ($seg.Next -ceq '' -and $pre -cmatch '\A--(expand-)?url=')) { $seg.Next = '' }
+                    else { [void](Set-StrideWord $seg $pre $vars) }
+                }
+                $hit = Test-StrideSegmentEnd $seg
                 if ($hit) { break }
                 $seg = New-StrideSegment
                 $tok = $tok.Substring($tok.LastIndexOf(';') + 1)
-                if ($tok -ceq '') { continue }
+                if ($tok.Length -eq 0) { continue }
             }
 
             if ($seg.Pos) {
                 # `(curl ...)` in a subshell — the paren opens a command position.
                 # NOT `{`: it is a reserved word requiring a following space, so
                 # it already arrives as its own separator token.
-                while ($tok.StartsWith('(')) { $tok = $tok.Substring(1) }
-                if ($tok -ceq '') { continue }
-                if ($tok -clike '-*') { continue }
+                while ($tok -cmatch '\A\(') { $tok = $tok.Substring(1) }
+                if ($tok.Length -eq 0) { continue }
+                if ($tok -cmatch '\A-') { continue }
                 if ($tok -cmatch '^[0-9][0-9smhd.]*$') { continue }
                 if ($tok -cmatch '^[A-Za-z_][A-Za-z0-9_]*=') { Add-StrideVar $vars $tok; continue }
                 # sh splits the basename on '/' only and matches curl/wget/.exe
                 # literally — mirror that rather than also splitting on '\'.
                 $base = $tok.Substring($tok.LastIndexOf('/') + 1)
-                if ($prefix -ccontains $base) { continue }
-                if ($base -ceq 'curl' -or $base -ceq 'curl.exe' -or
-                    $base -ceq 'wget' -or $base -ceq 'wget.exe') {
+                if ([Array]::IndexOf($prefix, $base) -ge 0) { continue }
+                if ($base.Equals('curl') -or $base.Equals('curl.exe') -or
+                    $base.Equals('wget') -or $base.Equals('wget.exe')) {
                     $seg.Client = $base -creplace '\.exe$', ''
                     $seg.Pos = $false; continue
                 }
@@ -2955,44 +3120,37 @@ function Get-StrideRoute {
             }
             if ($seg.Client -ceq '') { continue }
 
-            if ($seg.Next -cne '') {
-                if ($seg.Next -ceq 'method') { $seg.Method = $tok }
-                elseif ($seg.Next -ceq 'url') { Set-StrideSegmentUrl $seg $tok $vars }
-                $seg.Next = ''
-                continue
-            }
-
-            if ($tok -ceq '-X' -or $tok -ceq '--request') { $seg.Next = 'method'; continue }
-            if ($tok -ceq '--url')                        { $seg.Next = 'url'; continue }
-            if ($tok -ceq '-G' -or $tok -ceq '--get')     { $seg.Method = 'GET'; continue }
-            if ($tok -clike '--method=*')  { $seg.Method = $tok.Substring(9);  continue }
-            if ($tok -clike '--request=*') { $seg.Method = $tok.Substring(10); continue }
-            if ($tok -clike '--url=*')     { Set-StrideSegmentUrl $seg $tok.Substring(6) $vars; continue }
-            if ($tok -clike '-X*')         { $seg.Method = $tok.Substring(2);  continue }
-            if ($dataOpt -ccontains $tok) {
-                if ($seg.Implied -ceq '') { $seg.Implied = 'POST' }
-                $seg.Next = 'value'; continue
-            }
-            if ($tok -clike '--data=*'     -or $tok -clike '--data-raw=*' -or
-                $tok -clike '--data-binary=*' -or $tok -clike '--data-ascii=*' -or
-                $tok -clike '--data-urlencode=*' -or
-                $tok -clike '--post-data*' -or $tok -clike '--post-file*' -or
-                $tok -clike '--body-data*' -or $tok -clike '--body-file*' -or
-                $tok -clike '-d*') {
-                if ($seg.Implied -ceq '') { $seg.Implied = 'POST' }
-                continue
-            }
-            if ($optValue -ccontains $tok) { $seg.Next = 'value'; continue }
-            if ($tok -cmatch '^-[^-].*X$') { $seg.Next = 'method'; continue }
-            if ($tok -clike '-*')          { continue }
-            if ($tok -cmatch $redirOp)     { $seg.Next = 'value'; continue }
-            if ($tok.Contains('>') -or $tok.Contains('<')) { continue }  # attached, e.g. >/tmp/f
+            if (Set-StrideWord $seg $tok $vars) { continue }
             Set-StrideSegmentUrl $seg $tok $vars
         }
         if ($hit) { break }
     }
-    if (-not $hit) { $hit = Test-StrideSegment $seg }
+    if (-not $hit) { $hit = Test-StrideSegmentEnd $seg }
+    return $hit
+}
+
+# THE single routing entry point (D220). $Phase is pre|post ('' for an id-only
+# query). Returns Endpoint / HookName / TaskId; all routing sites read it, so
+# they cannot drift apart.
+function Get-StrideRoute {
+    param([string]$Phase, [string]$CommandText)
+
+    $route = [pscustomobject]@{ Endpoint = ''; HookName = ''; TaskId = '' }
+    # Fast path: the overwhelming majority of Bash calls never mention the API.
+    if (-not $CommandText -or ($CommandText -cnotlike '*/api/tasks/*')) { return $route }
+    $hit = Get-StrideScanHit (Remove-StrideHeredocBodies $CommandText)
     if (-not $hit) { return $route }
+    # (D478) The scan cuts at spaces, so a piece of one shell word can pass for the
+    # URL: `--json <(cat /tmp/api/tasks/7/complete) URL`, or `a\ https://...`. Ask it
+    # again about the text Get-StrideNormalCommand lexes the way the shell does, and
+    # route only where both agree. This can only withdraw a route. Text that does not
+    # parse has no second reading.
+    $norm = Get-StrideNormalCommand $CommandText
+    if ($norm) {
+        $again = Get-StrideScanHit $norm
+        if (-not $again -or -not $again.Endpoint.Equals($hit.Endpoint) -or
+            -not $again.TaskId.Equals($hit.TaskId)) { return $route }
+    }
 
     $route.Endpoint = $hit.Endpoint
     $route.TaskId   = $hit.TaskId
@@ -3171,11 +3329,11 @@ function Get-StrideNormalCommand {
     # I is on a '<' or '>' in a command frame.
     function Read-Redirect([string]$Op) {
         $f = $st.F[$st.F.Count - 1]
-        if ($f.Word.ToString() -cmatch '\A[0-9]+\z') { [void]$f.Word.Clear(); $f.Has = $false }
         $two = Get-At ($st.I + 1)
-        if ($two -ceq '(' -and -not $f.Has) {
+        if ($two -ceq '(') {                                    # also in @<(
             Add-Text '$_STRIDE_SUBST_'; $st.I++; Push-Frame 'c' ')'; return
         }
+        if ($f.Word.ToString() -cmatch '\A[0-9]+\z') { [void]$f.Word.Clear(); $f.Has = $false }
         Close-Word $f
         if ($Op -ceq '<' -and $two -ceq '<') {
             if ((Get-At ($st.I + 2)) -ceq '<') { $st.I += 2; $f.Redir = $true; return }
@@ -3273,7 +3431,9 @@ function Get-StrideUnroutedLifecycle {
     if (-not $CommandText -or $CommandText -cnotlike '*/api/tasks/*') { return '' }
     if ($CommandText -cnotmatch 'curl|wget') { return '' }
     if ($CommandText -cnotmatch 'complete|mark_reviewed|claim') { return '' }
-    return (Get-StrideRoute -Phase '' -CommandText (Get-StrideNormalCommand $CommandText)).Endpoint
+    $hit = Get-StrideScanHit (Get-StrideNormalCommand $CommandText)
+    if ($hit) { return $hit.Endpoint }
+    return ''
 }
 
 # Exit early if no phase argument

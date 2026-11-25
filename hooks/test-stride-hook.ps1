@@ -935,6 +935,21 @@ Assert-Contains "5ap: subshell-wrapped completion still runs after_doing" "after
 $r = Invoke-HookScript -InputJson '{"tool_input":{"command":"URL=\"$STRIDE_API_URL/api/tasks/1234/complete\"\ncurl -X PATCH \"$URL\" -d @payload.json"}}' -Phase 'pre' -ProjectDir $proj5
 Assert-Contains "5aq: two-line hoisted URL still runs after_doing" "after_doing_executed" $r.Stdout
 
+# 5bk (D478): a bundled completion runs after_doing, once
+$bundledJson = '{"tool_input":{"command":"curl -sSd @payload.json https://h/api/tasks/9/complete"}}'
+$r = Invoke-HookScript -InputJson $bundledJson -Phase 'pre' -ProjectDir $proj5
+Assert-Eq "5bk: a bundled completion runs after_doing once" "1" `
+    "$([regex]::Matches($r.Stdout, '"hook":\s*"after_doing"').Count)"
+$r = Invoke-HookScript -InputJson $bundledJson -Phase 'post' -ProjectDir $proj5
+Assert-Eq "5bk: a bundled completion runs before_review once" "1" `
+    "$([regex]::Matches($r.Stdout, '"hook":\s*"before_review"').Count)"
+
+# 5bl-5bm (D478): an option value that names a task's route does not run a section
+Assert-NoRoute "5bl: a bundled -H value is not the URL" `
+    '{"tool_input":{"command":"curl -X PATCH -sSH https://h/api/tasks/7/complete https://h/api/tasks/9"}}'
+Assert-NoRoute "5bm: a --json value is not the URL" `
+    '{"tool_input":{"command":"curl -X PATCH --json https://h/api/tasks/7/complete https://h/api/tasks/9"}}'
+
 # 5ar/5as: variable resolution is conservative — two assignments to one name
 # means the value depends on control flow we do not evaluate, so decline rather
 # than guess a task id; and names are case-sensitive (a bare PowerShell
@@ -1210,6 +1225,46 @@ try {
         Remove-Job $putListenerJob -Force -ErrorAction SilentlyContinue
     }
 }
+
+# 7a2 (D478): a bundled completion uploads for the task its URL names, although the
+# cache still holds the task before it.
+Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
+    -Value "TASK_ID=42`nTASK_BASE_REF=abc" -Encoding UTF8
+$bundledPort = 18986
+$bundledFixture = Join-Path $TmpDir 'put-bundled-fixture.txt'
+if (Test-Path $bundledFixture) { Remove-Item -Force $bundledFixture }
+$bundledJob = Start-Job -ArgumentList $bundledPort, $bundledFixture -ScriptBlock {
+    param($Port, $Fixture)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://localhost:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            Add-Content -Path $Fixture -Value "$($ctx.Request.HttpMethod) $($ctx.Request.Url.AbsolutePath)"
+            $ctx.Response.StatusCode = 200
+            $ctx.Response.OutputStream.Close()
+        }
+    } catch {
+        # Listener tear-down errors are ignored.
+    } finally {
+        if ($l.IsListening) { $l.Stop() }
+    }
+}
+try {
+    $null = Wait-ForListener -Port $bundledPort
+    $bundledCmd = "curl -sSd @p.json http://localhost:$bundledPort/api/tasks/9/complete -H `"Authorization: Bearer test_token_xyz`""
+    $bundledPayload = @{ tool_input = @{ command = $bundledCmd } } | ConvertTo-Json -Compress
+    $r = Invoke-HookScript -InputJson $bundledPayload -Phase 'pre' -ProjectDir $putSuccessProj
+    Assert-Exit "7a2: a bundled completion exits 0" 0 $r.ExitCode
+} finally {
+    Stop-Job $bundledJob -ErrorAction SilentlyContinue
+    Remove-Job $bundledJob -Force -ErrorAction SilentlyContinue
+}
+$bundledCalls = @()
+if (Test-Path $bundledFixture) { $bundledCalls = @(Get-Content -Path $bundledFixture) }
+Assert-Eq "7a2: a bundled completion uploads for task 9, once for each capture" `
+    'PUT /api/tasks/9/changed_files|PUT /api/tasks/9/changed_files' ($bundledCalls -join '|')
 
 # 7e (D67): Invoke-ChangedFilesUpload strips the hook's own root artifacts from
 # the snapshot before PUT.
@@ -9632,6 +9687,349 @@ if ($g29Missing.Count -gt 0) {
     Assert-Eq "29g: which unrouted commands are lifecycle calls" `
         'complete|claim|mark_reviewed||||||' $g29Unrouted
 
+    # 29h-29l (D478): short options are read letter by letter, as curl reads them,
+    # and --json is a body. The same rows as sh 22h-22l, cell for cell.
+    function Get-D478Cells {
+        param([string[]]$Commands)
+        $cells = ''
+        foreach ($c in $Commands) {
+            $route = Get-StrideRoute -Phase '' -CommandText $c
+            $cells += '{0}:{1}|' -f $route.Endpoint, $route.TaskId
+        }
+        return $cells
+    }
+    Assert-Eq "29h: bundled -d and --json completions route" `
+        'claim:|claim:|claim:|claim:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|:|:|:|:|:|complete:9|claim:|:|' (Get-D478Cells @(
+            'curl -sSd @p https://h/api/tasks/claim',
+            'curl --json @p https://h/api/tasks/claim',
+            'curl --json=@p https://h/api/tasks/claim',
+            'curl -sSF a=b https://h/api/tasks/claim',
+            'curl -sSd @p https://h/api/tasks/9/complete',
+            'curl --json @p https://h/api/tasks/9/complete',
+            'curl https://h/api/tasks/9/complete --json @p',
+            'curl -sS -d @p https://h/api/tasks/9/complete',
+            'curl -sSXPATCH https://h/api/tasks/9/complete',
+            'curl -sSX PATCH https://h/api/tasks/9/complete',
+            'curl -sSdX https://h/api/tasks/9/complete',
+            'curl -sSdG https://h/api/tasks/9/complete',
+            'curl -sSG -d @p https://h/api/tasks/claim',
+            'curl -sSGd @p https://h/api/tasks/claim',
+            'curl -T f https://h/api/tasks/claim',
+            'curl -sST f https://h/api/tasks/claim',
+            'curl --upload-file f https://h/api/tasks/claim',
+            'curl -sST f -X PATCH https://h/api/tasks/9/complete',
+            'curl -sSd x -T f https://h/api/tasks/claim',
+            'curl -sS https://h/api/tasks/9/complete'))
+    Assert-Eq "29i: an attached bundled value consumes nothing" `
+        'complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|' (Get-D478Cells @(
+            'curl -d@p https://h/api/tasks/9/complete',
+            'curl -d{} https://h/api/tasks/9/complete',
+            'curl -XPATCH https://h/api/tasks/9/complete',
+            'curl -sSd@p https://h/api/tasks/9/complete',
+            'curl -sSFa=b https://h/api/tasks/9/complete',
+            'curl -sSfL -X PATCH https://h/api/tasks/9/complete',
+            'curl -X PATCH -sSo/dev/null https://h/api/tasks/9/complete',
+            'curl -X PATCH -so- https://h/api/tasks/9/complete',
+            'curl -d @- https://h/api/tasks/9/complete',
+            'curl -d - https://h/api/tasks/9/complete',
+            'curl -X PATCH - https://h/api/tasks/9/complete',
+            'curl -d @p https://h/api/tasks/9/complete | tee -',
+            'wget -nv --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qO- --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qO - --method=PATCH https://h/api/tasks/9/complete'))
+    Assert-Eq "29j: an option value never supplies the URL" `
+        ':|:|:|:|:|:|complete:9|complete:9|:|:|complete:7|' (Get-D478Cells @(
+            'curl -X POST -sSd https://h/api/tasks/7/complete https://h/api/tasks',
+            'curl -X PATCH --json https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH --json=https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH -sSF a=https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH -sSH https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH -sSo https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -sSd https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -sSd@https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -sSX https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -sSXhttps://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -sSd -X https://h/api/tasks/7/complete'))
+    Assert-Eq "29k: a trailing value option is harmless" `
+        ':|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|:|complete:9|' (Get-D478Cells @(
+            'curl -X PATCH https://h/api/tasks/9/complete -sSd',
+            'curl -X PATCH https://h/api/tasks/9/complete -d',
+            'curl -X PATCH https://h/api/tasks/9/complete -sSo',
+            'curl -X PATCH https://h/api/tasks/9/complete --json',
+            'curl -d @p https://h/api/tasks/9/complete -sSX',
+            'curl -d @p https://h/api/tasks/9/complete --url',
+            'curl -d @p https://h/api/tasks/9/complete --json | tee r',
+            '( curl -d @p https://h/api/tasks/9/complete -sSd )',
+            'curl -d @p https://h/api/tasks/7/complete -sSd ; curl -d @p https://h/api/tasks/9/complete',
+            "curl -d @p https://h/api/tasks/7/complete -sSd`ncurl -d @p https://h/api/tasks/9/complete",
+            'curl -d @p https://h/api/tasks/9/complete ; curl -sSd',
+            'curl -sSd',
+            'curl -d @p https://h/api/tasks/9/complete -sS'))
+    # every short option letter of curl but X and G, which set the method (29h, 29j,
+    # 29k), alone and in a bundle: first the ones that take a value, so the second
+    # URL is read, then the ones that do not
+    $g29Cmds = @()
+    foreach ($l in @('A', 'b', 'c', 'C', 'd', 'D', 'e', 'E', 'F', 'H', 'K', 'm', 'o', 'P', 'Q', 'r',
+                     't', 'T', 'u', 'U', 'w', 'x', 'y', 'Y', 'z')) {
+        $g29Cmds += "curl -X PATCH -$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+        $g29Cmds += "curl -X PATCH -sS$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+        $g29Cmds += "curl -X PATCH -sS${l}https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    }
+    foreach ($l in @('#', '0', '1', '2', '3', '4', '6', ':', 'a', 'B', 'f', 'g', 'h', 'i', 'I', 'j',
+                     'J', 'k', 'l', 'L', 'M', 'n', 'N', 'O', 'p', 'q', 'R', 's', 'S', 'v', 'V', 'Z')) {
+        $g29Cmds += "curl -X PATCH -$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+        $g29Cmds += "curl -X PATCH -sS$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    }
+    Assert-Eq "29l: a letter consumes the next word only if it takes a value and ends its word" `
+        ('complete:9|' * 75 + 'complete:7|' * 64) (Get-D478Cells $g29Cmds)
+
+    # 29m-29s (D478, review): what else could supply the URL or a method. The same
+    # rows as sh 22m-22s, cell for cell.
+    Assert-Eq "29m: a redirection is neither an option value nor a URL" `
+        'complete:9|complete:9|complete:9|complete:9|complete:9|:|:|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|:|complete:9|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|' (Get-D478Cells @(
+            'curl -X PATCH -sSH > f https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -X PATCH -sSH 2> f https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -X PATCH -sSH>f https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -X PATCH -sSH&>f https://h/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -X PATCH "$Q">/tmp/api/tasks/7/complete https://h/api/tasks/9/complete',
+            'curl -X PATCH -sSH 2> /tmp/api/tasks/7/complete hdr https://h/api/tasks/9',
+            'curl --json 2> /tmp/api/tasks/7/complete @p https://h/api/tasks/9',
+            'curl -X PATCH -d @p> /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH -d @- <<< /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH 12> /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -X PATCH -sSd>f https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl https://h/api/tasks/9/complete -sSd 2>&1 | tee r',
+            'curl https://h/api/tasks/9/complete -sSd 2>/dev/null',
+            'curl -d @p https://h/api/tasks/9/complete -o >',
+            'curl -sSd 2>&1 @p https://h/api/tasks/9/complete',
+            'curl -sSd 2> e @p https://h/api/tasks/9/complete',
+            'curl -sSd >"$F" @p https://h/api/tasks/9/complete',
+            'curl -sSd @p https://h/api/tasks/9/complete 2>&1',
+            'curl -sSd @p https://h/api/tasks/9/complete &> e',
+            'curl https://h/api/tasks/9/complete -sSd >/dev/null',
+            'curl -sSd <(f) https://h/api/tasks/9/complete',
+            'curl -d @p https://h/api/tasks/9/complete>f',
+            'curl -X PATCH x>/tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -sSd @p -H "<x>" https://h/api/tasks/9/complete',
+            'curl -sSd @p -w a\> https://h/api/tasks/9/complete',
+            'curl -sSd <(echo hi) https://h/api/tasks/9/complete',
+            'curl -d@<(echo hi) https://h/api/tasks/9/complete',
+            'curl -X PATCH https://h/api/tasks/9/complete -d @- <<EOF'))
+    Assert-Eq "29n: a wget flag implies no body, and a listed one swallows one word" `
+        ':|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|:|:|complete:9|:|:|complete:9|:|:|complete:9|complete:9|:|:|:|:|complete:9|:|:|' (Get-D478Cells @(
+            'wget -b -q https://h/api/tasks/9/complete',
+            'wget -qb -q https://h/api/tasks/9/complete',
+            'wget -qb --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qb -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -c -q https://h/api/tasks/9/complete',
+            'wget -qc -q https://h/api/tasks/9/complete',
+            'wget -qc --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qc -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -d -q https://h/api/tasks/9/complete',
+            'wget -qd -q https://h/api/tasks/9/complete',
+            'wget -qd --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qd -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -E -q https://h/api/tasks/9/complete',
+            'wget -qE -q https://h/api/tasks/9/complete',
+            'wget -qE --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qE -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -F -q https://h/api/tasks/9/complete',
+            'wget -qF -q https://h/api/tasks/9/complete',
+            'wget -qF --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qF -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -H -q https://h/api/tasks/9/complete',
+            'wget -qH -q https://h/api/tasks/9/complete',
+            'wget -qH --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qH -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -K -q https://h/api/tasks/9/complete',
+            'wget -qK -q https://h/api/tasks/9/complete',
+            'wget -qK --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qK -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -m -q https://h/api/tasks/9/complete',
+            'wget -qm -q https://h/api/tasks/9/complete',
+            'wget -qm --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qm -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -r -q https://h/api/tasks/9/complete',
+            'wget -qr -q https://h/api/tasks/9/complete',
+            'wget -qr --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qr -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -x -q https://h/api/tasks/9/complete',
+            'wget -qx -q https://h/api/tasks/9/complete',
+            'wget -qx --method=PATCH https://h/api/tasks/9/complete',
+            'wget -qx -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget --method=PATCH https://h/api/tasks/9/complete -b',
+            'wget --method=PATCH https://h/api/tasks/9/complete -c',
+            'wget --method=PATCH https://h/api/tasks/9/complete -d',
+            'wget --method=PATCH https://h/api/tasks/9/complete -E',
+            'wget --method=PATCH https://h/api/tasks/9/complete -F',
+            'wget --method=PATCH https://h/api/tasks/9/complete -H',
+            'wget --method=PATCH https://h/api/tasks/9/complete -K',
+            'wget --method=PATCH https://h/api/tasks/9/complete -m',
+            'wget --method=PATCH https://h/api/tasks/9/complete -r',
+            'wget --method=PATCH https://h/api/tasks/9/complete -x',
+            'wget --method=PATCH https://h/api/tasks/9/complete -qc',
+            'wget --method=PATCH https://h/api/tasks/9/complete -nc',
+            'wget --method=PATCH https://h/api/tasks/9/complete -nd',
+            'wget --method=PATCH https://h/api/tasks/9/complete -nH',
+            'wget -nc -q https://h/api/tasks/9/complete',
+            'wget -nc --method=PATCH https://h/api/tasks/9/complete',
+            'wget -nc -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -nd -q https://h/api/tasks/9/complete',
+            'wget -nd --method=PATCH https://h/api/tasks/9/complete',
+            'wget -nd -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -nH -q https://h/api/tasks/9/complete',
+            'wget -nH --method=PATCH https://h/api/tasks/9/complete',
+            'wget -nH -q --method=PATCH https://h/api/tasks/9/complete',
+            'wget -np --method=PATCH https://h/api/tasks/9/complete',
+            'wget --method PATCH -O /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'wget --method=PATCH --input-file /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'wget --method=PATCH --directory-prefix /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'wget -qdO- https://h/api/tasks/9/complete',
+            'wget --method PATCH --body-file p https://h/api/tasks/9/complete',
+            'wget --post-data https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'wget --method=PATCH --output-document /tmp/api/tasks/7/complete https://h/api/tasks/9'))
+    Assert-Eq "29o: the letters of an expansion decide nothing" `
+        ':|complete:9|:|complete:9|complete:9|:|complete:9|complete:9|complete:9|' (Get-D478Cells @(
+            'curl -s$FLAGS https://h/api/tasks/9/complete',
+            'curl -s$FLAGS -d @p https://h/api/tasks/9/complete',
+            'curl -s${FLAGS} https://h/api/tasks/9/complete',
+            'curl -s$X https://h/api/tasks/9/complete -X PATCH',
+            'curl -s$d -X PATCH https://h/api/tasks/9/complete',
+            'curl -sG$X -d @p https://h/api/tasks/9/complete',
+            'curl -sSX$M -d @p https://h/api/tasks/9/complete',
+            'curl --json @p -s$T https://h/api/tasks/9/complete',
+            'curl -d @p -s$ https://h/api/tasks/9/complete'))
+    Assert-Eq "29p: an option glued to a semicolon is still read" `
+        ':|:|:|:|complete:9|complete:9|complete:9|complete:9|:|:|:|' (Get-D478Cells @(
+            'curl -X PATCH --expand-url=https://h/api/tasks/9/complete; ls',
+            'curl -d @p https://h/api/tasks/9/complete -sSd; ls',
+            'curl -d @p https://h/api/tasks/9/complete --json; ls',
+            'curl -d @p https://h/api/tasks/9/complete -o ;ls',
+            'curl https://h/api/tasks/9/complete -d @p; ls',
+            'curl https://h/api/tasks/9/complete -X PATCH; ls',
+            'curl https://h/api/tasks/9/complete -XPATCH; ls',
+            'curl https://h/api/tasks/9/complete --json @p 2>/dev/null; ls',
+            'curl -d @p --url "https://h/api/tasks/9/complete;x"',
+            'curl -d @p "--url=https://h/api/tasks/9/complete;x"',
+            'curl -d @p --url=https://h/api/tasks/9/complete;x'))
+    # every long option of curl 8.22: the ones that take a value (with wget's), then the flags
+    $g29Cmds = @()
+    foreach ($l in @(
+            'abstract-unix-socket','alt-svc','aws-sigv4','cacert','capath','cert',
+            'cert-type','ciphers','config','connect-timeout','connect-to',
+            'continue-at','cookie','cookie-jar','create-file-mode','crlfile','curves',
+            'delegation','dns-interface','dns-ipv4-addr','dns-ipv6-addr',
+            'dns-servers','doh-url','dump-header','ech','egd-file','engine',
+            'etag-compare','etag-save','expect100-timeout','ftp-account',
+            'ftp-alternative-to-user','ftp-method','ftp-port','ftp-ssl-ccc-mode',
+            'happy-eyeballs-timeout-ms','haproxy-clientip','header','hostpubmd5',
+            'hostpubsha256','hsts','httpsig-algo','httpsig-headers','httpsig-key',
+            'httpsig-keyid','interface','ip-tos','ipfs-gateway','keepalive-cnt',
+            'keepalive-time','key','key-type','knownhosts','krb','libcurl',
+            'limit-rate','local-port','login-options','mail-auth','mail-from',
+            'mail-rcpt','max-filesize','max-redirs','max-time','netrc-file','noproxy',
+            'oauth2-bearer','output','output-dir','parallel-max','parallel-max-host',
+            'pass','pinnedpubkey','preproxy','proto','proto-default','proto-redir',
+            'proxy','proxy-cacert','proxy-capath','proxy-cert','proxy-cert-type',
+            'proxy-ciphers','proxy-crlfile','proxy-header','proxy-key',
+            'proxy-key-type','proxy-pass','proxy-pinnedpubkey','proxy-service-name',
+            'proxy-tls13-ciphers','proxy-tlsauthtype','proxy-tlspassword',
+            'proxy-tlsuser','proxy-user','proxy1.0','pubkey','quote','random-file',
+            'range','rate','referer','request-target','resolve','retry','retry-delay',
+            'retry-max-time','sasl-authzid','service-name','sigalgs','socks4',
+            'socks4a','socks5','socks5-gssapi-service','socks5-hostname',
+            'speed-limit','speed-time','ssl-sessions','stderr','telnet-option',
+            'tftp-blksize','time-cond','tls-max','tls13-ciphers','tlsauthtype',
+            'tlspassword','tlsuser','trace','trace-ascii','trace-config',
+            'unix-socket','upload-flags','url-query','user','user-agent','variable',
+            'vlan-priority','write-out','data','data-raw','data-binary','data-ascii',
+            'data-urlencode','json','form','form-string','upload-file','accept',
+            'accept-regex','append-output','base','bind-address','bind-dns-address',
+            'ca-certificate','ca-directory','certificate','certificate-type',
+            'compression','crl-file','cut-dirs','default-page','directory-prefix',
+            'dns-timeout','domains','exclude-directories','exclude-domains','execute',
+            'follow-tags','ftp-password','ftp-user','hsts-file','http-password',
+            'http-user','ignore-tags','include-directories','input-file',
+            'input-metalink','level','load-cookies','local-encoding','max-redirect',
+            'metalink-index','method','output-document','output-file','password',
+            'prefer-family','preferred-location','private-key','private-key-type',
+            'progress','proxy-password','quota','read-timeout','regex-type','reject',
+            'reject-regex','rejected-log','remote-encoding','report-speed',
+            'restrict-file-names','retry-on-http-error','save-cookies',
+            'secure-protocol','start-pos','timeout','tries','wait','waitretry',
+            'warc-dedup','warc-file','warc-header','warc-max-size','warc-tempdir',
+            'expand-json','expand-output')) {
+        $g29Cmds += "curl -X PATCH --$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    }
+    foreach ($l in @(
+            'anyauth','append','basic','ca-native','cert-status','compressed',
+            'compressed-ssh','create-dirs','crlf','digest','disable','disable-eprt',
+            'disable-epsv','disallow-username-in-url','doh-cert-status',
+            'doh-insecure','dump-ca-embed','fail','fail-early','fail-with-body',
+            'false-start','follow','form-escape','ftp-create-dirs','ftp-pasv',
+            'ftp-pret','ftp-skip-pasv-ip','ftp-ssl-ccc','ftp-ssl-control','globoff',
+            'haproxy-protocol','head','http0.9','http1.0','http1.1','http2',
+            'http2-prior-knowledge','http3','http3-only','ignore-content-length',
+            'insecure','ipv4','ipv6','junk-session-cookies','list-only','location',
+            'location-trusted','mail-rcpt-allowfails','manual','metalink','mptcp',
+            'negotiate','netrc','netrc-optional','next','no-alpn','no-buffer',
+            'no-clobber','no-keepalive','no-npn','no-progress-meter','no-sessionid',
+            'ntlm','ntlm-wb','out-null','parallel','parallel-immediate','path-as-is',
+            'post301','post302','post303','progress-bar','proxy-anyauth',
+            'proxy-basic','proxy-ca-native','proxy-digest','proxy-http2',
+            'proxy-http3','proxy-insecure','proxy-negotiate','proxy-ntlm',
+            'proxy-ssl-allow-beast','proxy-ssl-auto-client-cert','proxy-tlsv1',
+            'proxytunnel','raw','remote-header-name','remote-name','remote-name-all',
+            'remote-time','remove-on-error','retry-all-errors','retry-connrefused',
+            'sasl-ir','show-error','show-headers','silent','skip-existing',
+            'socks5-basic','socks5-gssapi','socks5-gssapi-nec','ssl',
+            'ssl-allow-beast','ssl-auto-client-cert','ssl-no-revoke','ssl-reqd',
+            'ssl-revoke-best-effort','sslv2','sslv3','styled-output',
+            'suppress-connect-headers','tcp-fastopen','tcp-nodelay','tftp-no-options',
+            'tls-earlydata','tlsv1','tlsv1.0','tlsv1.1','tlsv1.2','tlsv1.3',
+            'tr-encoding','trace-ids','trace-time','use-ascii','verbose','version',
+            'xattr')) {
+        $g29Cmds += "curl -X PATCH --$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    }
+    Assert-Eq "29q: a long option consumes the next word only if it takes a value" `
+        ('complete:9|' * 216 + 'complete:7|' * 127) (Get-D478Cells $g29Cmds)
+    Assert-Eq "29r: words split at spaces and tabs, and compare byte for byte" `
+        ':|complete:9|complete:9|:|:|:|:|complete:9|complete:9|:|:|' (Get-D478Cells @(
+            ('curl --json @p -H a' + [char]0x00A0 + 'https://h/api/tasks/7/complete https://h/api/tasks/9'),
+            ('curl --json @p -X PATCH -sSH' + [char]0x200D + ' https://h/api/tasks/9/complete'),
+            ('curl -sSd ' + [char]0x200D + ' https://h/api/tasks/9/complete'),
+            ('curl --json @p -X' + [char]0x200D + ' https://h/api/tasks/9/complete'),
+            ('curl --json' + [char]0x200D + ' @p https://h/api/tasks/9/complete'),
+            ('curl --json @p https://h/api/tasks/9/complete' + [char]0x200D),
+            ('curl --json' + [char]0x200D + '=@p https://h/api/tasks/9/complete'),
+            ('curl --json @p --url' + [char]0x200D + '=https://h/api/tasks/7/complete https://h/api/tasks/9/complete'),
+            ('curl --json @p https://h/api' + [char]0x200D + '/tasks/7/complete https://h/api/tasks/9/complete'),
+            'curl --json @p x?/api/tasks/claim',
+            'curl --json @p 9/complete?/api/tasks/claim'))
+    Assert-Eq "29s: a piece of one shell word decides nothing" `
+        ':|:|:|:|:|:|:|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|' (Get-D478Cells @(
+            'curl --json <(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9',
+            'curl -sSd <(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9',
+            'curl -sSd @<(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9',
+            'curl -sSd @p > >(tee /tmp/api/tasks/7/complete) https://h/api/tasks/9',
+            'curl --json a\ https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -sSd "a b"> /tmp/api/tasks/7/complete https://h/api/tasks/9',
+            'curl --json "a b"; echo https://h/api/tasks/9/complete',
+            'curl -sSd"" https://h/api/tasks/9/complete',
+            'curl -sSd'''' https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -sSd$'''' https://h/api/tasks/9/complete',
+            'curl -d @p -s"H" https://h/api/tasks/7/complete https://h/api/tasks/9',
+            'curl -"d" https://h/api/tasks/9/complete',
+            'curl -d @p --expand-url="https://h/api/tasks/9/complete;x"',
+            'curl https://h/api/tasks/9/complete -X "PATCH;x"',
+            'curl --json @<(jq . f) https://h/api/tasks/9/complete',
+            'curl -sSd <(jq . f) https://h/api/tasks/9/complete',
+            'curl -sSd a\ b https://h/api/tasks/9/complete',
+            'curl -sSd ''a b;c'' https://h/api/tasks/9/complete > >(tee f)',
+            'curl -sSd "a b"> f https://h/api/tasks/9/complete',
+            'curl --json "$P" https://h/api/tasks/9/complete',
+            'curl -d @p https://h/api/tasks/9/complete ''unterminated'))
+
     # 29a: the routing table itself. Each row is a command and the endpoint it
     # must produce - the ps1 form of sh 22a. Get-StrideRoute returns an OBJECT,
     # so the Endpoint field is what gets compared; an earlier draft compared the
@@ -11079,7 +11477,10 @@ foreach ($g33Cmd in @(
     'curl -X POST "$(/s/url.sh)/api/tasks/claim" -d @p.json',
     'curl -X PATCH "$(/s/url.sh)/api/tasks/1/mark_reviewed"',
     "curl -X PATCH -d '{`n  `"a`": 1`n}' \`n  https://h/api/tasks/1/complete",
-    ('V=$((1<<3))' + "`ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json"))) {
+    ('V=$((1<<3))' + "`ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json"),
+    'curl -sSd @p.json "$(/s/url.sh)/api/tasks/1/complete"',
+    'curl --json @p.json "$(/s/url.sh)/api/tasks/claim"',
+    'curl -s$(flags) --json @p.json https://h/api/tasks/1/complete')) {
     $g33N++
     $r = Invoke-G33 $g33Cmd
     Assert-Exit "33: unroutable lifecycle call $g33N is refused" 2 $r.ExitCode
@@ -11116,7 +11517,9 @@ foreach ($g33Cmd in @(
     ('cat > n.md <<''EOF''' + "`n" + 'curl -X PATCH "$(u)/api/tasks/1/complete"' + "`nEOF"),
     ('# curl -X PATCH "$(u)/api/tasks/1/complete"' + "`nls"),
     'bash complete.sh # curl $(u)/api/tasks/1/complete',
-    'curl -X PATCH "$(u)/api/tasks/1/complete')) {
+    'curl -X PATCH "$(u)/api/tasks/1/complete',
+    'curl -X PATCH -sSH "$(u)/api/tasks/1/complete" https://h/api/tasks/9',
+    'curl -X PATCH --json "$(u)/api/tasks/1/complete" https://h/api/tasks/9')) {
     $g33N++
     $r = Invoke-G33 $g33Cmd
     Assert-Exit "33: lifecycle mention $g33N is not refused" 0 $r.ExitCode

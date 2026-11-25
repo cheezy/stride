@@ -1295,6 +1295,21 @@ HOIST2_JSON='{"tool_input":{"command":"URL=\"$STRIDE_API_URL/api/tasks/1234/comp
 OUTPUT=$(echo "$HOIST2_JSON" | CLAUDE_PROJECT_DIR="$PROJ" bash "$HOOK_SCRIPT" pre 2>&1)
 assert_contains "5aq: two-line hoisted URL still runs after_doing" "after_doing_executed" "$OUTPUT"
 
+# 5bk (D478): a bundled completion runs after_doing, once
+BUNDLED_JSON='{"tool_input":{"command":"curl -sSd @payload.json https://h/api/tasks/9/complete"}}'
+OUTPUT=$(echo "$BUNDLED_JSON" | CLAUDE_PROJECT_DIR="$PROJ" bash "$HOOK_SCRIPT" pre 2>&1)
+assert_eq "5bk: a bundled completion runs after_doing once" 1 \
+  "$(printf '%s' "$OUTPUT" | grep -c '"hook": *"after_doing"')"
+OUTPUT=$(echo "$BUNDLED_JSON" | CLAUDE_PROJECT_DIR="$PROJ" bash "$HOOK_SCRIPT" post 2>&1)
+assert_eq "5bk: a bundled completion runs before_review once" 1 \
+  "$(printf '%s' "$OUTPUT" | grep -c '"hook": *"before_review"')"
+
+# 5bl-5bm (D478): an option value that names a task's route does not run a section
+assert_no_route "5bl: a bundled -H value is not the URL" \
+  '{"tool_input":{"command":"curl -X PATCH -sSH https://h/api/tasks/7/complete https://h/api/tasks/9"}}'
+assert_no_route "5bm: a --json value is not the URL" \
+  '{"tool_input":{"command":"curl -X PATCH --json https://h/api/tasks/7/complete https://h/api/tasks/9"}}'
+
 # ============================================================
 # Test Group 6: Edge cases
 # ============================================================
@@ -3261,6 +3276,22 @@ STRIDE
     FAIL=$((FAIL + 1))
   fi
   rm -rf "$PUT_DIR" "$STUB_DIR"
+
+  # 8a2 (D478): a bundled completion uploads for the task its URL names, once for
+  # each capture, although the cache still holds the task before it
+  B8_DIR=$(mktemp -d)
+  B8_STUB=$(mktemp -d)
+  B8_FIXTURE="$B8_DIR/curl-call.txt"
+  make_curl_stub "$B8_STUB" "$B8_FIXTURE" 0
+  (
+    setup_put_repo "$B8_DIR" || exit 1
+    COMPLETE_JSON='{"tool_input":{"command":"curl -sSd @p.json https://stride.example.com/api/tasks/9/complete -H \"Authorization: Bearer test_token_abc123\""}}'
+    echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$B8_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  )
+  assert_eq "8a2: a bundled completion uploads for task 9, once for each capture" \
+    "/api/tasks/9/changed_files|/api/tasks/9/changed_files" \
+    "$(grep -o '/api/tasks/[0-9]*/changed_files' "$B8_FIXTURE" 2>/dev/null | tr '\n' '|' | sed 's/|$//')"
+  rm -rf "$B8_DIR" "$B8_STUB"
 
   # 8b: No Authorization header in $COMMAND → no PUT call
   NOTOK_DIR=$(mktemp -d)
@@ -7381,6 +7412,346 @@ UNROUTED_OUT=$(
 assert_eq "22g: which unrouted commands are lifecycle calls" \
   "complete|claim|mark_reviewed||||||" "$UNROUTED_OUT"
 
+# 22h-22l (D478): short options are read letter by letter, as curl reads them, and
+# --json is a body. Each cell is "<endpoint>:<numeric-task-id>". stride-hook.ps1's
+# suite pins the same rows (29h-29l), so the twins cannot drift.
+D478_OUT=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  r() { stride_route_command "" "$1"; printf '%s:%s|' "$STRIDE_ROUTE_ENDPOINT" "$STRIDE_ROUTE_TASK_ID"; }
+  r 'curl -sSd @p https://h/api/tasks/claim'
+  r 'curl --json @p https://h/api/tasks/claim'
+  r 'curl --json=@p https://h/api/tasks/claim'
+  r 'curl -sSF a=b https://h/api/tasks/claim'
+  r 'curl -sSd @p https://h/api/tasks/9/complete'
+  r 'curl --json @p https://h/api/tasks/9/complete'
+  r 'curl https://h/api/tasks/9/complete --json @p'
+  r 'curl -sS -d @p https://h/api/tasks/9/complete'
+  r 'curl -sSXPATCH https://h/api/tasks/9/complete'
+  r 'curl -sSX PATCH https://h/api/tasks/9/complete'
+  r 'curl -sSdX https://h/api/tasks/9/complete'
+  r 'curl -sSdG https://h/api/tasks/9/complete'
+  r 'curl -sSG -d @p https://h/api/tasks/claim'
+  r 'curl -sSGd @p https://h/api/tasks/claim'
+  r 'curl -T f https://h/api/tasks/claim'
+  r 'curl -sST f https://h/api/tasks/claim'
+  r 'curl --upload-file f https://h/api/tasks/claim'
+  r 'curl -sST f -X PATCH https://h/api/tasks/9/complete'
+  r 'curl -sSd x -T f https://h/api/tasks/claim'
+  r 'curl -sS https://h/api/tasks/9/complete'
+  printf '\n'
+  r 'curl -d@p https://h/api/tasks/9/complete'
+  r 'curl -d{} https://h/api/tasks/9/complete'
+  r 'curl -XPATCH https://h/api/tasks/9/complete'
+  r 'curl -sSd@p https://h/api/tasks/9/complete'
+  r 'curl -sSFa=b https://h/api/tasks/9/complete'
+  r 'curl -sSfL -X PATCH https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -sSo/dev/null https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -so- https://h/api/tasks/9/complete'
+  r 'curl -d @- https://h/api/tasks/9/complete'
+  r 'curl -d - https://h/api/tasks/9/complete'
+  r 'curl -X PATCH - https://h/api/tasks/9/complete'
+  r 'curl -d @p https://h/api/tasks/9/complete | tee -'
+  r 'wget -nv --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qO- --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qO - --method=PATCH https://h/api/tasks/9/complete'
+  printf '\n'
+  r 'curl -X POST -sSd https://h/api/tasks/7/complete https://h/api/tasks'
+  r 'curl -X PATCH --json https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH --json=https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH -sSF a=https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH -sSH https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH -sSo https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -sSd https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -sSd@https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -sSX https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -sSXhttps://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -sSd -X https://h/api/tasks/7/complete'
+  printf '\n'
+  r 'curl -X PATCH https://h/api/tasks/9/complete -sSd'
+  r 'curl -X PATCH https://h/api/tasks/9/complete -d'
+  r 'curl -X PATCH https://h/api/tasks/9/complete -sSo'
+  r 'curl -X PATCH https://h/api/tasks/9/complete --json'
+  r 'curl -d @p https://h/api/tasks/9/complete -sSX'
+  r 'curl -d @p https://h/api/tasks/9/complete --url'
+  r 'curl -d @p https://h/api/tasks/9/complete --json | tee r'
+  r '( curl -d @p https://h/api/tasks/9/complete -sSd )'
+  r 'curl -d @p https://h/api/tasks/7/complete -sSd ; curl -d @p https://h/api/tasks/9/complete'
+  r $'curl -d @p https://h/api/tasks/7/complete -sSd\ncurl -d @p https://h/api/tasks/9/complete'
+  r 'curl -d @p https://h/api/tasks/9/complete ; curl -sSd'
+  r 'curl -sSd'
+  r 'curl -d @p https://h/api/tasks/9/complete -sS'
+  printf '\n'
+  # every short option letter of curl but X and G, which set the method (22h, 22j,
+  # 22k), alone and in a bundle: first the ones that take a value, so the second
+  # URL is read, then the ones that do not
+  for l in A b c C d D e E F H K m o P Q r t T u U w x y Y z; do
+    r "curl -X PATCH -$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    r "curl -X PATCH -sS$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    r "curl -X PATCH -sS${l}https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+  done
+  for l in '#' 0 1 2 3 4 6 : a B f g h i I j J k l L M n N O p q R s S v V Z; do
+    r "curl -X PATCH -$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+    r "curl -X PATCH -sS$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+  done
+)
+d478_row() { printf '%s' "$D478_OUT" | sed -n "$1p"; }
+assert_eq "22h: bundled -d and --json completions route" \
+  "claim:|claim:|claim:|claim:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|:|:|:|:|:|complete:9|claim:|:|" "$(d478_row 1)"
+assert_eq "22i: an attached bundled value consumes nothing" \
+  "complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|" "$(d478_row 2)"
+assert_eq "22j: an option value never supplies the URL" \
+  ":|:|:|:|:|:|complete:9|complete:9|:|:|complete:7|" "$(d478_row 3)"
+assert_eq "22k: a trailing value option is harmless" \
+  ":|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|:|complete:9|" "$(d478_row 4)"
+D478_CELLS=""
+for _ in $(seq 75); do D478_CELLS="${D478_CELLS}complete:9|"; done
+for _ in $(seq 64); do D478_CELLS="${D478_CELLS}complete:7|"; done
+assert_eq "22l: a letter consumes the next word only if it takes a value and ends its word" \
+  "$D478_CELLS" "$(d478_row 5)"
+
+# 22m-22s (D478, review): what else could supply the URL or a method. The ps1 twin
+# pins the same rows (29m-29s).
+D478_OUT=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  r() { stride_route_command "" "$1"; printf '%s:%s|' "$STRIDE_ROUTE_ENDPOINT" "$STRIDE_ROUTE_TASK_ID"; }
+  r 'curl -X PATCH -sSH > f https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -sSH 2> f https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -sSH>f https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -sSH&>f https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -X PATCH "$Q">/tmp/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl -X PATCH -sSH 2> /tmp/api/tasks/7/complete hdr https://h/api/tasks/9'
+  r 'curl --json 2> /tmp/api/tasks/7/complete @p https://h/api/tasks/9'
+  r 'curl -X PATCH -d @p> /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH -d @- <<< /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH 12> /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -X PATCH -sSd>f https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl https://h/api/tasks/9/complete -sSd 2>&1 | tee r'
+  r 'curl https://h/api/tasks/9/complete -sSd 2>/dev/null'
+  r 'curl -d @p https://h/api/tasks/9/complete -o >'
+  r 'curl -sSd 2>&1 @p https://h/api/tasks/9/complete'
+  r 'curl -sSd 2> e @p https://h/api/tasks/9/complete'
+  r 'curl -sSd >"$F" @p https://h/api/tasks/9/complete'
+  r 'curl -sSd @p https://h/api/tasks/9/complete 2>&1'
+  r 'curl -sSd @p https://h/api/tasks/9/complete &> e'
+  r 'curl https://h/api/tasks/9/complete -sSd >/dev/null'
+  r 'curl -sSd <(f) https://h/api/tasks/9/complete'
+  r 'curl -d @p https://h/api/tasks/9/complete>f'
+  r 'curl -X PATCH x>/tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -sSd @p -H "<x>" https://h/api/tasks/9/complete'
+  r 'curl -sSd @p -w a\> https://h/api/tasks/9/complete'
+  r 'curl -sSd <(echo hi) https://h/api/tasks/9/complete'
+  r 'curl -d@<(echo hi) https://h/api/tasks/9/complete'
+  r 'curl -X PATCH https://h/api/tasks/9/complete -d @- <<EOF'
+  printf '\n'
+  r 'wget -b -q https://h/api/tasks/9/complete'
+  r 'wget -qb -q https://h/api/tasks/9/complete'
+  r 'wget -qb --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qb -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -c -q https://h/api/tasks/9/complete'
+  r 'wget -qc -q https://h/api/tasks/9/complete'
+  r 'wget -qc --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qc -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -d -q https://h/api/tasks/9/complete'
+  r 'wget -qd -q https://h/api/tasks/9/complete'
+  r 'wget -qd --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qd -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -E -q https://h/api/tasks/9/complete'
+  r 'wget -qE -q https://h/api/tasks/9/complete'
+  r 'wget -qE --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qE -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -F -q https://h/api/tasks/9/complete'
+  r 'wget -qF -q https://h/api/tasks/9/complete'
+  r 'wget -qF --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qF -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -H -q https://h/api/tasks/9/complete'
+  r 'wget -qH -q https://h/api/tasks/9/complete'
+  r 'wget -qH --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qH -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -K -q https://h/api/tasks/9/complete'
+  r 'wget -qK -q https://h/api/tasks/9/complete'
+  r 'wget -qK --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qK -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -m -q https://h/api/tasks/9/complete'
+  r 'wget -qm -q https://h/api/tasks/9/complete'
+  r 'wget -qm --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qm -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -r -q https://h/api/tasks/9/complete'
+  r 'wget -qr -q https://h/api/tasks/9/complete'
+  r 'wget -qr --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qr -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -x -q https://h/api/tasks/9/complete'
+  r 'wget -qx -q https://h/api/tasks/9/complete'
+  r 'wget -qx --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -qx -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -b'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -c'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -d'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -E'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -F'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -H'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -K'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -m'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -r'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -x'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -qc'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -nc'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -nd'
+  r 'wget --method=PATCH https://h/api/tasks/9/complete -nH'
+  r 'wget -nc -q https://h/api/tasks/9/complete'
+  r 'wget -nc --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -nc -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -nd -q https://h/api/tasks/9/complete'
+  r 'wget -nd --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -nd -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -nH -q https://h/api/tasks/9/complete'
+  r 'wget -nH --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -nH -q --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget -np --method=PATCH https://h/api/tasks/9/complete'
+  r 'wget --method PATCH -O /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'wget --method=PATCH --input-file /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'wget --method=PATCH --directory-prefix /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'wget -qdO- https://h/api/tasks/9/complete'
+  r 'wget --method PATCH --body-file p https://h/api/tasks/9/complete'
+  r 'wget --post-data https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'wget --method=PATCH --output-document /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  printf '\n'
+  r 'curl -s$FLAGS https://h/api/tasks/9/complete'
+  r 'curl -s$FLAGS -d @p https://h/api/tasks/9/complete'
+  r 'curl -s${FLAGS} https://h/api/tasks/9/complete'
+  r 'curl -s$X https://h/api/tasks/9/complete -X PATCH'
+  r 'curl -s$d -X PATCH https://h/api/tasks/9/complete'
+  r 'curl -sG$X -d @p https://h/api/tasks/9/complete'
+  r 'curl -sSX$M -d @p https://h/api/tasks/9/complete'
+  r 'curl --json @p -s$T https://h/api/tasks/9/complete'
+  r 'curl -d @p -s$ https://h/api/tasks/9/complete'
+  printf '\n'
+  r 'curl -X PATCH --expand-url=https://h/api/tasks/9/complete; ls'
+  r 'curl -d @p https://h/api/tasks/9/complete -sSd; ls'
+  r 'curl -d @p https://h/api/tasks/9/complete --json; ls'
+  r 'curl -d @p https://h/api/tasks/9/complete -o ;ls'
+  r 'curl https://h/api/tasks/9/complete -d @p; ls'
+  r 'curl https://h/api/tasks/9/complete -X PATCH; ls'
+  r 'curl https://h/api/tasks/9/complete -XPATCH; ls'
+  r 'curl https://h/api/tasks/9/complete --json @p 2>/dev/null; ls'
+  r 'curl -d @p --url "https://h/api/tasks/9/complete;x"'
+  r 'curl -d @p "--url=https://h/api/tasks/9/complete;x"'
+  r 'curl -d @p --url=https://h/api/tasks/9/complete;x'
+  printf '\n'
+  # every long option of curl 8.22: the ones that take a value (with wget's), then the flags
+  for l in \
+    abstract-unix-socket alt-svc aws-sigv4 cacert capath cert cert-type ciphers config \
+    connect-timeout connect-to continue-at cookie cookie-jar create-file-mode crlfile \
+    curves delegation dns-interface dns-ipv4-addr dns-ipv6-addr dns-servers doh-url \
+    dump-header ech egd-file engine etag-compare etag-save expect100-timeout \
+    ftp-account ftp-alternative-to-user ftp-method ftp-port ftp-ssl-ccc-mode \
+    happy-eyeballs-timeout-ms haproxy-clientip header hostpubmd5 hostpubsha256 hsts \
+    httpsig-algo httpsig-headers httpsig-key httpsig-keyid interface ip-tos \
+    ipfs-gateway keepalive-cnt keepalive-time key key-type knownhosts krb libcurl \
+    limit-rate local-port login-options mail-auth mail-from mail-rcpt max-filesize \
+    max-redirs max-time netrc-file noproxy oauth2-bearer output output-dir \
+    parallel-max parallel-max-host pass pinnedpubkey preproxy proto proto-default \
+    proto-redir proxy proxy-cacert proxy-capath proxy-cert proxy-cert-type \
+    proxy-ciphers proxy-crlfile proxy-header proxy-key proxy-key-type proxy-pass \
+    proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype \
+    proxy-tlspassword proxy-tlsuser proxy-user proxy1.0 pubkey quote random-file range \
+    rate referer request-target resolve retry retry-delay retry-max-time sasl-authzid \
+    service-name sigalgs socks4 socks4a socks5 socks5-gssapi-service socks5-hostname \
+    speed-limit speed-time ssl-sessions stderr telnet-option tftp-blksize time-cond \
+    tls-max tls13-ciphers tlsauthtype tlspassword tlsuser trace trace-ascii \
+    trace-config unix-socket upload-flags url-query user user-agent variable \
+    vlan-priority write-out data data-raw data-binary data-ascii data-urlencode json \
+    form form-string upload-file accept accept-regex append-output base bind-address \
+    bind-dns-address ca-certificate ca-directory certificate certificate-type \
+    compression crl-file cut-dirs default-page directory-prefix dns-timeout domains \
+    exclude-directories exclude-domains execute follow-tags ftp-password ftp-user \
+    hsts-file http-password http-user ignore-tags include-directories input-file \
+    input-metalink level load-cookies local-encoding max-redirect metalink-index \
+    method output-document output-file password prefer-family preferred-location \
+    private-key private-key-type progress proxy-password quota read-timeout regex-type \
+    reject reject-regex rejected-log remote-encoding report-speed restrict-file-names \
+    retry-on-http-error save-cookies secure-protocol start-pos timeout tries wait \
+    waitretry warc-dedup warc-file warc-header warc-max-size warc-tempdir \
+    expand-json expand-output; do
+    r "curl -X PATCH --$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+  done
+  for l in \
+    anyauth append basic ca-native cert-status compressed compressed-ssh create-dirs \
+    crlf digest disable disable-eprt disable-epsv disallow-username-in-url \
+    doh-cert-status doh-insecure dump-ca-embed fail fail-early fail-with-body \
+    false-start follow form-escape ftp-create-dirs ftp-pasv ftp-pret ftp-skip-pasv-ip \
+    ftp-ssl-ccc ftp-ssl-control globoff haproxy-protocol head http0.9 http1.0 http1.1 \
+    http2 http2-prior-knowledge http3 http3-only ignore-content-length insecure ipv4 \
+    ipv6 junk-session-cookies list-only location location-trusted mail-rcpt-allowfails \
+    manual metalink mptcp negotiate netrc netrc-optional next no-alpn no-buffer \
+    no-clobber no-keepalive no-npn no-progress-meter no-sessionid ntlm ntlm-wb \
+    out-null parallel parallel-immediate path-as-is post301 post302 post303 \
+    progress-bar proxy-anyauth proxy-basic proxy-ca-native proxy-digest proxy-http2 \
+    proxy-http3 proxy-insecure proxy-negotiate proxy-ntlm proxy-ssl-allow-beast \
+    proxy-ssl-auto-client-cert proxy-tlsv1 proxytunnel raw remote-header-name \
+    remote-name remote-name-all remote-time remove-on-error retry-all-errors \
+    retry-connrefused sasl-ir show-error show-headers silent skip-existing \
+    socks5-basic socks5-gssapi socks5-gssapi-nec ssl ssl-allow-beast \
+    ssl-auto-client-cert ssl-no-revoke ssl-reqd ssl-revoke-best-effort sslv2 sslv3 \
+    styled-output suppress-connect-headers tcp-fastopen tcp-nodelay tftp-no-options \
+    tls-earlydata tlsv1 tlsv1.0 tlsv1.1 tlsv1.2 tlsv1.3 tr-encoding trace-ids \
+    trace-time use-ascii verbose version xattr; do
+    r "curl -X PATCH --$l https://h/api/tasks/7/complete https://h/api/tasks/9/complete"
+  done
+  printf '\n'
+  r $'curl --json @p -H a\xc2\xa0https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r $'curl --json @p -X PATCH -sSH\xe2\x80\x8d https://h/api/tasks/9/complete'
+  r $'curl -sSd \xe2\x80\x8d https://h/api/tasks/9/complete'
+  r $'curl --json @p -X\xe2\x80\x8d https://h/api/tasks/9/complete'
+  r $'curl --json\xe2\x80\x8d @p https://h/api/tasks/9/complete'
+  r $'curl --json @p https://h/api/tasks/9/complete\xe2\x80\x8d'
+  r $'curl --json\xe2\x80\x8d=@p https://h/api/tasks/9/complete'
+  r $'curl --json @p --url\xe2\x80\x8d=https://h/api/tasks/7/complete https://h/api/tasks/9/complete'
+  r $'curl --json @p https://h/api\xe2\x80\x8d/tasks/7/complete https://h/api/tasks/9/complete'
+  r 'curl --json @p x?/api/tasks/claim'
+  r 'curl --json @p 9/complete?/api/tasks/claim'
+  printf '\n'
+  r 'curl --json <(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9'
+  r 'curl -sSd <(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9'
+  r 'curl -sSd @<(cat /tmp/api/tasks/7/complete) https://h/api/tasks/9'
+  r 'curl -sSd @p > >(tee /tmp/api/tasks/7/complete) https://h/api/tasks/9'
+  r 'curl --json a\ https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -sSd "a b"> /tmp/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl --json "a b"; echo https://h/api/tasks/9/complete'
+  r 'curl -sSd"" https://h/api/tasks/9/complete'
+  r $'curl -sSd\'\' https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r $'curl -sSd$\'\' https://h/api/tasks/9/complete'
+  r 'curl -d @p -s"H" https://h/api/tasks/7/complete https://h/api/tasks/9'
+  r 'curl -"d" https://h/api/tasks/9/complete'
+  r 'curl -d @p --expand-url="https://h/api/tasks/9/complete;x"'
+  r 'curl https://h/api/tasks/9/complete -X "PATCH;x"'
+  r 'curl --json @<(jq . f) https://h/api/tasks/9/complete'
+  r 'curl -sSd <(jq . f) https://h/api/tasks/9/complete'
+  r 'curl -sSd a\ b https://h/api/tasks/9/complete'
+  r $'curl -sSd \'a b;c\' https://h/api/tasks/9/complete > >(tee f)'
+  r 'curl -sSd "a b"> f https://h/api/tasks/9/complete'
+  r 'curl --json "$P" https://h/api/tasks/9/complete'
+  r $'curl -d @p https://h/api/tasks/9/complete \'unterminated'
+)
+assert_eq "22m: a redirection is neither an option value nor a URL" \
+  "complete:9|complete:9|complete:9|complete:9|complete:9|:|:|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|:|complete:9|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|" "$(d478_row 1)"
+assert_eq "22n: a wget flag implies no body, and a listed one swallows one word" \
+  ":|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|:|:|complete:9|:|:|complete:9|:|:|complete:9|complete:9|:|:|:|:|complete:9|:|:|" "$(d478_row 2)"
+assert_eq "22o: the letters of an expansion decide nothing" \
+  ":|complete:9|:|complete:9|complete:9|:|complete:9|complete:9|complete:9|" "$(d478_row 3)"
+assert_eq "22p: an option glued to a semicolon is still read" \
+  ":|:|:|:|complete:9|complete:9|complete:9|complete:9|:|:|:|" "$(d478_row 4)"
+D478_CELLS=""
+for _ in $(seq 216); do D478_CELLS="${D478_CELLS}complete:9|"; done
+for _ in $(seq 127); do D478_CELLS="${D478_CELLS}complete:7|"; done
+assert_eq "22q: a long option consumes the next word only if it takes a value" \
+  "$D478_CELLS" "$(d478_row 5)"
+assert_eq "22r: words split at spaces and tabs, and compare byte for byte" \
+  ":|complete:9|complete:9|:|:|:|:|complete:9|complete:9|:|:|" "$(d478_row 6)"
+assert_eq "22s: a piece of one shell word decides nothing" \
+  ":|:|:|:|:|:|:|:|:|:|:|:|:|:|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|complete:9|" "$(d478_row 7)"
+
 # ============================================================
 # Test Group 23: D226 — per-task snapshot base isolation
 # ============================================================
@@ -11423,7 +11794,10 @@ for G32_CMD in \
   'curl -X POST \"$(/s/url.sh)/api/tasks/claim\" -d @p.json' \
   'curl -X PATCH \"$(/s/url.sh)/api/tasks/1/mark_reviewed\"' \
   'curl -X PATCH -d '"'"'{\n  \"a\": 1\n}'"'"' \\\n  https://h/api/tasks/1/complete' \
-  'V=$((1<<3))\ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json'
+  'V=$((1<<3))\ncurl -X PATCH https://h/api/tasks/1/complete -d @p.json' \
+  'curl -sSd @p.json \"$(/s/url.sh)/api/tasks/1/complete\"' \
+  'curl --json @p.json \"$(/s/url.sh)/api/tasks/claim\"' \
+  'curl -s$(flags) --json @p.json https://h/api/tasks/1/complete'
 do
   G32_N=$((G32_N + 1))
   g32_run "$G32_CMD"
@@ -11482,7 +11856,9 @@ for G32_CMD in \
   'cat > n.md <<'"'EOF'"'\ncurl -X PATCH \"$(u)/api/tasks/1/complete\"\nEOF' \
   '# curl -X PATCH \"$(u)/api/tasks/1/complete\"\nls' \
   'bash complete.sh # curl $(u)/api/tasks/1/complete' \
-  'curl -X PATCH \"$(u)/api/tasks/1/complete'
+  'curl -X PATCH \"$(u)/api/tasks/1/complete' \
+  'curl -X PATCH -sSH \"$(u)/api/tasks/1/complete\" https://h/api/tasks/9' \
+  'curl -X PATCH --json \"$(u)/api/tasks/1/complete\" https://h/api/tasks/9'
 do
   G32_N=$((G32_N + 1))
   g32_run "$G32_CMD"

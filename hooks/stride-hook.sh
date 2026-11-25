@@ -1459,14 +1459,14 @@ record_diff_upload_state() {
 #   * a URL variable ASSIGNED TWICE in one command — which branch bash took is
 #     not knowable here, and guessing decides both the section and the task the
 #     changed_files diff is PUT to, so resolution is declined outright;
-#   * wget's `-c -r -b -E -x -K`, which take no value there but do in curl, so
-#     one placed immediately before the URL swallows it. Keying the option table
-#     off the client would double the surface that must stay byte-identical
-#     between this file and the .ps1 mirror;
+#   * wget's `-b -c -d -E -F -H -K -m -r -x`, which take no value there but do in
+#     curl, so one placed immediately before the URL swallows it, alone or as the
+#     last letter of a word of short options: `-qc`, and `-nc -nd -nH`, which are
+#     single options to wget. Keying the option table off the client would double
+#     the surface that must stay byte-identical between this file and the .ps1
+#     mirror;
 #   * a URL variable assigned through a builtin (`export U=…`, `declare U=…`) in
 #     a command of its own, because only a bare assignment is recorded;
-#   * curl's `--json` without `-X`, which the method rule does not read as a
-#     body, so the call looks like a GET;
 #   * a `$(curl …)` in an unquoted heredoc body, which bash runs: heredoc bodies
 #     are payload text here, and reading them as commands is what D220 removed.
 
@@ -1731,7 +1731,7 @@ _stride_strip_heredocs() {
 # Start a fresh shell segment (new command position, no client, no URL).
 _stride_seg_reset() {
   _s_pos=1; _s_client=""; _s_method=""; _s_implied=""
-  _s_ep=""; _s_id=""; _s_urlseen=0; _s_next=""
+  _s_ep=""; _s_id=""; _s_urlseen=0; _s_next=""; _s_redir=0
   return 0
 }
 
@@ -1766,6 +1766,7 @@ _stride_take_url() {
   case "$_u_t" in */api/tasks/*) : ;; *) return 0 ;; esac
   _s_urlseen=1
   _u_p="${_u_t%%\?*}"; _u_p="${_u_p%%#*}"; _u_p="${_u_p%/}"
+  case "$_u_p" in */api/tasks/*) : ;; *) return 0 ;; esac   # only in the query or the fragment
   _u_r="${_u_p#*/api/tasks/}"
   if [ "$_u_r" = "claim" ]; then
     _s_ep=claim; _s_id=""
@@ -1811,6 +1812,163 @@ _stride_seg_eval() {
   return 0
 }
 
+# Decide a segment at the point where its command ENDS. curl refuses an option
+# with no word left to be its value and sends nothing, so nothing may route
+# (D478). Not for a `$(` or a backtick, where the pending value has only begun, and
+# not for wget, where the word may be one of the flags the table reads as curl's.
+_stride_seg_close() {
+  [ "$_s_redir" -eq 0 ] || return 0
+  case "$_s_client:$_s_next" in *:|wget:value) : ;; *) return 0 ;; esac
+  _stride_seg_eval
+  return 0
+}
+
+# Read one word of short options, alone (`-d`) or bundled (`-sSd`), the way curl
+# does: letter by letter up to the first one that takes a value. The rest of the
+# word is that value; only when nothing is left does the next word become it, so
+# `-sSd @p` consumes `@p` and `-sSd@p` consumes nothing (D478). Every curl letter
+# that takes a value is listed, because a letter this table does not know leaves
+# its value to be read as the request URL.
+#
+# A `$` or a backtick ends the reading: what the shell puts there is not known
+# here, so its letters decide nothing. An upload (T) is a body, but curl sends it
+# as PUT, which no lifecycle endpoint accepts. The table is the same for wget, but
+# what a body letter implies is not: to wget d and F are flags, and reading them as
+# a POST would run a section for a plain GET.
+_stride_short_options() {
+  _so_w="${1#-}"
+  _so_f="${_so_w%%[AbcCdDeEFHKmoPQrtTuUwxXyYz\$\`]*}"       # flags before it
+  case "$_so_f" in *G*) _s_method=GET ;; esac
+  # By length, not `#"$_so_f"`, which is quadratic in a long word.
+  _so_w="${_so_w:${#_so_f}}"
+  case "$_so_w" in ''|[\$\`]*) return 0 ;; esac
+  _so_v="${_so_w:1}"
+  case "$_so_w" in
+    X*) if [ -n "$_so_v" ]; then _s_method="$_so_v"; else _s_next=method; fi
+        return 0 ;;
+    [dFT]*)
+      if [ "$_s_client" = curl ] && [ -z "$_s_implied" ]; then
+        case "$_so_w" in T*) _s_implied=PUT ;; *) _s_implied=POST ;; esac
+      fi ;;
+  esac
+  [ -n "$_so_v" ] || _s_next=value
+  return 0
+}
+
+# Read one option word of a client's command; return 1 when it is not an option.
+# The long options of curl 8.22 that take a value are listed, for the reason the
+# short ones are, and then wget's that curl does not have. `--method PATCH` in two
+# words sets no method, as before D478: wget's `-O file` is a curl flag here, so
+# reading more wget calls as lifecycle ones would let that file name be the URL.
+_stride_option() {
+  _o_t="$1"
+  case "$_o_t" in --expand-*) _o_t="--${_o_t#--expand-}" ;; esac
+  case "$_o_t" in
+    --request)     _s_next=method ;;
+    --url)         _s_next=url ;;
+    --get)         _s_method=GET ;;
+    --method=*)    _s_method="${_o_t#--method=}" ;;
+    --request=*)   _s_method="${_o_t#--request=}" ;;
+    --url=*)       _stride_take_url "${_o_t#--url=}" ;;
+    --data|--data-raw|--data-binary|--data-ascii|--data-urlencode|--json|--form|--form-string|--post-data|--post-file|--body-data|--body-file)
+      [ -n "$_s_implied" ] || _s_implied=POST
+      _s_next=value ;;
+    --upload-file)
+      [ -n "$_s_implied" ] || _s_implied=PUT
+      _s_next=value ;;
+    --data=*|--data-raw=*|--data-binary=*|--data-ascii=*|--data-urlencode=*|--json=*|--post-data*|--post-file*|--body-data*|--body-file*)
+      [ -n "$_s_implied" ] || _s_implied=POST ;;
+    --abstract-unix-socket|--alt-svc|--aws-sigv4|--cacert|--capath|--cert|--cert-type|\
+    --ciphers|--config|--connect-timeout|--connect-to|--continue-at|--cookie|\
+    --cookie-jar|--create-file-mode|--crlfile|--curves|--delegation|--dns-interface|\
+    --dns-ipv4-addr|--dns-ipv6-addr|--dns-servers|--doh-url|--dump-header|--ech|\
+    --egd-file|--engine|--etag-compare|--etag-save|--expect100-timeout|--ftp-account|\
+    --ftp-alternative-to-user|--ftp-method|--ftp-port|--ftp-ssl-ccc-mode|\
+    --happy-eyeballs-timeout-ms|--haproxy-clientip|--header|--hostpubmd5|\
+    --hostpubsha256|--hsts|--httpsig-algo|--httpsig-headers|--httpsig-key|\
+    --httpsig-keyid|--interface|--ip-tos|--ipfs-gateway|--keepalive-cnt|\
+    --keepalive-time|--key|--key-type|--knownhosts|--krb|--libcurl|--limit-rate|\
+    --local-port|--login-options|--mail-auth|--mail-from|--mail-rcpt|--max-filesize|\
+    --max-redirs|--max-time|--netrc-file|--noproxy|--oauth2-bearer|--output|\
+    --output-dir|--parallel-max|--parallel-max-host|--pass|--pinnedpubkey|--preproxy|\
+    --proto|--proto-default|--proto-redir|--proxy|--proxy-cacert|--proxy-capath|\
+    --proxy-cert|--proxy-cert-type|--proxy-ciphers|--proxy-crlfile|--proxy-header|\
+    --proxy-key|--proxy-key-type|--proxy-pass|--proxy-pinnedpubkey|--proxy-service-name|\
+    --proxy-tls13-ciphers|--proxy-tlsauthtype|--proxy-tlspassword|--proxy-tlsuser|\
+    --proxy-user|--proxy1.0|--pubkey|--quote|--random-file|--range|--rate|--referer|\
+    --request-target|--resolve|--retry|--retry-delay|--retry-max-time|--sasl-authzid|\
+    --service-name|--sigalgs|--socks4|--socks4a|--socks5|--socks5-gssapi-service|\
+    --socks5-hostname|--speed-limit|--speed-time|--ssl-sessions|--stderr|\
+    --telnet-option|--tftp-blksize|--time-cond|--tls-max|--tls13-ciphers|--tlsauthtype|\
+    --tlspassword|--tlsuser|--trace|--trace-ascii|--trace-config|--unix-socket|\
+    --upload-flags|--url-query|--user|--user-agent|--variable|--vlan-priority|\
+    --write-out)
+      _s_next=value ;;
+    --accept|--accept-regex|--append-output|--base|--bind-address|--bind-dns-address|\
+    --ca-certificate|--ca-directory|--certificate|--certificate-type|--compression|\
+    --crl-file|--cut-dirs|--default-page|--directory-prefix|--dns-timeout|--domains|\
+    --exclude-directories|--exclude-domains|--execute|--follow-tags|--ftp-password|\
+    --ftp-user|--hsts-file|--http-password|--http-user|--ignore-tags|\
+    --include-directories|--input-file|--input-metalink|--level|--load-cookies|\
+    --local-encoding|--max-redirect|--metalink-index|--method|--output-document|\
+    --output-file|--password|--prefer-family|--preferred-location|--private-key|\
+    --private-key-type|--progress|--proxy-password|--quota|--read-timeout|--regex-type|\
+    --reject|--reject-regex|--rejected-log|--remote-encoding|--report-speed|\
+    --restrict-file-names|--retry-on-http-error|--save-cookies|--secure-protocol|\
+    --start-pos|--timeout|--tries|--wait|--waitretry|--warc-dedup|--warc-file|\
+    --warc-header|--warc-max-size|--warc-tempdir)
+      _s_next=value ;;
+    -[!-]*)        _stride_short_options "$_o_t" ;;
+    -*)            : ;;
+    *)             return 1 ;;
+  esac
+  return 0
+}
+
+# Read one word of a client's command: a redirection, the value a pending option
+# waits for, or an option. Return 1 when it is none of them, so it may be the URL.
+#
+# The shell takes redirections away before the client sees its words, so one is
+# never an option's value: `-sSd 2>&1` leaves -sSd without one, and
+# `-sSH 2> f hdr` gives it `hdr`. Nor is its target a request URL:
+# `curl ... > /tmp/api/tasks/9/complete` must not be read as one. `<(` and `>(`
+# are not redirections but words.
+_stride_word() {
+  if [ "$_s_redir" -eq 1 ]; then _s_redir=0; return 0; fi      # its target
+  _w_t="$1"
+  case "$_w_t" in
+    '<('*|'>('*) : ;;
+    *'<'*|*'>'*)
+      # An unquoted operator at the end of the word takes the next one as target.
+      if [ -z "$_SR_Q" ]; then
+        case "$_w_t" in
+          *\\'<'|*\\'>') : ;;
+          *'<'|*'>'|*'<&'|*'>&'|*'>|'|*'<<-') _s_redir=1 ;;
+        esac
+      fi
+      case "$_w_t" in
+        '<'*|'>'*|'&>'*) return 0 ;;
+        [0-9]*)
+          _w_r="${_w_t#"${_w_t%%[!0-9]*}"}"
+          case "$_w_r" in '<'*|'>'*) return 0 ;; esac ;;
+        # One glued to an option word: `-sSd>f`.
+        *[\"\'\\]*|*'<('*|*'>('*) : ;;
+        -*) _w_t="${_w_t%%&>*}"; _w_t="${_w_t%%[<>]*}" ;;
+      esac ;;
+  esac
+  if [ -n "$_s_next" ]; then
+    case "$_s_next" in
+      method) _s_method="$_w_t" ;;
+      url)    _stride_take_url "$_w_t" ;;
+    esac
+    _s_next=""
+    return 0
+  fi
+  if _stride_option "$_w_t"; then return 0; fi
+  case "$_w_t" in *'<'*|*'>'*) return 0 ;; esac                # attached: url>f
+  return 1
+}
+
 # Read heredoc-stripped lines on stdin; print "<endpoint>:<numeric-id>" for the
 # first real lifecycle call found, nothing otherwise.
 _stride_scan_stream() {
@@ -1836,7 +1994,7 @@ _stride_scan_stream() {
       if [ -n "$_SR_Q" ]; then continue; fi
       _s_line="$_SR_REST"
     else
-      _stride_seg_eval
+      _stride_seg_close
       if [ -n "$_s_hit" ]; then break; fi
       _stride_seg_reset
     fi
@@ -1878,7 +2036,7 @@ _stride_scan_stream() {
 
       case "$_s_tok" in
         ';'|';;'|'&'|'&&'|'|'|'||'|'|&'|'('|')'|'{'|'}'|'!'|then|else|elif|do|done|fi)
-          _stride_seg_eval
+          _stride_seg_close
           if [ -n "$_s_hit" ]; then break; fi
           _stride_seg_reset
           continue ;;
@@ -1893,7 +2051,17 @@ _stride_scan_stream() {
                 *) _stride_record_var "$_s_pre" ;;
               esac ;;
           esac
-          _stride_seg_eval
+          # The text before the `;` still belongs to this command, as an option
+          # or an option's value. A URL glued to the `;` is dropped, as before
+          # D478: the guard refuses that call, and reading it here would let a
+          # quoted `a;b` supply the URL.
+          if [ -n "$_s_client" ] && [ -n "$_s_pre" ]; then
+            case "$_s_next:$_s_pre" in
+              url:*|:--url=*|:--expand-url=*) _s_next="" ;;
+              *) _stride_word "$_s_pre" || : ;;
+            esac
+          fi
+          _stride_seg_close
           if [ -n "$_s_hit" ]; then break; fi
           _stride_seg_reset
           _s_tok="${_s_tok##*\;}"
@@ -1931,45 +2099,11 @@ _stride_scan_stream() {
 
       [ -n "$_s_client" ] || continue
 
-      if [ -n "$_s_next" ]; then
-        case "$_s_next" in
-          method) _s_method="$_s_tok" ;;
-          url)    _stride_take_url "$_s_tok" ;;
-          *)      : ;;                                      # consumed option value
-        esac
-        _s_next=""
-        continue
-      fi
-
-      case "$_s_tok" in
-        -X|--request)  _s_next=method; continue ;;
-        --url)         _s_next=url; continue ;;
-        -G|--get)      _s_method=GET; continue ;;
-        --method=*)    _s_method="${_s_tok#--method=}"; continue ;;
-        --request=*)   _s_method="${_s_tok#--request=}"; continue ;;
-        --url=*)       _stride_take_url "${_s_tok#--url=}"; continue ;;
-        -X*)           _s_method="${_s_tok#-X}"; continue ;;
-        -d|--data|--data-raw|--data-binary|--data-ascii|--data-urlencode|-F|--form|-T|--upload-file)
-          [ -n "$_s_implied" ] || _s_implied=POST
-          _s_next=value; continue ;;
-        --data=*|--data-raw=*|--data-binary=*|--data-ascii=*|--data-urlencode=*|--post-data*|--post-file*|--body-data*|--body-file*|-d*)
-          [ -n "$_s_implied" ] || _s_implied=POST
-          continue ;;
-        -H|--header|-o|--output|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-w|--write-out|-m|--max-time|--connect-timeout|--retry|--retry-delay|-x|--proxy|-E|--cert|--key|--cacert|--capath|-K|--config|--resolve|--interface|--limit-rate|--oauth2-bearer|-D|--dump-header|--trace|--trace-ascii|--stderr|--netrc-file|--form-string|--cert-type|--key-type|--pinnedpubkey|--proxy-user|--noproxy|--unix-socket|--output-dir|--range|-r)
-          _s_next=value; continue ;;
-        -[!-]*X)       _s_next=method; continue ;;          # bundled -sSX PATCH
-        -*)            continue ;;
-        # A redirection target is not a request URL. `curl ... > /tmp/api/tasks/9/complete`
-        # must not be read as one.
-        '>'|'>>'|'>|'|'<'|'&>'|'&>>'|[0-9]'>'|[0-9]'>>'|[0-9]'<'|[0-9]'>&'|'&')
-          _s_next=value; continue ;;
-        *'>'*|*'<'*)   continue ;;                          # attached, e.g. >/tmp/f
-        *)             _stride_take_url "$_s_tok"; continue ;;
-      esac
+      _stride_word "$_s_tok" || _stride_take_url "$_s_tok"
     done
     if [ -n "$_s_hit" ]; then break; fi
   done
-  if [ -z "$_s_hit" ]; then _stride_seg_eval; fi
+  if [ -z "$_s_hit" ]; then _stride_seg_close; fi
   [ "$_s_hadf" -eq 1 ] || set +f
   if [ -n "$_s_hit" ]; then printf '%s\n' "$_s_hit"; fi
   return 0
@@ -1989,6 +2123,16 @@ stride_route_command() {
   case "$_sr_cmd" in */api/tasks/*) : ;; *) return 0 ;; esac
   _sr_hit=$(_stride_strip_heredocs "$_sr_cmd" | _stride_scan_stream)
   [ -n "$_sr_hit" ] || return 0
+  # (D478) The scan cuts at spaces, so a piece of one shell word can pass for the
+  # URL: `--json <(cat /tmp/api/tasks/7/complete) URL`, or `a\ https://...`. Ask it
+  # again about the text _stride_normal_command lexes the way the shell does, and
+  # route only where both agree. This can only withdraw a route. Text that does not
+  # parse has no second reading.
+  _sr_norm=$(printf '%s' "$_sr_cmd" | _stride_normal_command)
+  if [ -n "$_sr_norm" ] \
+    && [ "$(printf '%s\n' "$_sr_norm" | _stride_scan_stream)" != "$_sr_hit" ]; then
+    return 0
+  fi
   STRIDE_ROUTE_ENDPOINT="${_sr_hit%%:*}"
   STRIDE_ROUTE_TASK_ID="${_sr_hit#*:}"
   case "$_sr_phase:$STRIDE_ROUTE_ENDPOINT" in
@@ -2131,9 +2275,9 @@ _stride_normal_command() {
     }
     # i is on a "<" or ">" in a command frame.
     function redirect(c,   two) {
-      if (W[d] ~ /^[0-9]+$/) { W[d] = ""; N[d] = 0; H[d] = 0 }
       two = ch(i + 1)
-      if (two == "(" && !H[d]) { add("$_STRIDE_SUBST_"); i++; push("c", ")"); return }
+      if (two == "(") { add("$_STRIDE_SUBST_"); i++; push("c", ")"); return }   # also in @<(
+      if (W[d] ~ /^[0-9]+$/) { W[d] = ""; N[d] = 0; H[d] = 0 }
       endword(d)
       if (c == "<" && two == "<") {
         if (ch(i + 2) == "<") { i += 2; R[d] = 1; return }

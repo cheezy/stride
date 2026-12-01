@@ -2364,6 +2364,41 @@ stride_unrouted_lifecycle() {
   return 0
 }
 
+# (D481) How many lifecycle calls (claim, complete or mark_reviewed) the shell
+# would send for command $1, counted up to 2: prints 0, 1 or 2. The router reads
+# one call per command, because _stride_scan_stream stops at its first hit, so a
+# second call would be sent with its sections skipped and its diff lost. The
+# caller refuses a count of 2 before anything is sent.
+#
+# The rules are the router's own, applied to the text _stride_normal_command
+# prints: one line per simple command, so `;`, `&&`, `||`, `|` and a newline all
+# separate calls, and a quoted payload, a heredoc body, an echo or a comment is
+# not a call. Each line is scanned after the lines before it that held no call,
+# so an assignment such as U=.../api/tasks/7/complete still reaches a later
+# `curl $U` the way it does in the single scan. A loop is one call in the text.
+# Text that does not parse prints nothing from the normaliser and counts 0. This
+# can refuse a command; it can never run a section or pick a task id.
+stride_lifecycle_call_count() {
+  case "$1" in */api/tasks/*) : ;; *) printf '0'; return 0 ;; esac
+  case "$1" in *curl*|*wget*) : ;; *) printf '0'; return 0 ;; esac
+  case "$1" in *complete*|*mark_reviewed*|*claim*) : ;; *) printf '0'; return 0 ;; esac
+  _lc_norm=$(printf '%s' "$1" | _stride_normal_command)
+  _lc_ctx=""
+  _lc_n=0
+  while IFS= read -r _lc_line; do
+    _lc_hit=$(printf '%s%s\n' "$_lc_ctx" "$_lc_line" | _stride_scan_stream)
+    if [ -n "$_lc_hit" ]; then
+      _lc_n=$((_lc_n + 1))
+      [ "$_lc_n" -ge 2 ] && break
+    else
+      _lc_ctx="$_lc_ctx$_lc_line
+"
+    fi
+  done <<< "$_lc_norm"
+  printf '%s' "$_lc_n"
+  return 0
+}
+
 # (D127) Resolve the authoritative task id for the CURRENT completion from the
 # /complete or /mark_reviewed URL in the command, independent of the env cache.
 # Those URLs always carry /api/tasks/<id>/<action>, so the changed_files upload
@@ -6715,6 +6750,14 @@ HOOK_NAME="$STRIDE_ROUTE_HOOK"
 # (W1453) Set when an after_goal entry is routed; defers the after_review
 # env-cache cleanup so the agent can still read GOAL_* for the follow-up PATCH.
 AFTER_GOAL_ROUTED=false
+
+# (D481) The router reads one lifecycle call per command, so a command that sends
+# two or more is refused here, before anything is sent, whether or not its first
+# call was routed: the calls after the first would skip their sections and lose
+# their diffs with no error. The message is static and never echoes the command.
+if [ "$PHASE" = "pre" ] && [ "$(stride_lifecycle_call_count "$COMMAND")" -ge 2 ]; then
+  stride_guard_refuse "Refused: this command sends more than one Stride lifecycle call (claim, complete or mark_reviewed). The Stride hook routes one call per command, so every call after the first would skip its hook sections and lose its changed_files diff with no error. Nothing was sent. Send each call as its own command, one Bash call each, and read its response before sending the next. Use: curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim\" -H \"Authorization: Bearer \$T\" -H 'Content-Type: application/json' -d @payload.json | tee \"\$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json\""
+fi
 
 # (D473) A lifecycle call the router could not read is refused here, before it is
 # sent: letting it through skips its sections and loses its diff with no error.

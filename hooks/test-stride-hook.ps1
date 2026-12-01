@@ -9606,7 +9606,8 @@ foreach ($f in $g29Ast.FindAll({ param($n) $n -is [System.Management.Automation.
 # the entry points and pull in any hook function a seeded body names, to a
 # fixpoint.
 $g29Seed = @('Get-StrideRoute', 'Get-TaskIdFromCommand', 'Get-StrideHeredocDelim',
-             'Remove-StrideHeredocBodies', 'Get-StrideUnroutedLifecycle', 'Get-StrideNormalCommand')
+             'Remove-StrideHeredocBodies', 'Get-StrideUnroutedLifecycle', 'Get-StrideNormalCommand',
+             'Get-StrideLifecycleCallCount')
 $g29Want = New-Object System.Collections.Generic.HashSet[string]
 foreach ($n in $g29Seed) { $null = $g29Want.Add($n) }
 $g29Grew = $true
@@ -9686,6 +9687,36 @@ if ($g29Missing.Count -gt 0) {
     }
     Assert-Eq "29g: which unrouted commands are lifecycle calls" `
         'complete|claim|mark_reviewed||||||' $g29Unrouted
+
+    # (D481) How many lifecycle calls each command sends, counted up to 2: the
+    # same rows as the bash suite's D481 unit row in Group 32, cell for cell.
+    $g29Count = ''
+    foreach ($g29Cmd in @(
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json || curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        ('curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json' + $g29Lf + 'curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'),
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json',
+        'curl -sS -X POST "$U/api/tasks/claim" -d @c.json && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/7/mark_reviewed"',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; R=$(curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json)',
+        '(curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json); (curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json)',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        ('U=https://h/api/tasks/7/complete' + $g29Lf + 'curl -sS -X PATCH $U -d @a.json; curl -sS -X PATCH "$V/api/tasks/8/complete" -d @b.json'),
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS "$U/api/tasks/7"',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; echo curl -X PATCH $U/api/tasks/8/complete',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS -X PUT "$U/api/tasks/7/changed_files" -d @cf.json',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d "{\"n\":\"curl -X PATCH $U/api/tasks/8/complete\"}"',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json # then curl -X PATCH $U/api/tasks/8/complete',
+        ('curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; cat > n.md <<EOF' + $g29Lf + 'curl -X PATCH $U/api/tasks/8/complete' + $g29Lf + 'EOF'),
+        'for i in 7 8; do curl -sS -X PATCH "$U/api/tasks/$i/complete" -d @a.json; done',
+        'curl -sS -X PATCH "$U/api/tasks/7/complete -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+        'ls -la; git status')) {
+        $g29Count += [string](Get-StrideLifecycleCallCount $g29Cmd) + '|'
+    }
+    Assert-Eq "29g: how many lifecycle calls each command sends (D481)" `
+        '2|2|2|2|2|2|2|2|2|2|2|1|1|1|1|1|1|1|1|0|0|' $g29Count
 
     # 29h-29l (D478): short options are read letter by letter, as curl reads them,
     # and --json is a body. The same rows as sh 22h-22l, cell for cell.
@@ -11531,6 +11562,94 @@ $g33Payload = @{ tool_input = @{ command = 'curl -X PATCH "$(u)/api/tasks/1/comp
 $r = Invoke-HookScript -InputJson $g33Payload -Phase 'post' -ProjectDir $g33Proj
 Assert-Exit "33: an unroutable call is not refused in the post phase" 0 $r.ExitCode
 Assert-Eq "33: an unroutable call is silent in the post phase" "" ($r.Stdout + $r.Stderr).Trim()
+
+# --- D481: two lifecycle calls in one command --------------------------------
+# Mirrors the bash suite's D481 cases. The router reads one call per command, so
+# a second call was sent with its sections skipped and its diff lost. Such a
+# command is now refused before anything is sent, routed first call or not.
+# "two lifecycle calls are refused": every way the shell joins two commands.
+$g33N = 0
+foreach ($g33Cmd in @(
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json || curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+    ('curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json' + "`n" + 'curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'),
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x',
+    'curl -sS -X POST "$U/api/tasks/claim" -d @c.json | tee x && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/7/mark_reviewed"',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; R=$(curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json)',
+    '(curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json); curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json')) {
+    $g33N++
+    $r = Invoke-G33 $g33Cmd
+    Assert-Exit "33: two lifecycle calls are refused ($g33N)" 2 $r.ExitCode
+    Assert-Contains "33: two lifecycle calls $g33N says why" "more than one Stride lifecycle call" $r.Stderr
+}
+
+$r = Invoke-G33 'curl -sS -X PATCH "$U/api/tasks/7/complete" -H "Authorization: Bearer stride_dev_G33TWOSECRET" -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @g33payload.json'
+Assert-Contains "33: the two-call refusal says nothing was sent" "Nothing was sent" $r.Stderr
+Assert-Contains "33: the two-call refusal names the fix" "as its own command" $r.Stderr
+Assert-Contains "33: the two-call refusal carries a block decision on stdout" '"decision":"block"' $r.Stdout
+Assert-NotContains "33: the two-call refusal never echoes the token" "G33TWOSECRET" ($r.Stdout + $r.Stderr)
+Assert-NotContains "33: the two-call refusal never echoes the payload" "g33payload" ($r.Stdout + $r.Stderr)
+
+# The form the two-call refusal recommends is one call, and is not refused.
+$g33Form = ($r.Stderr -split 'Use: ')[-1].Trim().Replace('<id>', '77')
+Assert-Contains "33: the two-call refusal ends with a command to use" "/api/tasks/77/complete" $g33Form
+$r = Invoke-G33 $g33Form
+Assert-Exit "33: the form the two-call refusal recommends is not refused" 0 $r.ExitCode
+
+# "no lifecycle call is ignored", "unparsable text is left alone", and one call
+# beside a probe, a mention or a changed_files PUT: none is refused.
+$g33N = 0
+foreach ($g33Cmd in @(
+    'ls -la; git status',
+    'curl -sS "$U/api/tasks/7"; curl -sS "$U/api/tasks/8"',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS "$U/api/tasks/7"',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; echo curl -X PATCH $U/api/tasks/8/complete',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x # curl -X PATCH $U/api/tasks/8/complete',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS -X PUT "$U/api/tasks/7/changed_files" -d @cf.json',
+    'for i in 7 8; do curl -sS -X PATCH "$U/api/tasks/$i/complete" -d @a.json; done')) {
+    $g33N++
+    $r = Invoke-G33 $g33Cmd
+    Assert-Exit "33: one or no lifecycle call $g33N is not refused" 0 $r.ExitCode
+    Assert-NotContains "33: one or no lifecycle call $g33N is not a two-call refusal" "more than one Stride lifecycle call" $r.Stderr
+}
+
+# "a single lifecycle call is untouched" and "the two-call refusal runs nothing":
+# with an after_doing section that leaves a mark, one complete runs it exactly
+# once and two completes run it not at all.
+$g33RunProj = Join-Path $TmpDir 'd481-run'
+New-Item -ItemType Directory -Force -Path $g33RunProj | Out-Null
+Set-Content -Path (Join-Path $g33RunProj '.stride.md') -Value @'
+## after_doing
+
+```bash
+echo ran >> "$CLAUDE_PROJECT_DIR/d481-ran.log"
+```
+'@ -Encoding UTF8
+$g33RunLog = Join-Path $g33RunProj 'd481-ran.log'
+function Invoke-D481Run {
+    param([string]$Cmd)
+    Remove-Item -Force -ErrorAction SilentlyContinue $g33RunLog
+    $payload = @{ tool_input = @{ command = $Cmd } } | ConvertTo-Json -Compress
+    $res = Invoke-HookScript -InputJson $payload -Phase 'pre' -ProjectDir $g33RunProj
+    $runs = 0
+    if (Test-Path $g33RunLog) { $runs = @(Get-Content $g33RunLog | Where-Object { $_ -match 'ran' }).Count }
+    return [pscustomobject]@{ ExitCode = $res.ExitCode; Runs = $runs }
+}
+$g33Run = Invoke-D481Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @a.json | tee x'
+Assert-Exit "33: a single lifecycle call is untouched (exit)" 0 $g33Run.ExitCode
+Assert-Eq "33: a single lifecycle call is untouched (after_doing ran once)" "1" ([string]$g33Run.Runs)
+$g33Run = Invoke-D481Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "https://h/api/tasks/8/complete" -d @b.json'
+Assert-Exit "33: the two-call refusal runs nothing (exit)" 2 $g33Run.ExitCode
+Assert-Eq "33: the two-call refusal runs nothing (no section ran)" "0" ([string]$g33Run.Runs)
+
+# The form the two-call refusal recommends routes to after_doing as one call:
+# it runs the section exactly once, as the bash suite's row pins by unit.
+$g33Run = Invoke-D481Run $g33Form
+Assert-Exit "33: the form the two-call refusal recommends routes as one call (exit)" 0 $g33Run.ExitCode
+Assert-Eq "33: the form the two-call refusal recommends routes as one call (after_doing ran once)" "1" ([string]$g33Run.Runs)
 
 # ============================================================
 # Test Group 34: W2123 — loop state recorded on completion

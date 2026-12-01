@@ -11872,6 +11872,140 @@ G32_OUT=$(printf '{"tool_input":{"command":"%s"}}' 'curl -X PATCH \"$(u)/api/tas
 assert_exit "32: an unroutable call is not refused in the post phase" 0 "$?"
 assert_eq "32: an unroutable call is silent in the post phase" "" "$G32_OUT"
 
+# --- D481: two lifecycle calls in one command --------------------------------
+# The router reads one call per command, because the scan stops at its first
+# hit, so a second call was sent with its sections skipped and its diff lost.
+# Such a command is now refused before anything is sent, routed first call or
+# not. stride-hook.ps1's suite holds the same rows (Group 33, D481).
+
+# Unit: how many calls each command sends, counted up to 2. The rules are the
+# router's, so a mention is not a call and a loop is one call in the text.
+D481_OUT=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  k() { stride_lifecycle_call_count "$1"; printf '|'; }
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json || curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json
+curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json'
+  k 'curl -sS -X POST "$U/api/tasks/claim" -d @c.json && curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; curl -sS -X PATCH "$U/api/tasks/7/mark_reviewed"'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; R=$(curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json)'
+  k '(curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json); (curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json)'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'U=https://h/api/tasks/7/complete
+curl -sS -X PATCH $U -d @a.json; curl -sS -X PATCH "$V/api/tasks/8/complete" -d @b.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS "$U/api/tasks/7"'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; echo curl -X PATCH $U/api/tasks/8/complete'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json | tee x; curl -sS -X PUT "$U/api/tasks/7/changed_files" -d @cf.json'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d "{\"n\":\"curl -X PATCH $U/api/tasks/8/complete\"}"'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json # then curl -X PATCH $U/api/tasks/8/complete'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @a.json; cat > n.md <<EOF
+curl -X PATCH $U/api/tasks/8/complete
+EOF'
+  k 'for i in 7 8; do curl -sS -X PATCH "$U/api/tasks/$i/complete" -d @a.json; done'
+  k 'curl -sS -X PATCH "$U/api/tasks/7/complete -d @a.json; curl -sS -X PATCH "$U/api/tasks/8/complete" -d @b.json'
+  k 'ls -la; git status'
+)
+assert_eq "32: how many lifecycle calls each command sends" \
+  "2|2|2|2|2|2|2|2|2|2|2|1|1|1|1|1|1|1|1|0|0|" "$D481_OUT"
+
+# "two lifecycle calls are refused": every way the shell joins two commands.
+G32_N=0
+for G32_CMD in \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json; curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json && curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json || curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json\ncurl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x; curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x' \
+  'curl -sS -X POST \"$U/api/tasks/claim\" -d @c.json | tee x && curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json; curl -sS -X PATCH \"$U/api/tasks/7/mark_reviewed\"' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json; R=$(curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json)' \
+  '(curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json); curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json'
+do
+  G32_N=$((G32_N + 1))
+  g32_run "$G32_CMD"
+  assert_exit "32: two lifecycle calls are refused ($G32_N)" 2 "$G32_RC"
+  assert_contains "32: two lifecycle calls $G32_N says why" "more than one Stride lifecycle call" "$G32_ERR"
+done
+
+g32_run 'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -H \"Authorization: Bearer stride_dev_G32TWOSECRET\" -d @a.json; curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @g32payload.json'
+assert_contains "32: the two-call refusal says nothing was sent" "Nothing was sent" "$G32_ERR"
+assert_contains "32: the two-call refusal names the fix" "as its own command" "$G32_ERR"
+assert_contains "32: the two-call refusal carries a block decision" '"decision":"block"' "$G32_OUT"
+if printf '%s%s' "$G32_OUT" "$G32_ERR" | grep -q 'G32TWOSECRET\|g32payload'; then
+  echo -e "  ${RED}FAIL${RESET}: 32: the two-call refusal echoed the command"
+  FAIL=$((FAIL + 1))
+else
+  echo -e "  ${GREEN}PASS${RESET}: 32: the two-call refusal never echoes the command or its payload"
+  PASS=$((PASS + 1))
+fi
+
+# The form the two-call refusal recommends is one call, and routes.
+G32_FORM=${G32_ERR##*Use: }
+G32_ACCEPTED=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null || true
+  stride_route_command pre "${G32_FORM/<id>/77}"
+  printf '%s/%s/%s' "$STRIDE_ROUTE_HOOK" "$STRIDE_ROUTE_TASK_ID" "$(stride_lifecycle_call_count "${G32_FORM/<id>/77}")"
+)
+assert_eq "32: the form the two-call refusal recommends routes as one call" "after_doing/77/1" "$G32_ACCEPTED"
+
+# "no lifecycle call is ignored", "unparsable text is left alone", and one call
+# beside a probe, a mention or a changed_files PUT: none is refused.
+G32_N=0
+for G32_CMD in \
+  'ls -la; git status' \
+  'curl -sS \"$U/api/tasks/7\"; curl -sS \"$U/api/tasks/8\"' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete -d @a.json; curl -sS -X PATCH \"$U/api/tasks/8/complete\" -d @b.json' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x; curl -sS \"$U/api/tasks/7\"' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x; echo curl -X PATCH $U/api/tasks/8/complete' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x # curl -X PATCH $U/api/tasks/8/complete' \
+  'curl -sS -X PATCH \"$U/api/tasks/7/complete\" -d @a.json | tee x; curl -sS -X PUT \"$U/api/tasks/7/changed_files\" -d @cf.json' \
+  'for i in 7 8; do curl -sS -X PATCH \"$U/api/tasks/$i/complete\" -d @a.json; done'
+do
+  G32_N=$((G32_N + 1))
+  g32_run "$G32_CMD"
+  assert_exit "32: one or no lifecycle call $G32_N is not refused" 0 "$G32_RC"
+  if printf '%s' "$G32_ERR" | grep -q 'more than one Stride lifecycle call'; then
+    echo -e "  ${RED}FAIL${RESET}: 32: one or no lifecycle call $G32_N got the two-call refusal"
+    FAIL=$((FAIL + 1))
+  else
+    echo -e "  ${GREEN}PASS${RESET}: 32: one or no lifecycle call $G32_N is not a two-call refusal"
+    PASS=$((PASS + 1))
+  fi
+done
+
+# "a single lifecycle call is untouched" and "the two-call refusal runs nothing":
+# with an after_doing section that leaves a mark, one complete runs it exactly
+# once and two completes run it not at all.
+G32_RUNPROJ="$TMPDIR_TEST/d481-run"
+mkdir -p "$G32_RUNPROJ"
+cat > "$G32_RUNPROJ/.stride.md" <<'G32RUNMD'
+## after_doing
+
+```bash
+echo ran >> "$CLAUDE_PROJECT_DIR/d481-ran.log"
+```
+G32RUNMD
+d481_run() { # $1 = command string -> sets G32_RC, G32_RUNS
+  rm -f "$G32_RUNPROJ/d481-ran.log"
+  printf '{"tool_input":{"command":"%s"}}' "$1" \
+    | CLAUDE_PROJECT_DIR="$G32_RUNPROJ" bash "$HOOK_SCRIPT" pre >/dev/null 2>&1
+  G32_RC=$?
+  G32_RUNS=$(grep -c ran "$G32_RUNPROJ/d481-ran.log" 2>/dev/null || true)
+  G32_RUNS=${G32_RUNS:-0}
+}
+d481_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d @a.json | tee x'
+assert_exit "32: a single lifecycle call is untouched (exit)" 0 "$G32_RC"
+assert_eq "32: a single lifecycle call is untouched (after_doing ran once)" "1" "$G32_RUNS"
+d481_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d @a.json; curl -sS -X PATCH \"https://h/api/tasks/8/complete\" -d @b.json'
+assert_exit "32: the two-call refusal runs nothing (exit)" 2 "$G32_RC"
+assert_eq "32: the two-call refusal runs nothing (no section ran)" "0" "$G32_RUNS"
+
 
 # ============================================================
 # Test Group 33: W2123 loop state recorded on completion

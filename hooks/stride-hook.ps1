@@ -3436,6 +3436,35 @@ function Get-StrideUnroutedLifecycle {
     return ''
 }
 
+# (D481) How many lifecycle calls (claim, complete or mark_reviewed) the shell
+# would send for $CommandText, counted up to 2: returns 0, 1 or 2. The caller
+# refuses a count of 2 before anything is sent. The twin of stride-hook.sh's
+# stride_lifecycle_call_count, rule for rule; that function says why it exists.
+# Each normalised line is scanned after the lines before it that held no call,
+# so an earlier assignment still reaches a later `curl $U`. Text that does not
+# parse counts 0. This can refuse a command; it can never run a section or pick
+# a task id.
+function Get-StrideLifecycleCallCount {
+    param([string]$CommandText)
+    if (-not $CommandText -or $CommandText -cnotlike '*/api/tasks/*') { return 0 }
+    if ($CommandText -cnotmatch 'curl|wget') { return 0 }
+    if ($CommandText -cnotmatch 'complete|mark_reviewed|claim') { return 0 }
+    $norm = Get-StrideNormalCommand $CommandText
+    if (-not $norm) { return 0 }
+    $ctx = ''
+    $count = 0
+    foreach ($line in ($norm -split "`n")) {
+        $hit = Get-StrideScanHit ($ctx + $line)
+        if ($hit) {
+            $count++
+            if ($count -ge 2) { break }
+        } else {
+            $ctx = $ctx + $line + "`n"
+        }
+    }
+    return $count
+}
+
 # Exit early if no phase argument
 if (-not $Phase) { exit 0 }
 
@@ -4005,6 +4034,15 @@ if ($Phase -eq 'pre') {
 
 $StrideRoute = Get-StrideRoute -Phase $Phase -CommandText $Command
 $HookName = $StrideRoute.HookName
+
+# (D481) The router reads one lifecycle call per command, so a command that sends
+# two or more is refused here, before anything is sent, whether or not its first
+# call was routed. The message is static and never echoes the command. Windows
+# PowerShell 5.1 escapes its '<' and '>' in the JSON; see the note in the guard
+# above.
+if ($Phase -eq 'pre' -and (Get-StrideLifecycleCallCount $Command) -ge 2) {
+    Deny-StrideCommand 'Refused: this command sends more than one Stride lifecycle call (claim, complete or mark_reviewed). The Stride hook routes one call per command, so every call after the first would skip its hook sections and lose its changed_files diff with no error. Nothing was sent. Send each call as its own command, one Bash call each, and read its response before sending the next. Use: curl -sS -X PATCH "$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim" -H "Authorization: Bearer $T" -H ''Content-Type: application/json'' -d @payload.json | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
+}
 
 # (D473) A lifecycle call the router could not read is refused here, before it is
 # sent: letting it through skips its sections and loses its diff with no error.

@@ -450,6 +450,22 @@ pwsh hooks/test-stride-hook.ps1
 These run by default with no setup, and they make no network requests — with
 one exception in both respects, described next.
 
+Both suites end with a per-group timing table, slowest group first, printed
+just above the `Results:` line, so the groups that dominate a run are visible
+from its own output rather than found by watching `ps`. For a faster
+iteration run, skip the groups marked slow (`SUITE_SLOW_GROUPS` in the bash
+suite, `$script:SuiteSlowGroups` in the PowerShell one):
+
+```
+STRIDE_TEST_SKIP_SLOW=1 bash hooks/test-stride-hook.sh
+STRIDE_TEST_SKIP_SLOW=1 pwsh hooks/test-stride-hook.ps1
+```
+
+Each skipped group prints a `SKIP:` line naming the flag and still appears in
+the table. Only the exact value `1` skips anything. A skip run is never a
+release-gate result: the release gate runs the full suite (`RELEASE.md`), and
+the bash suite refuses the flag alongside `STRIDE_PS1_GATE_REQUIRED=1`.
+
 ### The PowerShell 5.1 compatibility gate
 
 Group 29 — and the same gate run on its own — needs PSScriptAnalyzer installed

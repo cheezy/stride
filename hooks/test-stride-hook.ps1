@@ -361,6 +361,92 @@ try {
 }
 $script:SuiteLoadScale = [Math]::Max(1, [Math]::Ceiling($script:SuiteOverheadMs / [double]$script:SuiteLoadBaselineMs))
 
+# ============================================================
+# (W2260) Per-group wall-clock timing and the opt-in slow-group skip
+# ============================================================
+# Mirrors the bash suite's helpers. Every group header goes through
+# Start-SuiteGroup, which writes the header line exactly as the bare Write-Host
+# did and records when the group started; a group ends where the next begins,
+# or at the summary. Output is ids, static titles and durations only -- never
+# fixture contents. Kept to Windows PowerShell 5.1 syntax: Group 29 of the bash
+# suite scans this file with the 5.1 gate.
+$script:SuiteGroups = New-Object System.Collections.ArrayList
+$script:SuiteGroupCur = $null
+$script:SuiteGroupCurTitle = $null
+$script:SuiteGroupCurStart = [long]0
+$script:SuiteGroupIdx = 0
+$script:SuiteGroupSkippedSlow = New-Object System.Collections.ArrayList
+
+# The groups STRIDE_TEST_SKIP_SLOW=1 skips, chosen from measured timings (see
+# the CHANGELOG entry for W2260). The release gate never sets the flag
+# (RELEASE.md). A group may be listed only when nothing after it reads a
+# variable, function or file it creates.
+# Group 35 (the Stop gate) is the slowest group but is NOT listed: it defines
+# New-G35Project, Invoke-G35Gate and the other G35 helpers that Groups 36 and 38 call.
+$script:SuiteSlowGroups = @('32', '36')
+
+function Close-SuiteGroup {
+    if ($null -eq $script:SuiteGroupCur) { return }
+    $ms = [long](Get-SuiteNowMs) - [long]$script:SuiteGroupCurStart
+    if ($ms -lt 0) { $ms = [long]0 }
+    $null = $script:SuiteGroups.Add([PSCustomObject]@{
+        Ms = $ms; Index = $script:SuiteGroupIdx; Id = $script:SuiteGroupCur; Title = $script:SuiteGroupCurTitle
+    })
+    $script:SuiteGroupCur = $null
+    $script:SuiteGroupCurTitle = $null
+}
+
+function Start-SuiteGroup {
+    param([string]$Id, [string]$Title)
+    Close-SuiteGroup
+    Write-Host "=== Test Group ${Id}: $Title ==="
+    $script:SuiteGroupIdx++
+    $script:SuiteGroupCur = $Id
+    $script:SuiteGroupCurTitle = $Title
+    $script:SuiteGroupCurStart = [long](Get-SuiteNowMs)
+}
+
+# Returns $true (and writes the SKIP line) only when STRIDE_TEST_SKIP_SLOW is
+# exactly '1' AND the id is listed. Any other value runs the group, so a typo
+# fails toward the full run.
+function Test-SuiteGroupSlowSkipped {
+    param([string]$Id, [string[]]$SlowGroups = $script:SuiteSlowGroups)
+    if ($env:STRIDE_TEST_SKIP_SLOW -cne '1') { return $false }
+    if (-not ($SlowGroups -ccontains $Id)) { return $false }
+    Write-Host "  SKIP: ${Id}: STRIDE_TEST_SKIP_SLOW=1 -- slow group skipped; the release gate runs it (RELEASE.md)"
+    $null = $script:SuiteGroupSkippedSlow.Add($Id)
+    return $true
+}
+
+# Returns the table as an array of lines, slowest first, ties in source order.
+# Sort-Object is not stable in 5.1, so Index is an explicit second key.
+function Format-SuiteGroupTable {
+    param([object[]]$Groups, [string[]]$Skipped = @(), [long]$WallMs = -1)
+    $lines = New-Object System.Collections.ArrayList
+    $null = $lines.Add('Group timings (slowest first):')
+    if ($null -eq $Groups -or @($Groups).Count -eq 0) {
+        $null = $lines.Add('  (no groups recorded)')
+        return ,$lines.ToArray()
+    }
+    $sum = [long]0
+    $sorted = @($Groups) | Sort-Object @{ Expression = { [long]$_.Ms }; Descending = $true }, @{ Expression = { [int]$_.Index }; Descending = $false }
+    foreach ($g in $sorted) {
+        $ms = [long]$g.Ms
+        $sum += $ms
+        $tag = ''
+        if ($Skipped -ccontains [string]$g.Id) { $tag = '  (skipped: STRIDE_TEST_SKIP_SLOW)' }
+        $secs = '{0}.{1}s' -f [long][Math]::Floor($ms / 1000), [long][Math]::Floor(($ms % 1000) / 100)
+        $null = $lines.Add(('  {0,-8} {1,9}  {2}{3}' -f $g.Id, $secs, $g.Title, $tag))
+    }
+    if ($WallMs -ge 0) {
+        $out = $WallMs - $sum
+        if ($out -lt 0) { $out = [long]0 }
+        $secs = '{0}.{1}s' -f [long][Math]::Floor($out / 1000), [long][Math]::Floor(($out % 1000) / 100)
+        $null = $lines.Add(('  {0,-8} {1,9}  {2}' -f '-', $secs, 'outside any group (setup, summary)'))
+    }
+    return ,$lines.ToArray()
+}
+
 # $Base holds on an idle machine; $UnkilledSec is how long the hook body runs if
 # the kill never fires. The clamp is the load-bearing half — an 8x scale would
 # take 11a's bound from 20s to 160s, and a `sleep 30` that ran in full would sail
@@ -494,7 +580,7 @@ echo "after"
 # Test Group 1: JSON command extraction
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 1: JSON command extraction ==="
+Start-SuiteGroup '1' "JSON command extraction"
 
 # We test extraction by providing JSON and checking if the script
 # routes correctly (which proves the command was extracted).
@@ -533,7 +619,7 @@ Assert-Exit "unrelated JSON exits 0" 0 $r.ExitCode
 # Test Group 2: .stride.md section parser
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 2: .stride.md section parser ==="
+Start-SuiteGroup '2' ".stride.md section parser"
 
 $proj2 = Join-Path $TmpDir 'g2-project'
 New-Item -ItemType Directory -Path $proj2 -Force | Out-Null
@@ -600,7 +686,7 @@ Assert-Contains "adjacent: after_doing correct" 'after' $r.Stdout
 # Test Group 3: Whitespace trimming
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 3: Whitespace trimming ==="
+Start-SuiteGroup '3' "Whitespace trimming"
 
 # Test the TrimStart behavior used in command list building.
 # NOTE: the parameter must not be named $Input — that is a reserved
@@ -622,7 +708,7 @@ Assert-Eq "empty string stays empty" "" (Test-TrimStart "")
 # Test Group 4: Command list building
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 4: Command list building ==="
+Start-SuiteGroup '4' "Command list building"
 
 # Test the filtering logic: skip comments and blank lines
 function Build-CmdList {
@@ -655,7 +741,7 @@ Assert-Eq "all comments filtered to empty" "0" "$($result.Count)"
 # Test Group 5: Full integration
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 5: Full integration ==="
+Start-SuiteGroup '5' "Full integration"
 
 $proj5 = Join-Path $TmpDir 'g5-project'
 New-Item -ItemType Directory -Path $proj5 -Force | Out-Null
@@ -1009,7 +1095,7 @@ Assert-Contains "5ba: a quoted << does not swallow a real completion" "after_doi
 # Test Group 6: Edge cases
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 6: Edge cases ==="
+Start-SuiteGroup '6' "Edge cases"
 
 # 6a: .stride.md with no trailing newline
 $noNewlineProj = Join-Path $TmpDir 'no-newline-project'
@@ -1112,7 +1198,7 @@ Assert-Contains "failure JSON has failed status" '"failed"' $r.Stdout
 # wrapper behavior (exit codes, fire-and-forget semantics, snapshot
 # persistence) which is the ps1-specific contract.
 Write-Host ""
-Write-Host "=== Test Group 7: PUT snapshot upload (W780) ==="
+Start-SuiteGroup '7' "PUT snapshot upload (W780)"
 
 # 7a: PUT-success — snapshot uploaded to a local HttpListener
 $putSuccessProj = Join-Path $TmpDir 'put-success-project'
@@ -1968,7 +2054,7 @@ try {
 # stdout / stderr / exit code. Fixtures use generic URLs and task IDs
 # per the W506 pitfall.
 Write-Host ""
-Write-Host "=== Test Group 8: after_goal end-to-end routing (W506) ==="
+Start-SuiteGroup '8' "after_goal end-to-end routing (W506)"
 
 # Helper: build a tool_response payload whose hooks array carries the
 # listed entries. Mirrors the Claude Code Bash-tool transport shape
@@ -2522,7 +2608,7 @@ Assert-Contains "8l: cached copy collapses the newline to a space" "GOAL_TITLE='
 # on stderr; listener cases serve multiple requests because after_doing now
 # PUTs twice (early + refresh).
 Write-Host ""
-Write-Host "=== Test Group 9: early upload + self-heal (W1095) ==="
+Start-SuiteGroup '9' "early upload + self-heal (W1095)"
 
 # Listener that serves $Count requests, appending one compressed JSON record
 # per request to $Fixture (JSON-lines).
@@ -3215,7 +3301,7 @@ echo "br_ran"
 # obtainable at all — by rewriting only the TASK_BASE_REF line while preserving
 # existing TASK_ identity lines. Non-claim hooks never touch it.
 Write-Host ""
-Write-Host "=== Test Group 10: claim TASK_BASE_REF refresh (W1087) ==="
+Start-SuiteGroup '10' "claim TASK_BASE_REF refresh (W1087)"
 
 # Mirror of the bash setup_put_repo: a real two-commit git repo with the stride
 # state files gitignored, a pre-seeded cache carrying a STALE base ref (the v1
@@ -3651,7 +3737,7 @@ true
 # Test Group 11: per-hook command timeouts (W1454)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 11: per-hook command timeouts (W1454) ==="
+Start-SuiteGroup '11' "per-hook command timeouts (W1454)"
 
 $claimJson11 = '{"tool_input":{"command":"curl -X POST https://stridelikeaboss.com/api/tasks/claim -d {}"}}'
 
@@ -3818,7 +3904,7 @@ if (-not (Test-Path $orphanPidFile)) {
 # Test Group 12: duration_ms reporting (W1455)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 12: duration_ms reporting (W1455) ==="
+Start-SuiteGroup '12' "duration_ms reporting (W1455)"
 
 # 12a: A hook sleeping ~1s reports duration_ms of plausible magnitude,
 # alongside the deprecated duration_seconds.
@@ -3866,7 +3952,7 @@ if ($durMatch.Success -and [long]$durMatch.Groups[1].Value -ge 0 -and [long]$dur
 # Test Group 13: backslash line continuation (W1456)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 13: backslash line continuation (W1456) ==="
+Start-SuiteGroup '13' "backslash line continuation (W1456)"
 
 $contClaimJson = '{"tool_input":{"command":"curl -X POST https://stridelikeaboss.com/api/tasks/claim -d {}"}}'
 
@@ -3993,7 +4079,7 @@ Assert-Exit "13f: backslash inside unclosed single quote does not join (fails lo
 # Test Group 14: claim-time dirty baseline (W1457)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 14: claim-time dirty baseline (W1457) ==="
+Start-SuiteGroup '14' "claim-time dirty baseline (W1457)"
 
 # 14a: A claim through the hook script writes the dirty baseline.
 $blProj = New-GitRepo -Name 'g14-baseline'
@@ -4132,7 +4218,7 @@ try {
 # (mirrors test-stride-hook.sh D118/W1609 Group 9 + D119 Group 19)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 15: canonical file + D119 fresh call ==="
+Start-SuiteGroup '15' "canonical file + D119 fresh call"
 
 # Listener that answers GET /api/tasks/:id/after_goal_status with a JSON body
 # and logs the hit to a fixture file. $Armed toggles after_goal_armed.
@@ -4324,7 +4410,7 @@ Assert-NotContains "15g: unreachable endpoint does not run after_goal" "after_go
 # fallback and missing-section edge cases, and a no-file no-false-positive
 # control. (The fresh-call path itself is covered by Group 15.)
 Write-Host ""
-Write-Host "=== Test Group 16: after_goal reliability under truncation (W1612) ==="
+Start-SuiteGroup '16' "after_goal reliability under truncation (W1612)"
 
 # A /complete input whose stdout is truncated mid-JSON, so detection MUST come
 # from the canonical response file.
@@ -4601,7 +4687,7 @@ Assert-Eq "16k (D257): holding the second run's goal" "GOAL_ID='7'" `
 # (mirrors test-stride-hook.sh Test Group 21)
 # ============================================================
 Write-Host ""
-Write-Host "=== Test Group 17: D142 post-pull TASK_BASE_REF + committed-range override ==="
+Start-SuiteGroup '17' "D142 post-pull TASK_BASE_REF + committed-range override"
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host "  SKIP: git not available — Group 17 requires it" -ForegroundColor Yellow
@@ -4751,7 +4837,7 @@ echo "ran"
 # on both executors; nothing pinned it for the route that gates completion
 # (pre + /complete -> after_doing), so it could regress silently on either side.
 Write-Host ""
-Write-Host "=== Test Group 18: D230 timeout vs test failure on the after_doing gate ==="
+Start-SuiteGroup '18' "D230 timeout vs test failure on the after_doing gate"
 
 $d230Complete = '{"tool_input":{"command":"curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete"}}'
 
@@ -4852,7 +4938,7 @@ if (Test-Path (Join-Path $d230FailProj 'should_not_exist.txt')) {
 #
 # STRICT parser only. jq accepts a concatenated stream and cannot detect this.
 Write-Host ""
-Write-Host "=== Test Group 20: single stdout document (D238) ==="
+Start-SuiteGroup '20' "single stdout document (D238)"
 
 $d238Proj = Join-Path $TmpDir 'g20-one-doc'
 New-Item -ItemType Directory -Path $d238Proj -Force | Out-Null
@@ -4909,7 +4995,7 @@ Assert-Eq "20c: hookSpecificOutput is hoisted to the document root" "PostToolUse
 # test would have caught. Manual verification does not survive into CI; this
 # does.
 Write-Host ""
-Write-Host "=== Test Group 19: durable hook result (D234) ==="
+Start-SuiteGroup '19' "durable hook result (D234)"
 
 $d234Claim = '{"tool_input":{"command":"curl -X POST https://stridelikeaboss.com/api/tasks/claim -d {}"}}'
 $d234Complete = '{"tool_input":{"command":"curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete"}}'
@@ -5097,7 +5183,7 @@ if ($IsLinux -or $IsMacOS) {
 # is_binary_in_numstat. 21x then binds those mirrors to the real implementation
 # with a genuine >500-line diff, which the bash suite never does.
 Write-Host ""
-Write-Host "=== Test Group 21: W2100 changed-files capture engine ==="
+Start-SuiteGroup '21' "W2100 changed-files capture engine"
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host "  SKIP: Test Group 21 requires git" -ForegroundColor Yellow
@@ -5522,7 +5608,7 @@ Assert-Eq "21dd: and the capture still produces a well-formed snapshot" "True" `
 # the real file by AST and dot-sourced individually — the tests bind to the
 # shipped text.
 Write-Host ""
-Write-Host "=== Test Group 22: W2101 per-task record layer ==="
+Start-SuiteGroup '22' "W2101 per-task record layer"
 
 $g22Want = @(
     'ConvertTo-ShSingleQuoted', 'Get-TaskRecordKey', 'Get-TaskBaseRefKey', 'Get-TaskHeadRefKey',
@@ -6879,7 +6965,7 @@ echo "ran"
 # produces. Either side alone is a regression, so 23c asserts the bare value
 # reaches a real section child rather than stopping at the cache.
 Write-Host ""
-Write-Host "=== Test Group 23: D280 env-cache quoting ==="
+Start-SuiteGroup '23' "D280 env-cache quoting"
 
 $g23Want = @('ConvertTo-ShSingleQuoted', 'ConvertFrom-ShSingleQuoted')
 $g23Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
@@ -7911,7 +7997,7 @@ Assert-Eq "23f: Invoke-EnvCacheRewrite still has exactly 5 call sites (tripwire 
 #       this task's own testing_strategy named. A ledger that describes away
 #       what it omits is worse than one that omits loudly.
 Write-Host ""
-Write-Host "=== Test Group 24: W2102 window classification engine ==="
+Start-SuiteGroup '24' "W2102 window classification engine"
 
 $g24Want = @(
     'Get-OwnedCommitSet', 'Convert-OwnedSetToRange', 'Get-OpenWindowMaxAgeSecs',
@@ -8404,7 +8490,7 @@ $ProjectDir = $g24SavedProjectDir
 # hook itself: 19 open children left the outer intact, 20 lost both its anchor
 # and its deliverable.
 Write-Host ""
-Write-Host "=== Test Group 25: W2103 per-window eviction ==="
+Start-SuiteGroup '25' "W2103 per-window eviction"
 
 $g25Want = @(
     'Get-DeadOpenWindowId', 'Select-KeptWindowRecord', 'Get-CarriedWindowRecordLine',
@@ -9001,7 +9087,7 @@ $ProjectDir = $g25SavedProjectDir
 # there was no k=2 sub-block, nor any other D272 assertion anywhere in this
 # suite. The deferral was real; the thing it rested on was not.
 Write-Host ""
-Write-Host "=== Test Group 26: W2104 D272 ratchet ==="
+Start-SuiteGroup '26' "W2104 D272 ratchet"
 
 $g26Git = Get-Command git -ErrorAction SilentlyContinue
 
@@ -9427,7 +9513,7 @@ if (-not $g26Git) {
 # a developer using the documented escape hatch. 27d is the one case that sets
 # it deliberately.
 Write-Host ""
-Write-Host "=== Test Group 27: W2105 hermeticity gate (D235) ==="
+Start-SuiteGroup '27' "W2105 hermeticity gate (D235)"
 
 $g27Self = $PSCommandPath
 function Invoke-GateProbe {
@@ -9540,7 +9626,7 @@ Assert-Contains "27f: and so is TASK_BASE_REF" `
 # for Group 28, and cannot be corrected from here - test-stride-hook.sh is
 # read-only for this task - so it is recorded in CHANGELOG.md instead.
 Write-Host ""
-Write-Host "=== Test Group 28: W2105 hot-path skill byte budgets (W2079) ==="
+Start-SuiteGroup '28' "W2105 hot-path skill byte budgets (W2079)"
 
 $g28Script = Join-Path (Split-Path -Parent (Split-Path -Parent $PSCommandPath)) 'scripts/check-skill-budgets.ps1'
 if (-not (Test-Path -LiteralPath $g28Script)) {
@@ -9592,7 +9678,7 @@ if (-not (Test-Path -LiteralPath $g28Script)) {
 # here rather than dropped, because an omission ledger that invents reasons is
 # worse than one that omits loudly.
 Write-Host ""
-Write-Host "=== Test Group 29: W2105 D220 command routing ==="
+Start-SuiteGroup '29' "W2105 D220 command routing"
 
 $g29Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
 $g29Defs = @{}
@@ -10236,7 +10322,7 @@ if ($g29Missing.Count -gt 0) {
 # PSUseCompatibleCommands with a 5.1 profile, which is a larger change. This
 # catches the class that has actually bitten this repo twice.
 Write-Host ""
-Write-Host "=== Test Group 30: D277 7-only cmdlet parameters ==="
+Start-SuiteGroup '30' "D277 7-only cmdlet parameters"
 
 # Keyed by cmdlet, lowercase. Each entry is a parameter that does NOT exist in
 # Windows PowerShell 5.1. Prefix matching is deliberate: PowerShell accepts any
@@ -10391,7 +10477,7 @@ Remove-Item -LiteralPath $g30Probe -Force -ErrorAction SilentlyContinue
 # return '000' unconditionally and 30e goes red, which is the mutation that
 # matters now that the parameter is gone.
 Write-Host ""
-Write-Host "=== Test Group 30e/30f: recovered status is real, transport failure is 000 (D277) ==="
+Start-SuiteGroup '30e/30f' "recovered status is real, transport failure is 000 (D277)"
 
 # 30e: a 4xx carrying a JSON error body - the task's named edge case. The body
 # is deliberately non-empty to exercise the one thing the helper must NOT do
@@ -10486,7 +10572,7 @@ Assert-NotContains "30f (D277): and invents no HTTP status" "http_code=4" $g30fS
 # distinction under test would be erased by the parse. The first non-space
 # character is the primitive that actually separates them.
 Write-Host ""
-Write-Host "=== Test Group 30g: snapshot is an ARRAY at 0, 1 and many entries (D277) ==="
+Start-SuiteGroup '30g' "snapshot is an ARRAY at 0, 1 and many entries (D277)"
 
 foreach ($g30gCase in @(
     @{ Name = 'zero';  Files = @();                              Expect = 0 },
@@ -10542,7 +10628,7 @@ foreach ($g30gCase in @(
 # Assert on the DECODED TEXT's first and last character, for the reason 30g
 # gives: a parsed count of 1 is identical either way.
 Write-Host ""
-Write-Host "=== Test Group 30h/30i: the upload-side FILTERED array at 1 and 0 survivors (D277) ==="
+Start-SuiteGroup '30h/30i' "the upload-side FILTERED array at 1 and 0 survivors (D277)"
 
 foreach ($g30hCase in @(
     @{ Name = 'one-survivor';  Port = 18896
@@ -10638,7 +10724,7 @@ echo "reviewing"
 # incomplete extraction FAILS rather than letting every case below pass on
 # functions that were never bound.
 Write-Host ""
-Write-Host "=== Test Group 31: D286 non-ASCII dirty baseline ==="
+Start-SuiteGroup '31' "D286 non-ASCII dirty baseline"
 
 # Build-ChangedFilesSnapshot and its dependencies are extracted too, because
 # AC3 asks for non-ASCII coverage of the SNAPSHOT as well as the baseline — and
@@ -10870,7 +10956,9 @@ if ($g31Missing.Count -gt 0) {
 # tiers alone exercise exit codes rather than the places two independent
 # implementations actually drift.
 Write-Host ""
-Write-Host "=== Test Group 32: W2107 port-canon drift check ==="
+Start-SuiteGroup '32' "W2107 port-canon drift check"
+# (W2260) Slow group: STRIDE_TEST_SKIP_SLOW=1 skips the body below on an iteration run.
+if (-not (Test-SuiteGroupSlowSkipped '32')) {
 
 $g32Ps1 = Join-Path (Split-Path -Parent (Split-Path -Parent $PSCommandPath)) 'scripts/check-port-canon.ps1'
 $g32Sh  = Join-Path (Split-Path -Parent (Split-Path -Parent $PSCommandPath)) 'scripts/check-port-canon.sh'
@@ -11092,6 +11180,7 @@ if (Get-Command bash -ErrorAction SilentlyContinue) {
 } else {
     Write-Host "  SKIP: 32b/32c/32d: cross-check needs bash" -ForegroundColor Yellow
 }
+} # end slow group 32 (W2260)
 
 # ============================================================
 # Test Group 33: W2131 — the unsafe Stride API curl guard
@@ -11118,7 +11207,7 @@ if (Get-Command bash -ErrorAction SilentlyContinue) {
 # every case above stop testing the guard.
 
 Write-Host ""
-Write-Host "=== Test Group 33: W2131 unsafe Stride API curl guard ==="
+Start-SuiteGroup '33' "W2131 unsafe Stride API curl guard"
 
 $g33Proj = Join-Path $TmpDir 'w2131-guard'
 New-Item -ItemType Directory -Force -Path $g33Proj | Out-Null
@@ -11658,7 +11747,7 @@ Assert-Eq "33: the form the two-call refusal recommends routes as one call (afte
 # directory in a mixed checkout, so a divergence in what they write — or in
 # when they refuse to write — would be read by the same gate.
 Write-Host ""
-Write-Host "=== Test Group 34: W2123 loop state on completion ==="
+Start-SuiteGroup '34' "W2123 loop state on completion"
 
 $g34Url = 'https://www.stridelikeaboss.com'
 $g34CompleteCmd = "curl -sS -X PATCH $g34Url/api/tasks/99/complete -d @payload.json | tee r.json"
@@ -11975,7 +12064,7 @@ Assert-NotContains "34t: a well-formed scalar body is not announced as unparsabl
 # curl stub does not apply on this half — it uses Invoke-WebRequest — so the
 # network cases use the suite's real-HttpListener technique instead.
 Write-Host ""
-Write-Host "=== Test Group 35: W2124 Stop gate (PowerShell) ==="
+Start-SuiteGroup '35' "W2124 Stop gate (PowerShell)"
 
 $g35Gate = Join-Path $ScriptDir 'stride-stop-gate.ps1'
 $g35Token = 'stride_dev_FAKE_G35_SENTINEL'
@@ -12480,7 +12569,9 @@ foreach ($kind in @('halt', 'error')) {
 # a JSON number, so an `-is [int]` test on exit_code made state 4 unreachable on
 # this half alone. Case 36f exists because of it.
 Write-Host ""
-Write-Host "=== Test Group 36: W2125 terminal states (PowerShell) ==="
+Start-SuiteGroup '36' "W2125 terminal states (PowerShell)"
+# (W2260) Slow group: STRIDE_TEST_SKIP_SLOW=1 skips the body below on an iteration run.
+if (-not (Test-SuiteGroupSlowSkipped '36')) {
 
 $g36Gate = Join-Path $ScriptDir 'stride-stop-gate.ps1'
 $g36Now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -12957,6 +13048,7 @@ if ($IsWindows) {
     }
     Remove-Job -Job $g36Job -Force -ErrorAction SilentlyContinue
 }
+} # end slow group 36 (W2260)
 
 # ============================================================
 # Test Group 37: W2248 — the claimed task's own file, PowerShell half
@@ -12965,7 +13057,7 @@ if ($IsWindows) {
 # comparison, since this suite cannot run bash). Assertions read the RAW file
 # text, never a parsed object: ConvertFrom-Json coerces timestamps.
 Write-Host ""
-Write-Host "=== Test Group 37: W2248 claimed task file (PowerShell) ==="
+Start-SuiteGroup '37' "W2248 claimed task file (PowerShell)"
 
 $g37Url = 'https://www.stridelikeaboss.com'
 $g37ClaimCmd = "curl -sS -X POST $g37Url/api/tasks/claim -d @c.json | tee r.json"
@@ -13095,7 +13187,7 @@ Assert-Contains "37l: the Step 7 artifact cleanup deletes the task file" '.task-
 # only mean the new branch fired, and each permit has a CONTROL that blocks. The
 # completion-branch case (bash 44q) is bash-only: it needs a /next listener.
 Write-Host ""
-Write-Host "=== Test Group 38: W2255 pending stride subagent (PowerShell) ==="
+Start-SuiteGroup '38' "W2255 pending stride subagent (PowerShell)"
 
 function New-G38Bt {
     param([string]$AgentType, [string]$Status, [string]$Id)
@@ -13201,7 +13293,7 @@ Assert-Eq "38i: silently, as before" '' $r.Stderr
 # ============================================================
 # The twin of the bash suite's Group 45.
 Write-Host ""
-Write-Host "=== Test Group 39: W2266 exploratory report path (PowerShell) ==="
+Start-SuiteGroup '39' "W2266 exploratory report path (PowerShell)"
 $g39Gate = Join-Path $ScriptDir '../skills/stride-workflow/optional-exploratory-testing.md'
 $g39Sub  = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
 $g39Rbe  = Join-Path $ScriptDir '../skills/stride-workflow/review-block-extraction.md'
@@ -13226,7 +13318,7 @@ if ((Test-Path -LiteralPath $g39Gate) -and (Test-Path -LiteralPath $g39Sub) -and
 # ============================================================
 # The twin of the bash suite's Group 46.
 Write-Host ""
-Write-Host "=== Test Group 40: W2277 security findings mapping (PowerShell) ==="
+Start-SuiteGroup '40' "W2277 security findings mapping (PowerShell)"
 $g40Osr = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g40Ct  = Join-Path $ScriptDir '../skills/stride-completing-tasks/SKILL.md'
 $g40Sub = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
@@ -13262,7 +13354,7 @@ if ((Test-Path -LiteralPath $g40Osr) -and (Test-Path -LiteralPath $g40Ct) -and (
 # ============================================================
 # The twin of the bash suite's Group 47.
 Write-Host ""
-Write-Host "=== Test Group 41: W2280 parallel security dispatch (PowerShell) ==="
+Start-SuiteGroup '41' "W2280 parallel security dispatch (PowerShell)"
 $g41Osr = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g41Wf  = Join-Path $ScriptDir '../skills/stride-workflow/SKILL.md'
 $g41Sub = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
@@ -13293,7 +13385,7 @@ if ((Test-Path -LiteralPath $g41Osr) -and (Test-Path -LiteralPath $g41Wf) -and (
 # ============================================================
 # The twin of the bash suite's Group 48 text pins; the behavioural pins run in bash only.
 Write-Host ""
-Write-Host "=== Test Group 42: W2281 scoped security re-dispatch (PowerShell) ==="
+Start-SuiteGroup '42' "W2281 scoped security re-dispatch (PowerShell)"
 $g42Osr    = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g42Sub    = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
 $g42Ref    = Join-Path $ScriptDir '../skills/stride-workflow/reference.md'
@@ -13335,7 +13427,7 @@ if ((Test-Path -LiteralPath $g42Osr) -and (Test-Path -LiteralPath $g42Sub) -and 
 # ============================================================
 # The twin of the bash suite's Group 49 text pins; the behavioural pins run in bash only.
 Write-Host ""
-Write-Host "=== Test Group 43: W2284 security result file (PowerShell) ==="
+Start-SuiteGroup '43' "W2284 security result file (PowerShell)"
 $g43Osr    = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g43Rbe    = Join-Path $ScriptDir '../skills/stride-workflow/review-block-extraction.md'
 $g43Sub    = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
@@ -13373,7 +13465,7 @@ if ((Test-Path -LiteralPath $g43Osr) -and (Test-Path -LiteralPath $g43Rbe) -and 
 # ============================================================
 # The twin of the bash suite's Group 50 text pins.
 Write-Host ""
-Write-Host "=== Test Group 44: W2250 dispatcher mode default (PowerShell) ==="
+Start-SuiteGroup '44' "W2250 dispatcher mode default (PowerShell)"
 $g44Wf  = Join-Path $ScriptDir '../skills/stride-workflow/SKILL.md'
 $g44Odm = Join-Path $ScriptDir '../skills/stride-workflow/optional-dispatcher-mode.md'
 $g44Ref = Join-Path $ScriptDir '../skills/stride-workflow/reference.md'
@@ -13407,7 +13499,7 @@ if ((Test-Path -LiteralPath $g44Wf) -and (Test-Path -LiteralPath $g44Odm) -and (
 # check; Get-StridePinBody is then replaced in-process with a fixture so no case
 # touches the network and the URL stays a constant rather than an input.
 Write-Host ""
-Write-Host "=== Test Group 45: W2251 plugin-currency check (PowerShell) ==="
+Start-SuiteGroup '45' "W2251 plugin-currency check (PowerShell)"
 $g45Helper = Join-Path $ScriptDir 'check-plugin-current.ps1'
 $g45Dir = Join-Path $TmpDir 'g45'
 $g45Update = '/plugin marketplace update stride-marketplace, then /plugin update stride@stride-marketplace'
@@ -13526,7 +13618,7 @@ if (Test-Path -LiteralPath $g45Wf) {
 # The twin of the bash suite's Group 66 text pins; the behavioural pins run in bash only.
 # Needles stay ASCII: Windows PowerShell 5.1 can misread a BOM-less UTF-8 script.
 Write-Host ""
-Write-Host "=== Test Group 46: W2278 security dispatch contract (PowerShell) ==="
+Start-SuiteGroup '46' "W2278 security dispatch contract (PowerShell)"
 $g46Osr    = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g46Sub    = Join-Path $ScriptDir '../skills/stride-subagent-workflow/SKILL.md'
 $g46Ref    = Join-Path $ScriptDir '../skills/stride-workflow/reference.md'
@@ -13564,7 +13656,7 @@ if ((Test-Path -LiteralPath $g46Osr) -and (Test-Path -LiteralPath $g46Sub) -and 
 # The twin of the bash suite's Group 67 text pins; the behavioural pins run in bash only.
 # Needles stay ASCII: Windows PowerShell 5.1 can misread a BOM-less UTF-8 script.
 Write-Host ""
-Write-Host "=== Test Group 47: W2283 deep_security_review dispatch flag (PowerShell) ==="
+Start-SuiteGroup '47' "W2283 deep_security_review dispatch flag (PowerShell)"
 $g47Rev = Join-Path $ScriptDir '../agents/task-reviewer.md'
 $g47Osr = Join-Path $ScriptDir '../skills/stride-workflow/optional-security-review.md'
 $g47Rbe = Join-Path $ScriptDir '../skills/stride-workflow/review-block-extraction.md'
@@ -13599,7 +13691,7 @@ if ((Test-Path -LiteralPath $g47Rev) -and (Test-Path -LiteralPath $g47Osr) -and 
 # suite cannot run bash. Needles stay ASCII: Windows PowerShell 5.1 can misread
 # a BOM-less UTF-8 script, so non-ASCII test text is built from [char] codes.
 Write-Host ""
-Write-Host "=== Test Group 48: W2522 task attachments (PowerShell) ==="
+Start-SuiteGroup '48' "W2522 task attachments (PowerShell)"
 
 $g48Port = 18985
 $g48Dir = Join-Path $TmpDir 'w2522'
@@ -14177,8 +14269,97 @@ Assert-Exit "48i: and the documented re-fetch is still allowed" 0 (Invoke-G48Gua
 
 
 # ============================================================
+# Test Group 49: W2260 -- per-group timing and the slow-group skip
+# ============================================================
+# Mirrors bash Group 78, minus its 78g: the STRIDE_PS1_GATE_REQUIRED refusal is
+# [bash-only] because the PowerShell 5.1 gate it protects (bash Group 29) runs
+# only from the bash suite. Cheap by design: no re-run of the suite.
+Write-Host ""
+Start-SuiteGroup '49' "W2260 per-group timing and slow-group skip"
+
+# --- 49a: the clock the table is built on is an integer millisecond count ---
+$g49Now = [string](Get-SuiteNowMs)
+if ($g49Now -cmatch '^[0-9]+$') {
+    Write-Host "  PASS: 49a: Get-SuiteNowMs returns an integer millisecond count" -ForegroundColor Green
+    $script:PASS++
+} else {
+    Write-Host "  FAIL: 49a: Get-SuiteNowMs returns an integer millisecond count (got '$g49Now')" -ForegroundColor Red
+    $script:FAIL++
+}
+
+# --- 49b: the table sorts slowest first, ties in source order, and tags skips ---
+$g49Log = @(
+    [PSCustomObject]@{ Ms = [long]500;  Index = 1; Id = 'a'; Title = 'Alpha' },
+    [PSCustomObject]@{ Ms = [long]2500; Index = 2; Id = 'b'; Title = 'Beta' },
+    [PSCustomObject]@{ Ms = [long]500;  Index = 3; Id = 'c'; Title = 'Gamma' },
+    [PSCustomObject]@{ Ms = [long]0;    Index = 4; Id = 'd'; Title = 'Delta' }
+)
+$g49Table = Format-SuiteGroupTable -Groups $g49Log -Skipped @('b') -WallMs 4000
+$g49Text = $g49Table -join "`n"
+$g49Order = (@($g49Table | Where-Object { $_ -cmatch '^  \S+ +[0-9]+\.[0-9]s  ' } | ForEach-Object { ($_.Trim() -split '\s+')[0] }) -join ' ')
+Assert-Eq "49b: rows sort slowest first with ties in source order" 'b a c d -' $g49Order
+Assert-Contains "49b: a row prints seconds to one decimal place" '  b             2.5s  Beta' $g49Text
+Assert-Contains "49b: a zero-duration group still prints a row" '  d             0.0s  Delta' $g49Text
+Assert-Contains "49b: the skipped tag names the flag" 'Beta  (skipped: STRIDE_TEST_SKIP_SLOW)' $g49Text
+Assert-Contains "49b: time outside any group is wall minus the group sum" '  -             0.5s  outside any group' $g49Text
+Assert-Contains "49b: an empty log prints a table, not an error" '(no groups recorded)' ((Format-SuiteGroupTable -Groups @()) -join "`n")
+
+# --- 49c: every group begun so far has been recorded, in order ---
+$g49Src = @(Get-Content -LiteralPath $PSCommandPath | Where-Object { $_ -cmatch "^Start-SuiteGroup '" })
+Assert-Eq "49c: one timing row per group header before this one" ([string]($g49Src.Count - 1)) ([string]$script:SuiteGroups.Count)
+$g49SrcIds = (@($g49Src | ForEach-Object { ($_ -split "'")[1] } | Where-Object { $_ -cne '49' }) -join ' ')
+$g49LogIds = (@($script:SuiteGroups | ForEach-Object { $_.Id }) -join ' ')
+Assert-Eq "49c: rows were recorded in source order" $g49SrcIds $g49LogIds
+
+# --- 49d: the flag skips only listed groups, and only when exactly '1' ---
+# Run against a throwaway skipped-list so the live one (49f) is untouched, with
+# the SKIP line discarded (6>$null) so a default run never prints a SKIP for a
+# group it ran, and restore the flag's prior state afterwards.
+$g49SavedFlag = $env:STRIDE_TEST_SKIP_SLOW
+$g49SavedSkipped = $script:SuiteGroupSkippedSlow
+try {
+    $script:SuiteGroupSkippedSlow = New-Object System.Collections.ArrayList
+    $env:STRIDE_TEST_SKIP_SLOW = '1'
+    $g49R1 = Test-SuiteGroupSlowSkipped -Id '32' -SlowGroups @('32') 6>$null
+    Assert-Eq "49d: a listed group is skipped" 'True' ([string]$g49R1)
+    Assert-Eq "49d: the skip is recorded for the table" '32' ($script:SuiteGroupSkippedSlow -join ' ')
+    Assert-Eq "49d: an unlisted group runs" 'False' ([string](Test-SuiteGroupSlowSkipped -Id '1' -SlowGroups @('32') 6>$null))
+    Assert-Eq "49d: an id that is a prefix of a listed one is not skipped" 'False' ([string](Test-SuiteGroupSlowSkipped -Id '3' -SlowGroups @('32') 6>$null))
+    $env:STRIDE_TEST_SKIP_SLOW = 'true'
+    Assert-Eq "49d: any value other than 1 runs the group" 'False' ([string](Test-SuiteGroupSlowSkipped -Id '32' -SlowGroups @('32') 6>$null))
+    Remove-Item Env:STRIDE_TEST_SKIP_SLOW -ErrorAction SilentlyContinue
+    Assert-Eq "49d: unset runs the group" 'False' ([string](Test-SuiteGroupSlowSkipped -Id '32' -SlowGroups @('32') 6>$null))
+} finally {
+    $script:SuiteGroupSkippedSlow = $g49SavedSkipped
+    if ($null -eq $g49SavedFlag) { Remove-Item Env:STRIDE_TEST_SKIP_SLOW -ErrorAction SilentlyContinue } else { $env:STRIDE_TEST_SKIP_SLOW = $g49SavedFlag }
+}
+
+# --- 49e: the registry and the guards agree, both ways ---
+$g49Guards = (@(Get-Content -LiteralPath $PSCommandPath |
+    Where-Object { $_ -cmatch "^if \(-not \(Test-SuiteGroupSlowSkipped '[^']+'\)\) \{" } |
+    ForEach-Object { ($_ -split "'")[1] } | Sort-Object) -join ' ')
+$g49Registry = (@($script:SuiteSlowGroups | Sort-Object) -join ' ')
+Assert-Eq "49e: every slow group has a guard and every guard is listed" $g49Registry $g49Guards
+
+# --- 49f: the run skipped exactly the listed groups, or none ---
+if ($env:STRIDE_TEST_SKIP_SLOW -ceq '1') {
+    Assert-Eq "49f: a skip run skipped exactly the listed groups" $g49Registry ((@($script:SuiteGroupSkippedSlow) | Sort-Object) -join ' ')
+} else {
+    Assert-Eq "49f: the default run skipped no group" '' ($script:SuiteGroupSkippedSlow -join ' ')
+}
+
+# ============================================================
 # Summary
 # ============================================================
+# (W2260) Close the last group and print the per-group table before the totals.
+Close-SuiteGroup
+Write-Host ""
+foreach ($suiteTableLine in (Format-SuiteGroupTable -Groups @($script:SuiteGroups) -Skipped @($script:SuiteGroupSkippedSlow) -WallMs ([long](Get-SuiteNowMs) - [long]$script:SuiteStartMs))) { Write-Host $suiteTableLine }
+if ($script:SuiteGroupSkippedSlow.Count -gt 0) {
+    Write-Host ""
+    Write-Host "NOTE: STRIDE_TEST_SKIP_SLOW=1 skipped slow group(s): $($script:SuiteGroupSkippedSlow -join ' ')."
+    Write-Host "      This is an iteration run, NOT a release-gate result (RELEASE.md)."
+}
 Write-Host ""
 Write-Host "========================================"
 $Total = $script:PASS + $script:FAIL

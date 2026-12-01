@@ -115,6 +115,17 @@ if [ -n "$STRIDE_INHERITED_ENV" ]; then
   echo ""
 fi
 
+# (W2260) STRIDE_TEST_SKIP_SLOW=1 is for an iteration run only. Refuse it next to
+# STRIDE_PS1_GATE_REQUIRED=1, which marks a run whose gates are mandatory (CI, a
+# release check): honouring both would report a "required" run green with the
+# PowerShell 5.1 gate never executed. Checked before --gate-probe so Group 78 can
+# assert the refusal without running the suite.
+if [ "${STRIDE_TEST_SKIP_SLOW:-}" = "1" ] && [ "${STRIDE_PS1_GATE_REQUIRED:-}" = "1" ]; then
+  echo "ERROR: STRIDE_TEST_SKIP_SLOW=1 and STRIDE_PS1_GATE_REQUIRED=1 contradict each other:"
+  echo "       a required-gate run must not skip the slow groups. Unset one (RELEASE.md)."
+  exit 2
+fi
+
 # --gate-probe: run the gate, report what survived, exit. Used by Test Group 26
 # so the gate is asserted through its real code path rather than a reimplementation.
 if [ "${1:-}" = "--gate-probe" ]; then
@@ -526,10 +537,101 @@ echo "second loses"
 STRIDE
 
 # ============================================================
+# (W2260) Per-group wall-clock timing and the opt-in slow-group skip
+# ============================================================
+# Every group header goes through suite_group_begin, which prints the header
+# line exactly as the bare echo did and records when the group started. A
+# group ends where the next one begins, or at the summary, so a group's figure
+# includes everything it runs, its SKIP branches included. The table printed
+# before the Results line is the only place slow groups are found from measured
+# numbers rather than by watching ps.
+#
+# Plain newline-separated strings, NOT arrays: under `set -u`, bash 3.2 treats
+# an empty "${a[@]}" as an unbound variable, and the table must print on a run
+# that recorded nothing. Timing reuses suite_now_ms, so there is no
+# EPOCHREALTIME and no `date +%N` (neither exists on bash 3.2 / BSD date).
+#
+# Output is ids, static titles and durations only -- never fixture contents.
+SUITE_GROUP_LOG=""
+SUITE_GROUP_CUR=""
+SUITE_GROUP_CUR_TITLE=""
+SUITE_GROUP_CUR_START=0
+SUITE_GROUP_IDX=0
+SUITE_GROUP_SKIPPED_SLOW=""
+
+# The groups STRIDE_TEST_SKIP_SLOW=1 skips, chosen from measured timings (see
+# the CHANGELOG entry for W2260). The release gate never sets the flag
+# (RELEASE.md), so every group here still runs in every gate run. A group may be
+# listed only when nothing after it reads a variable, function or file it
+# creates -- skipping it must not change what any later group asserts.
+SUITE_SLOW_GROUPS="23 29 30"
+
+suite_group_close() {
+  [ -n "$SUITE_GROUP_CUR" ] || return 0
+  local _ms=$(( $(suite_now_ms) - SUITE_GROUP_CUR_START ))
+  [ "$_ms" -lt 0 ] && _ms=0
+  SUITE_GROUP_LOG="${SUITE_GROUP_LOG}${_ms}|${SUITE_GROUP_IDX}|${SUITE_GROUP_CUR}|${SUITE_GROUP_CUR_TITLE}
+"
+  SUITE_GROUP_CUR=""
+  SUITE_GROUP_CUR_TITLE=""
+}
+
+# suite_group_begin <id> <title> -- close the open group, print the header, start the clock.
+suite_group_begin() {
+  suite_group_close
+  echo "=== Test Group $1: $2 ==="
+  SUITE_GROUP_IDX=$(( SUITE_GROUP_IDX + 1 ))
+  SUITE_GROUP_CUR="$1"
+  SUITE_GROUP_CUR_TITLE="$2"
+  SUITE_GROUP_CUR_START=$(suite_now_ms)
+}
+
+# suite_group_is_slow_skipped <id> -- returns 0 (and prints the SKIP line) only
+# when STRIDE_TEST_SKIP_SLOW is exactly "1" AND the id is in SUITE_SLOW_GROUPS.
+# Any other value runs the group, so a typo fails toward the full run.
+suite_group_is_slow_skipped() {
+  [ "${STRIDE_TEST_SKIP_SLOW:-}" = "1" ] || return 1
+  case " $SUITE_SLOW_GROUPS " in
+    *" $1 "*) ;;
+    *) return 1 ;;
+  esac
+  echo "  SKIP: $1: STRIDE_TEST_SKIP_SLOW=1 -- slow group skipped; the release gate runs it (RELEASE.md)"
+  SUITE_GROUP_SKIPPED_SLOW="${SUITE_GROUP_SKIPPED_SLOW:+$SUITE_GROUP_SKIPPED_SLOW }$1"
+  return 0
+}
+
+# suite_group_table [log] [skipped] [wall_ms] -- print the per-group duration
+# table, slowest first, ties in source order. Arguments default to the live
+# state so a self-test can feed it a synthetic log.
+suite_group_table() {
+  local _log="${1-$SUITE_GROUP_LOG}" _skipped="${2-$SUITE_GROUP_SKIPPED_SLOW}" _wall="${3:-}"
+  local _sum=0 _ms _idx _id _title _tag _out
+  echo "Group timings (slowest first):"
+  if [ -z "$_log" ]; then
+    echo "  (no groups recorded)"
+    return 0
+  fi
+  while IFS='|' read -r _ms _idx _id _title; do
+    case "$_ms" in ""|*[!0-9]*) continue ;; esac
+    _sum=$(( _sum + _ms ))
+    _tag=""
+    case " $_skipped " in *" $_id "*) _tag="  (skipped: STRIDE_TEST_SKIP_SLOW)" ;; esac
+    printf '  %-8s %6d.%ds  %s%s\n' "$_id" $(( _ms / 1000 )) $(( (_ms % 1000) / 100 )) "$_title" "$_tag"
+  done <<EOF_TABLE
+$(printf '%s' "$_log" | sort -t'|' -k1,1nr -k2,2n)
+EOF_TABLE
+  if [ -n "$_wall" ]; then
+    _out=$(( _wall - _sum ))
+    [ "$_out" -lt 0 ] && _out=0
+    printf '  %-8s %6d.%ds  %s\n' "-" $(( _out / 1000 )) $(( (_out % 1000) / 100 )) "outside any group (setup, summary)"
+  fi
+}
+
+# ============================================================
 # Test Group 1: Pure bash JSON extraction (no-jq fallback)
 # ============================================================
 echo ""
-echo "=== Test Group 1: JSON command extraction (no-jq fallback) ==="
+suite_group_begin 1 "JSON command extraction (no-jq fallback)"
 
 # We test the extraction logic in isolation by inlining the same bash
 # parameter expansion used in the script.
@@ -602,7 +704,7 @@ assert_eq "unrelated JSON returns empty" "" "$RESULT"
 # Test Group 2: .stride.md parser (pure bash while-read loop)
 # ============================================================
 echo ""
-echo "=== Test Group 2: .stride.md section parser ==="
+suite_group_begin 2 ".stride.md section parser"
 
 # Inline the parser logic as a function for isolated testing
 parse_stride_md() {
@@ -737,7 +839,7 @@ fi
 # Test Group 3: Whitespace trimming (pure bash)
 # ============================================================
 echo ""
-echo "=== Test Group 3: Whitespace trimming ==="
+suite_group_begin 3 "Whitespace trimming"
 
 trim_leading() {
   local cmd="$1"
@@ -773,7 +875,7 @@ assert_eq "empty string stays empty" "" "$RESULT"
 # Test Group 4: Command list building (comments/blanks filtered)
 # ============================================================
 echo ""
-echo "=== Test Group 4: Command list building ==="
+suite_group_begin 4 "Command list building"
 
 build_cmd_list() {
   local COMMANDS="$1"
@@ -815,7 +917,7 @@ assert_eq "all comments filtered to empty" "" "$TRIMMED_RESULT"
 # Test Group 5: Full integration (end-to-end via the script)
 # ============================================================
 echo ""
-echo "=== Test Group 5: Full integration ==="
+suite_group_begin 5 "Full integration"
 
 # Create a project directory with .stride.md
 PROJ="$TMPDIR_TEST/project"
@@ -1314,7 +1416,7 @@ assert_no_route "5bm: a --json value is not the URL" \
 # Test Group 6: Edge cases
 # ============================================================
 echo ""
-echo "=== Test Group 6: Edge cases ==="
+suite_group_begin 6 "Edge cases"
 
 # 6a: .stride.md with no trailing newline
 NO_NEWLINE_PROJ="$TMPDIR_TEST/no-newline-project"
@@ -1384,7 +1486,7 @@ fi
 # Test Group 7: Per-file diff capture (G148/W719 contract)
 # ============================================================
 echo ""
-echo "=== Test Group 7: Per-file diff capture ==="
+suite_group_begin 7 "Per-file diff capture"
 
 # Source the capture function from the hook script. The script's main flow
 # only runs when stdin is provided and a hook name is matched, so sourcing it
@@ -3124,7 +3226,7 @@ assert_eq "7ij (D288): absent cache is a clean empty result; an unreadable one r
 # after writing it to disk. URL+token are extracted from the intercepted
 # agent completion request ($COMMAND). Failures must be silent.
 echo ""
-echo "=== Test Group 8: PUT snapshot upload (W780) ==="
+suite_group_begin 8 "PUT snapshot upload (W780)"
 
 if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
   echo "  SKIP: jq or git missing — Group 8 requires both"
@@ -3622,7 +3724,7 @@ fi
 #   - ## after_goal missing from .stride.md → no-op (back-compat)
 #   - ## after_goal failure → structured failed-JSON surfaced, return 2
 echo ""
-echo "=== Test Group 9: after_goal routing (W504) ==="
+suite_group_begin 9 "after_goal routing (W504)"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 9 requires jq for response parsing"
@@ -4089,7 +4191,7 @@ fi
 # Fixtures use generic URLs (stridelikeaboss.com) and task IDs (99/100)
 # to keep the suite portable per the W506 pitfall.
 echo ""
-echo "=== Test Group 10: after_goal end-to-end routing (W506) ==="
+suite_group_begin 10 "after_goal end-to-end routing (W506)"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 10 requires jq for response parsing"
@@ -4568,7 +4670,7 @@ fi
 #   STRIDE_TEST_E2E_TASK_ID — id of a sacrificial test task whose
 #                             changed_files this group is allowed to overwrite
 echo ""
-echo "=== Test Group 11: End-to-end PUT round-trip (W835) ==="
+suite_group_begin 11 "End-to-end PUT round-trip (W835)"
 
 if [ -z "${STRIDE_TEST_E2E_URL:-}" ] || [ -z "${STRIDE_TEST_E2E_TOKEN:-}" ] || [ -z "${STRIDE_TEST_E2E_TASK_ID:-}" ]; then
   echo "  SKIP: STRIDE_TEST_E2E_URL / STRIDE_TEST_E2E_TOKEN / STRIDE_TEST_E2E_TASK_ID unset — set all three to run the E2E round-trip"
@@ -4700,7 +4802,7 @@ fi
 # curl PUT entirely (it requires TASK_ID plus a resolvable URL and token
 # before touching the network).
 echo ""
-echo "=== Test Group 12: after_doing early snapshot capture (W1093) ==="
+suite_group_begin 12 "after_doing early snapshot capture (W1093)"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 12 requires jq for snapshot inspection"
@@ -4928,7 +5030,7 @@ fi
 # Network safety: every test stubs curl on PATH (or supplies no TASK_ID), so
 # no real network is reachable.
 echo ""
-echo "=== Test Group 13: changed_files upload self-heal (W1094) ==="
+suite_group_begin 13 "changed_files upload self-heal (W1094)"
 
 if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
   echo "  SKIP: jq or git missing — Group 13 requires both (reuses Group 8 helpers)"
@@ -5196,7 +5298,7 @@ fi
 # is obtainable at all — by rewriting only the TASK_BASE_REF line while
 # preserving the existing TASK_ identity lines. Non-claim hooks never touch it.
 echo ""
-echo "=== Test Group 14: claim TASK_BASE_REF refresh (W1086) ==="
+suite_group_begin 14 "claim TASK_BASE_REF refresh (W1086)"
 
 if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
   echo "  SKIP: jq or git missing — Group 14 requires both (reuses Group 8 helpers)"
@@ -5690,7 +5792,7 @@ fi
 
 # ============================================================
 echo ""
-echo "=== Test Group 15: per-hook command timeouts (W1454) ==="
+suite_group_begin 15 "per-hook command timeouts (W1454)"
 
 # 15a: A command exceeding the budget is killed and reported as a blocking
 # failure naming the hook and budget (uses the auto-probed timeout tool).
@@ -5977,7 +6079,7 @@ done
 
 # ============================================================
 echo ""
-echo "=== Test Group 16: duration_ms reporting (W1455) ==="
+suite_group_begin 16 "duration_ms reporting (W1455)"
 
 # 16a: A hook sleeping ~1s reports duration_ms as an integer of plausible
 # magnitude (900..5000), alongside the deprecated duration_seconds.
@@ -6074,7 +6176,7 @@ fi
 
 # ============================================================
 echo ""
-echo "=== Test Group 17: backslash line continuation (W1456) ==="
+suite_group_begin 17 "backslash line continuation (W1456)"
 
 CONT_CLAIM_JSON='{"tool_input":{"command":"curl -X POST https://stridelikeaboss.com/api/tasks/claim -d {}"}}'
 
@@ -6223,7 +6325,7 @@ assert_contains "17f: CRLF lines joined into one command" "crlf joined" "$OUTPUT
 
 # ============================================================
 echo ""
-echo "=== Test Group 18: claim-time dirty baseline (W1457) ==="
+suite_group_begin 18 "claim-time dirty baseline (W1457)"
 
 if command -v git > /dev/null 2>&1 && command -v jq > /dev/null 2>&1; then
   BL_DIR=$(mktemp -d)
@@ -6333,7 +6435,7 @@ fi
 # short-circuits the fresh call when a full response is already available, and
 # the two paths never both run the section (de-dup).
 echo ""
-echo "=== Test Group 19: D119 hook-initiated after_goal detection ==="
+suite_group_begin 19 "D119 hook-initiated after_goal detection"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 19 requires jq"
@@ -6467,7 +6569,7 @@ fi
 # 20e/20f lock in W2087: the same detection path against the slim completion
 # acknowledgement body (?response_view=slim), positive and negative control.
 echo ""
-echo "=== Test Group 20: after_goal reliability under truncation (W1612) ==="
+suite_group_begin 20 "after_goal reliability under truncation (W1612)"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 20 requires jq"
@@ -6833,7 +6935,7 @@ fi
 #         auto-commit committed them as the task's own work — silently
 #         dropping 4 tracked edits and an untracked migration.
 echo ""
-echo "=== Test Group 21: D142 post-pull TASK_BASE_REF + complete snapshot ==="
+suite_group_begin 21 "D142 post-pull TASK_BASE_REF + complete snapshot"
 
 if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
   echo "  SKIP: jq or git missing — Group 21 requires both (reuses Group 8 helpers)"
@@ -7252,7 +7354,7 @@ fi
 # Test Group 22: D220 command routing (sourced, in isolation)
 # ============================================================
 echo ""
-echo "=== Test Group 22: D220 command routing ==="
+suite_group_begin 22 "D220 command routing"
 
 # Cheap breadth coverage of the single routing entry point. Each cell is
 # "<hook-or-none>/<numeric-task-id>", so one assertion pins both the section
@@ -7760,7 +7862,9 @@ assert_eq "22s: a piece of one shell word decides nothing" \
 # with HTTP 200 and no error. Dispatcher mode makes the nesting routine, so
 # these cases guard the normal path, not an exotic one.
 echo ""
-echo "=== Test Group 23: D226 per-task snapshot base isolation ==="
+suite_group_begin 23 "D226 per-task snapshot base isolation"
+# (W2260) Slow group: STRIDE_TEST_SKIP_SLOW=1 skips the body below on an iteration run.
+if ! suite_group_is_slow_skipped 23; then
 
 # Drive a real claim through the hook so the identity rewrite AND
 # finalize_before_doing both run — the truncating rewrite is itself one of the
@@ -10211,6 +10315,7 @@ d255_complete "$D272_W" 100 "$D272_WSTUB"
 assert_eq "23v2 (D272): with uncommitted work the terminal shape reports the WIP and hides the stolen commit — no empty snapshot to notice" \
   "outer_wip.txt" "$(d255_paths "$D272_W")"
 rm -rf "$D272_W" "$D272_WSTUB"
+fi # end slow group 23 (W2260)
 
 # ============================================================
 # Test Group 24: D228 — a failing after_goal must not be silent
@@ -10222,7 +10327,7 @@ rm -rf "$D272_W" "$D272_WSTUB"
 # regardless. These cover the three report channels, and 24d guards against the
 # opposite failure: crying wolf on a SUCCESSFUL after_goal.
 echo ""
-echo "=== Test Group 24: D228 a failing after_goal reports visibly ==="
+suite_group_begin 24 "D228 a failing after_goal reports visibly"
 
 # python3 is required as well as jq: 24e's strict-parse check uses it, and if
 # it were missing the pipeline would fail into the else-branch and assert
@@ -10408,7 +10513,7 @@ fi
 # that actually gates completion (pre + /complete -> after_doing), so it could
 # regress silently. These fix that, and pin that a genuine failure still blocks.
 echo ""
-echo "=== Test Group 25: D230 timeout vs test failure on the after_doing gate ==="
+suite_group_begin 25 "D230 timeout vs test failure on the after_doing gate"
 
 # The route under test: PreToolUse on a /complete curl is what maps to
 # after_doing and can veto the completion.
@@ -10510,7 +10615,7 @@ fi
 # one thing in this file nothing asserted. Hand-verification does not survive
 # the next refactor.
 echo ""
-echo "=== Test Group 26: hermeticity gate (D235) ==="
+suite_group_begin 26 "hermeticity gate (D235)"
 # Every probe below pins STRIDE_TEST_KEEP_ENV explicitly. The flag is itself a
 # suite-read variable the gate cannot neutralise (it IS the switch), so without
 # pinning, a child inherits it, takes the opt-out branch, and 26a/26c/26e turn
@@ -10613,7 +10718,7 @@ assert_eq "26g: an override of 0 is ignored, per resolve_section_budget" \
 # a duration back from, and the 0 it reported was honest. These cover the file
 # that makes a real figure obtainable.
 echo ""
-echo "=== Test Group 27: durable hook result (D234) ==="
+suite_group_begin 27 "durable hook result (D234)"
 
 D234_CLAIM='{"tool_input":{"command":"curl -X POST https://stridelikeaboss.com/api/tasks/claim -d {}"}}'
 D234_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete"}}'
@@ -10770,7 +10875,7 @@ fi
 # decision instead of an accident. Budgets and the failure guidance live in
 # scripts/check-skill-budgets.sh.
 echo ""
-echo "=== Test Group 28: W2079 hot-path skill byte budgets ==="
+suite_group_begin 28 "W2079 hot-path skill byte budgets"
 W2079_OUT=$(bash "$SCRIPT_DIR/../scripts/check-skill-budgets.sh" 2>&1)
 W2079_RC=$?
 if [ "$W2079_RC" -eq 0 ]; then
@@ -10814,7 +10919,9 @@ fi
 # is likewise mirrored, as ps1 Group 32. Group 29 is now the only bash-only
 # group, and for the reason just stated rather than by convention.
 echo ""
-echo "=== Test Group 29: W2099 PowerShell 5.1 static-compatibility gate ==="
+suite_group_begin 29 "W2099 PowerShell 5.1 static-compatibility gate"
+# (W2260) Slow group: STRIDE_TEST_SKIP_SLOW=1 skips the body below on an iteration run.
+if ! suite_group_is_slow_skipped 29; then
 W2099_OUT=$(bash "$SCRIPT_DIR/../scripts/check-ps1-compat.sh" 2>&1)
 W2099_RC=$?
 if [ "$W2099_RC" -eq 2 ] && [ "${STRIDE_PS1_GATE_REQUIRED:-0}" = "1" ]; then
@@ -11019,6 +11126,7 @@ else
   fi
 fi
 rm -rf "$D483_DIR"
+fi # end slow group 29 (W2260)
 
 # ============================================================
 # Test Group 30: W2107 -- the port-canon drift check, both halves
@@ -11049,7 +11157,9 @@ rm -rf "$D483_DIR"
 #   a failure, following Group 29's opt-in enforcement -- a runner without pwsh
 #   otherwise reports a fully green suite while half the pair never ran.
 echo ""
-echo "=== Test Group 30: W2107 port-canon drift check (self-test, never the fleet scan) ==="
+suite_group_begin 30 "W2107 port-canon drift check (self-test, never the fleet scan)"
+# (W2260) Slow group: STRIDE_TEST_SKIP_SLOW=1 skips the body below on an iteration run.
+if ! suite_group_is_slow_skipped 30; then
 
 W2107_SH_OUT=$(bash "$SCRIPT_DIR/../scripts/check-port-canon.sh" --self-test 2>&1)
 W2107_SH_RC=$?
@@ -11141,6 +11251,7 @@ if [ "$W2107_PS_RAN" -eq 1 ]; then
     FAIL=$((FAIL + 1))
   fi
 fi
+fi # end slow group 30 (W2260)
 
 # ============================================================
 # Test Group 31: D296 -- the cross-half DIFFERENTIAL harness
@@ -11163,7 +11274,7 @@ fi
 # UNVERIFIABLE work item names the checker, and that difference is cosmetic).
 # Anything else that differs is a finding.
 echo ""
-echo "=== Test Group 31: D296 cross-half differential (one tree, both halves) ==="
+suite_group_begin 31 "D296 cross-half differential (one tree, both halves)"
 
 if ! command -v pwsh > /dev/null 2>&1; then
   # Same disposition as 30b: a missing PowerShell is not a failure of the code
@@ -11480,7 +11591,7 @@ fi
 # at the end of the group rather than left implicit.
 
 echo ""
-echo "=== Test Group 32: W2131 unsafe Stride API curl guard ==="
+suite_group_begin 32 "W2131 unsafe Stride API curl guard"
 
 G32_PROJ="$TMPDIR_TEST/w2131-guard"
 mkdir -p "$G32_PROJ"
@@ -12148,7 +12259,7 @@ assert_eq "32: the two-call refusal runs nothing (no section ran)" "0" "$G32_RUN
 # file that becomes that evidence: written when a completion SUCCEEDS, cleared
 # when the next claim proves it was followed, and never written for a failure.
 echo ""
-echo "=== Test Group 33: W2123 loop state on completion (bash) ==="
+suite_group_begin 33 "W2123 loop state on completion (bash)"
 
 G33_URL="https://www.stridelikeaboss.com"
 G33_STATE=".stride/.loop-state.json"
@@ -12656,7 +12767,7 @@ fi
 # not "failed to block" but "wedged the session", so the permit paths and the
 # bounded re-block guard carry more weight here than the block path does.
 echo ""
-echo "=== Test Group 34: W2124 Stop gate (bash) ==="
+suite_group_begin 34 "W2124 Stop gate (bash)"
 
 STOP_GATE="$SCRIPT_DIR/stride-stop-gate.sh"
 G34_TOKEN='stride_dev_FAKE_G34_SENTINEL'
@@ -13621,7 +13732,7 @@ assert_exit "34q27: MAX_BLOCKS=off is NOT a way to disable the gate" 2 "$?"
 # recoverable) is IGNORED and the gate still blocks. A record wrongly honoured
 # turns the gate off silently, which is worse than any refused stop.
 echo ""
-echo "=== Test Group 35: W2125 terminal states (bash) ==="
+suite_group_begin 35 "W2125 terminal states (bash)"
 
 G35_TS=".stride/.terminal-state.json"
 G35_NOW=$(date -u +%s)
@@ -13999,7 +14110,7 @@ fi
 # technique is W2127's recorded lesson: its two jq defects were caught by
 # executing the check, not by reading it three times.
 echo ""
-echo "=== Test Group 36: W2128 two-round review cap ==="
+suite_group_begin 36 "W2128 two-round review cap"
 
 G36_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G36_RBE="$SCRIPT_DIR/../skills/stride-workflow/review-block-extraction.md"
@@ -14320,7 +14431,7 @@ fi
 # green assertions over a critical because it restated the check instead of
 # extracting it.
 echo ""
-echo "=== Test Group 37: W2129 cosmetic finding class ==="
+suite_group_begin 37 "W2129 cosmetic finding class"
 
 G37_REV="$SCRIPT_DIR/../agents/task-reviewer.md"
 G37_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -14480,7 +14591,7 @@ fi
 # EXAMPLE rather than a restatement of it, so the shape a reader copies is the
 # shape under test -- the same argument Groups 36 and 37 record.
 echo ""
-echo "=== Test Group 38: W2130 dispatch_count ==="
+suite_group_begin 38 "W2130 dispatch_count"
 
 G38_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G38_CT="$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md"
@@ -14618,7 +14729,7 @@ fi
 # assertion here claims to check it -- a shape-only pin would go green on
 # exactly the sampled command the rule exists to refuse.
 echo ""
-echo "=== Test Group 39: W2132 claims_verified_by census ==="
+suite_group_begin 39 "W2132 claims_verified_by census"
 
 G39_CT="$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md"
 G39_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -14698,7 +14809,7 @@ fi
 # recorded command is true. Those are model behaviours; asserting them would
 # be the same self-certification claims-census.md refuses.
 echo ""
-echo "=== Test Group 40: W2133 verified_by on explorer claims ==="
+suite_group_begin 40 "W2133 verified_by on explorer claims"
 
 G40_EX="$SCRIPT_DIR/../agents/task-explorer.md"
 G40_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -14799,7 +14910,7 @@ fi
 # They are regression pins against a future reword, not evidence about this
 # change; every other needle here is ABSENT at HEAD (grep finds no match).
 echo ""
-echo "=== Test Group 41: W2134 in-claim follow-up cap ==="
+suite_group_begin 41 "W2134 in-claim follow-up cap"
 
 G41_CT="$SCRIPT_DIR/../skills/stride-creating-tasks/SKILL.md"
 G41_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -14888,7 +14999,7 @@ fi
 # sees refusals cannot tell a working gate from one welded shut.
 
 echo ""
-echo "=== Test Group 42: W2180 end-to-end loop continuation ==="
+suite_group_begin 42 "W2180 end-to-end loop continuation"
 
 G42_URL='https://www.stridelikeaboss.com'
 G42_TOKEN='stride_dev_FAKE_G42_SENTINEL'
@@ -15223,7 +15334,7 @@ fi
 # earlier file untouched. The PowerShell half is Test Group 37 of its suite; the
 # cross-half byte comparison lives here because the ps1 suite cannot run bash.
 echo ""
-echo "=== Test Group 43: W2248 claimed task file (bash) ==="
+suite_group_begin 43 "W2248 claimed task file (bash)"
 
 G43_URL="https://www.stridelikeaboss.com"
 G43_CLAIM_CMD="curl -sS -X POST $G43_URL/api/tasks/claim -d @c.json | tee r.json"
@@ -15394,7 +15505,7 @@ assert_contains "43l: the Step 7 artifact cleanup deletes the task file" \
 # same fixture that still blocks, and every permit asserts the bounded API call
 # was never made.
 echo ""
-echo "=== Test Group 44: W2255 pending stride subagent (bash) ==="
+suite_group_begin 44 "W2255 pending stride subagent (bash)"
 
 g44_case() { # $1=name $2=stdin -> sets G34_OUT G34_RC G34_ERR; G44_S = stub dir
   G44_P=$(g34_proj "w2255-$1"); G44_S="$TMPDIR_TEST/g44-$1"; rm -rf "$G44_S"
@@ -15549,7 +15660,7 @@ g44_unhit "44i: and makes no API call"
 # deletes every round's report. Both gate mirrors carry the supply; the glob
 # sits on the "Step 7 only" line (pinned by 43l), never in the claim-time rm.
 echo ""
-echo "=== Test Group 45: W2266 exploratory report path (bash) ==="
+suite_group_begin 45 "W2266 exploratory report path (bash)"
 G45_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G45_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G45_RBE="$SCRIPT_DIR/../skills/stride-workflow/review-block-extraction.md"
@@ -15580,7 +15691,7 @@ fi
 # verdict escalates at its backing finding's severity -- critical when unbacked.
 # The old always-Critical wording is gone from the sub-step and its mirror.
 echo ""
-echo "=== Test Group 46: W2277 security findings mapping (bash) ==="
+suite_group_begin 46 "W2277 security findings mapping (bash)"
 G46_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G46_CT="$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md"
 G46_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -15692,7 +15803,7 @@ fi
 # the merge into $MERGED waits for both, and a crashed specialist is the
 # fail-closed anomaly -- never a pass. Every mirror says so.
 echo ""
-echo "=== Test Group 47: W2280 parallel security dispatch (bash) ==="
+suite_group_begin 47 "W2280 parallel security dispatch (bash)"
 G47_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G47_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G47_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -15735,7 +15846,7 @@ fi
 # prior round's $MERGED. Both fences are extracted from the contract and run
 # against throwaway git repos and fixtures.
 echo ""
-echo "=== Test Group 48: W2281 scoped security re-dispatch (bash) ==="
+suite_group_begin 48 "W2281 scoped security re-dispatch (bash)"
 G48_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G48_RBE="$SCRIPT_DIR/../skills/stride-workflow/review-block-extraction.md"
 G48_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -15948,7 +16059,7 @@ fi
 # to the inline fence, and leaves both arrays unset (fail closed) with neither.
 # The read fence is extracted from the contract and run against fixtures.
 echo ""
-echo "=== Test Group 49: W2284 security result file (bash) ==="
+suite_group_begin 49 "W2284 security result file (bash)"
 G49_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G49_RBE="$SCRIPT_DIR/../skills/stride-workflow/review-block-extraction.md"
 G49_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -16041,7 +16152,7 @@ fi
 # env or plain-words opt-out wins; task text never switches it either way; the
 # Branch A and size-gate carve-outs survive. Hot-path trims must not drop these.
 echo ""
-echo "=== Test Group 50: W2250 dispatcher mode default (bash) ==="
+suite_group_begin 50 "W2250 dispatcher mode default (bash)"
 G50_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G50_ODM="$SCRIPT_DIR/../skills/stride-workflow/optional-dispatcher-mode.md"
 G50_REF="$SCRIPT_DIR/../skills/stride-workflow/reference.md"
@@ -16075,7 +16186,7 @@ fi
 # catalog, so no test touches the network; the URL stays a constant in the
 # helper rather than becoming an input.
 echo ""
-echo "=== Test Group 51: W2251 plugin-currency check (bash) ==="
+suite_group_begin 51 "W2251 plugin-currency check (bash)"
 G51_HELPER="$SCRIPT_DIR/check-plugin-current.sh"
 G51_DIR="$TMPDIR_TEST/g51"
 mkdir -p "$G51_DIR/stub"
@@ -16239,7 +16350,7 @@ fi
 # the parent commit; 52m is a regression pin. 52p-52s pin the superseded
 # wording gone.
 echo ""
-echo "=== Test Group 52: W2267 charter grouping, cap and parallel dispatch (bash) ==="
+suite_group_begin 52 "W2267 charter grouping, cap and parallel dispatch (bash)"
 G52_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G52_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G52_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -16295,7 +16406,7 @@ fi
 # replaces the charter re-run, never the reviewer re-run (canon
 # review-round-cap). 53p-53t pin the superseded wording gone.
 echo ""
-echo "=== Test Group 53: W2268 verify-mode re-check of a fixed Critical (bash) ==="
+suite_group_begin 53 "W2268 verify-mode re-check of a fixed Critical (bash)"
 G53_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G53_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G53_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -16350,7 +16461,7 @@ fi
 # `none`), run it once per charter report in a subagent that never answers on
 # the user's behalf, and keep drafts staged (no --output).
 echo ""
-echo "=== Test Group 54: W2269 unattended /harden from the persisted report (bash) ==="
+suite_group_begin 54 "W2269 unattended /harden from the persisted report (bash)"
 G54_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-hardening.md"
 G54_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G54_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -16413,7 +16524,7 @@ fi
 # front matter (never this session's), and hand the manual test back whatever
 # the session probed. 55h-55j pin the superseded wording gone.
 echo ""
-echo "=== Test Group 55: W2263 explorer tools and no_observation_surface (bash) ==="
+suite_group_begin 55 "W2263 explorer tools and no_observation_surface (bash)"
 G55_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G55_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G55_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -16456,7 +16567,7 @@ fi
 # never-on-the-user's-behalf rule, and carry the same lines on a verify-mode
 # re-dispatch.
 echo ""
-echo "=== Test Group 56: W2264 structured authorization and allowed hosts (bash) ==="
+suite_group_begin 56 "W2264 structured authorization and allowed hosts (bash)"
 G56_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G56_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 if [ -f "$G56_GATE" ] && [ -f "$G56_SUB" ]; then
@@ -16508,7 +16619,7 @@ fi
 # this does NOT prove: that a live explorer emits these values, or that an
 # orchestrator applies the advisory rule at run time.
 echo ""
-echo "=== Test Group 57: W2265 explorer 1.0 contract consumer and cross-repo enum check (bash) ==="
+suite_group_begin 57 "W2265 explorer 1.0 contract consumer and cross-repo enum check (bash)"
 G57_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G57_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G57_MTF="$SCRIPT_DIR/../skills/stride-completing-tasks/manual-testing-findings.md"
@@ -16715,7 +16826,7 @@ fi
 # the filled prompt is still far below the old hand-written 3.1-8.5 KB.
 # What this does NOT prove: that an orchestrator fills the template at run time.
 echo ""
-echo "=== Test Group 58: W2270 fixed Step 5.5 dispatch template (bash) ==="
+suite_group_begin 58 "W2270 fixed Step 5.5 dispatch template (bash)"
 G58_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G58_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G58_ET="${STRIDE_EXPLORATORY_TESTING_DIR:-$SCRIPT_DIR/../../stride-exploratory-testing}"
@@ -16860,7 +16971,7 @@ fi
 # What it does NOT prove: that a live reviewer applies the mapping. That is
 # model behaviour, covered by the task's manual verification step.
 echo ""
-echo "=== Test Group 59: W2293 per-item testing_strategy mapping in the reviewer ==="
+suite_group_begin 59 "W2293 per-item testing_strategy mapping in the reviewer"
 
 G59_REV="$SCRIPT_DIR/../agents/task-reviewer.md"
 G59_EX="$SCRIPT_DIR/../docs/task-reviewer-examples.md"
@@ -16957,7 +17068,7 @@ fi
 # reviewer raises the issue. That is model behaviour, covered by the task's
 # manual verification step.
 echo ""
-echo "=== Test Group 60: W2294 break-it evidence for new and changed tests ==="
+suite_group_begin 60 "W2294 break-it evidence for new and changed tests"
 
 G60_NV="$SCRIPT_DIR/../skills/stride-workflow/test-non-vacuity.md"
 G60_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -17124,7 +17235,7 @@ fi
 # What it does NOT prove: that a live reviewer verifies statements. That is
 # model behaviour, covered by the task's manual verification step.
 echo ""
-echo "=== Test Group 61: W2295 statement verification in the task-reviewer ==="
+suite_group_begin 61 "W2295 statement verification in the task-reviewer"
 
 G61_REV="$SCRIPT_DIR/../agents/task-reviewer.md"
 G61_CEN="$SCRIPT_DIR/../skills/stride-workflow/claims-census.md"
@@ -17251,7 +17362,7 @@ fi
 # What it does NOT prove: that a live author or decomposer emits the matrix.
 # That is model behaviour, covered by the task's manual verification step.
 echo ""
-echo "=== Test Group 62: W2292 behaviour_test_matrix by default at creation ==="
+suite_group_begin 62 "W2292 behaviour_test_matrix by default at creation"
 
 G62_CT="$SCRIPT_DIR/../skills/stride-creating-tasks/SKILL.md"
 G62_GO="$SCRIPT_DIR/../skills/stride-creating-goals/SKILL.md"
@@ -17418,7 +17529,7 @@ fi
 # What it does NOT prove: that a live reviewer finds a missed twin. That is
 # model behaviour, covered by the task's manual verification step.
 echo ""
-echo "=== Test Group 63: W2296 twin check in the task-reviewer ==="
+suite_group_begin 63 "W2296 twin check in the task-reviewer"
 
 G63_REV="$SCRIPT_DIR/../agents/task-reviewer.md"
 G63_EX="$SCRIPT_DIR/../docs/task-reviewer-examples.md"
@@ -17545,7 +17656,7 @@ fi
 # contradiction. That is model behaviour, covered by the task's manual
 # verification step.
 echo ""
-echo "=== Test Group 64: W2297 cross-field consistency pass at creation ==="
+suite_group_begin 64 "W2297 cross-field consistency pass at creation"
 
 G64_EN="$SCRIPT_DIR/../agents/task-enricher.md"
 G64_DE="$SCRIPT_DIR/../agents/task-decomposer.md"
@@ -17720,7 +17831,7 @@ fi
 # the heading first. That is model behaviour, covered by the task's manual
 # verification step.
 echo ""
-echo "=== Test Group 65: W2298 drift check in the task-explorer ==="
+suite_group_begin 65 "W2298 drift check in the task-explorer"
 
 G65_EX="$SCRIPT_DIR/../agents/task-explorer.md"
 G65_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -17825,7 +17936,7 @@ fi
 # the contract's own bytes and run against fixtures, as Groups 46 and 48 do, so
 # a wording-intact but broken fence goes red.
 echo ""
-echo "=== Test Group 66: W2278 security dispatch contract (bash) ==="
+suite_group_begin 66 "W2278 security dispatch contract (bash)"
 G66_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G66_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G66_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
@@ -17950,7 +18061,7 @@ fi
 # stride:* agents load from the installed plugin cache, so no task-reviewer that
 # understands the flag can run until the goal's release; run it then.
 echo ""
-echo "=== Test Group 67: W2283 deep_security_review dispatch flag (bash) ==="
+suite_group_begin 67 "W2283 deep_security_review dispatch flag (bash)"
 G67_REV="$SCRIPT_DIR/../agents/task-reviewer.md"
 G67_OSR="$SCRIPT_DIR/../skills/stride-workflow/optional-security-review.md"
 G67_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -18077,7 +18188,7 @@ fi
 # submitted the other task's behaviour_test_matrix. The runner contract now
 # names a per-task directory; these pins keep that rule from being trimmed.
 echo ""
-echo "=== Test Group 68: per-task scratch files in the task-runner ==="
+suite_group_begin 68 "per-task scratch files in the task-runner"
 G68_RUN="$SCRIPT_DIR/../agents/task-runner.md"
 if [ -f "$G68_RUN" ]; then
   G68_T=$(tr '\n' ' ' < "$G68_RUN" | tr -s ' ')
@@ -18107,7 +18218,7 @@ fi
 # files are never written; 3. cross-repo pins on the charter-generator.
 # What this does NOT prove: that an orchestrator applies the rules at run time.
 echo ""
-echo "=== Test Group 69: W2582 edge-case gate, change-mode charter-generator, cap and budget (bash) ==="
+suite_group_begin 69 "W2582 edge-case gate, change-mode charter-generator, cap and budget (bash)"
 G69_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G69_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G69_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -18298,7 +18409,7 @@ fi
 # files are never written; 3. cross-repo pins on the exploratory plugin.
 # What this does NOT prove: that an orchestrator applies the rules at run time.
 echo ""
-echo "=== Test Group 70: W2583 confirmed .exploratory.md, probe harness and no-signed-in-surface refusal (bash) ==="
+suite_group_begin 70 "W2583 confirmed .exploratory.md, probe harness and no-signed-in-surface refusal (bash)"
 G70_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G70_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G70_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -18543,7 +18654,7 @@ fi
 # What this does NOT prove: that an orchestrator runs the pass at run time, or
 # that a browser measures contrast correctly.
 echo ""
-echo "=== Test Group 71: W2584 main-loop visual pass after no_observation_surface (bash) ==="
+suite_group_begin 71 "W2584 main-loop visual pass after no_observation_surface (bash)"
 G71_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G71_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G71_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -18824,7 +18935,7 @@ fi
 # function. What this does NOT prove: that an orchestrator writes faithful,
 # redacted lines at run time, or that a named follow-up task exists.
 echo ""
-echo "=== Test Group 72: W2585 Step 5.5 outcome record and owner gate (bash) ==="
+suite_group_begin 72 "W2585 Step 5.5 outcome record and owner gate (bash)"
 G72_OET="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G72_MTF="$SCRIPT_DIR/../skills/stride-completing-tasks/manual-testing-findings.md"
 G72_CT="$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md"
@@ -19294,7 +19405,7 @@ fi
 # nothing). What this does NOT prove: that an orchestrator reads the tree
 # correctly at run time, or that the cross-task charters it gets back are good.
 echo ""
-echo "=== Test Group 73: W2586 goal-scope exploratory pass on a goal's last open child (bash) ==="
+suite_group_begin 73 "W2586 goal-scope exploratory pass on a goal's last open child (bash)"
 G73_OET="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G73_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G73_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -19466,7 +19577,7 @@ fi
 # mutating nothing). What this does NOT prove: that a live decomposer or
 # enricher actually writes charters -- that is the task's manual charter.
 echo ""
-echo "=== Test Group 74: W2587 charter-ready manual tests and lens-driven edge cases in task authoring (bash) ==="
+suite_group_begin 74 "W2587 charter-ready manual tests and lens-driven edge cases in task authoring (bash)"
 G74_CT="$SCRIPT_DIR/../skills/stride-creating-tasks/SKILL.md"
 G74_GO="$SCRIPT_DIR/../skills/stride-creating-goals/SKILL.md"
 G74_DE="$SCRIPT_DIR/../agents/task-decomposer.md"
@@ -19661,7 +19772,7 @@ fi
 # half is Test Group 48 of its suite; the cross-half byte comparison lives here
 # because the ps1 suite cannot run bash.
 echo ""
-echo "=== Test Group 75: W2522 task attachments (bash) ==="
+suite_group_begin 75 "W2522 task attachments (bash)"
 
 G75_DIR="$TMPDIR_TEST/w2522"
 G75_TOKEN="g75_fake_tok_7f3a9c"
@@ -20300,7 +20411,7 @@ fi
 # whose target is an absolute path under <project>/.stride/attachments/. Every
 # other -o, redirect and pipe shape stays refused.
 echo ""
-echo "=== Test Group 76: W2522 attachment re-fetch guard exemption (bash) ==="
+suite_group_begin 76 "W2522 attachment re-fetch guard exemption (bash)"
 
 G76_PROJ="$TMPDIR_TEST/w2522-guard"
 mkdir -p "$G76_PROJ/.stride/attachments/W5001"
@@ -20524,7 +20635,7 @@ assert_contains "76c: README documents the re-fetch exemption" \
 # the documented shell blocks themselves: the manifest identity check that
 # decides whether a dispatch carries ATTACHMENTS_DIR, and the Step 7 removal.
 echo ""
-echo "=== Test Group 77: W2523 attachments hand-off, reading rules and Step 7 cleanup (bash) ==="
+suite_group_begin 77 "W2523 attachments hand-off, reading rules and Step 7 cleanup (bash)"
 G77_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
 G77_AT="$SCRIPT_DIR/../skills/stride-workflow/attachments.md"
 G77_RBE="$SCRIPT_DIR/../skills/stride-workflow/review-block-extraction.md"
@@ -20772,8 +20883,92 @@ else
 fi
 
 # ============================================================
+# Test Group 78: W2260 -- per-group timing and the slow-group skip
+# ============================================================
+# Cheap by design: it exercises the helpers directly and never re-runs the
+# suite. The full-run behaviour (every group timed, the default run executing
+# every group) is what the table printed below the last group shows.
+echo ""
+suite_group_begin 78 "W2260 per-group timing and slow-group skip"
+
+# --- 78a: the clock the table is built on is an integer millisecond count ---
+G78_NOW=$(suite_now_ms)
+if [[ "$G78_NOW" =~ ^[0-9]+$ ]]; then
+  echo -e "  ${GREEN}PASS${RESET}: 78a: suite_now_ms returns an integer millisecond count"
+  PASS=$((PASS + 1))
+else
+  echo -e "  ${RED}FAIL${RESET}: 78a: suite_now_ms returns an integer millisecond count (got '$G78_NOW')"
+  FAIL=$((FAIL + 1))
+fi
+
+# --- 78b: the table sorts slowest first, ties in source order, and tags skips ---
+G78_LOG='500|1|a|Alpha
+2500|2|b|Beta
+500|3|c|Gamma
+0|4|d|Delta
+'
+G78_TABLE=$(suite_group_table "$G78_LOG" "b" 4000)
+G78_ORDER=$(printf '%s\n' "$G78_TABLE" | awk '/^  [^ ]+ +[0-9]+\.[0-9]s  /{printf "%s ", $1}')
+assert_eq "78b: rows sort slowest first with ties in source order" "b a c d - " "$G78_ORDER"
+assert_contains "78b: a row prints seconds to one decimal place" "  b             2.5s  Beta" "$G78_TABLE"
+assert_contains "78b: a zero-duration group still prints a row" "  d             0.0s  Delta" "$G78_TABLE"
+assert_contains "78b: the skipped tag names the flag" "Beta  (skipped: STRIDE_TEST_SKIP_SLOW)" "$G78_TABLE"
+assert_contains "78b: time outside any group is wall minus the group sum" "  -             0.5s  outside any group" "$G78_TABLE"
+assert_contains "78b: an empty log prints a table, not an error" "(no groups recorded)" "$(suite_group_table "" "" "")"
+
+# --- 78c: every group begun so far has been recorded, in order ---
+G78_BEGUN=$(grep -c '^suite_group_begin ' "$SCRIPT_DIR/test-stride-hook.sh")
+G78_LOGGED=$(printf '%s' "$SUITE_GROUP_LOG" | grep -c '|')
+assert_eq "78c: one timing row per group header before this one" "$(( G78_BEGUN - 1 ))" "$G78_LOGGED"
+G78_IDS=$(printf '%s' "$SUITE_GROUP_LOG" | awk -F'|' '{printf "%s ", $3}')
+G78_SRC_IDS=$(grep '^suite_group_begin ' "$SCRIPT_DIR/test-stride-hook.sh" | awk '$2 != "78" {printf "%s ", $2}')
+assert_eq "78c: rows were recorded in source order" "$G78_SRC_IDS" "$G78_IDS"
+
+# --- 78d: the flag skips only listed groups, and only when exactly "1" ---
+G78_SKIP_OUT=$(STRIDE_TEST_SKIP_SLOW=1; SUITE_SLOW_GROUPS="29"; suite_group_is_slow_skipped 29; echo "rc=$?")
+assert_contains "78d: a listed group prints SKIP with the flag name" "SKIP: 29: STRIDE_TEST_SKIP_SLOW=1" "$G78_SKIP_OUT"
+assert_contains "78d: a listed group is skipped" "rc=0" "$G78_SKIP_OUT"
+G78_RUN_OUT=$(STRIDE_TEST_SKIP_SLOW=1; SUITE_SLOW_GROUPS="29"; suite_group_is_slow_skipped 1; echo "rc=$?")
+assert_eq "78d: an unlisted group runs, silently" "rc=1" "$G78_RUN_OUT"
+G78_TYPO_OUT=$(STRIDE_TEST_SKIP_SLOW=true; SUITE_SLOW_GROUPS="29"; suite_group_is_slow_skipped 29; echo "rc=$?")
+assert_eq "78d: any value other than 1 runs the group" "rc=1" "$G78_TYPO_OUT"
+G78_UNSET_OUT=$(unset STRIDE_TEST_SKIP_SLOW; SUITE_SLOW_GROUPS="29"; suite_group_is_slow_skipped 29; echo "rc=$?")
+assert_eq "78d: unset runs the group" "rc=1" "$G78_UNSET_OUT"
+G78_PREFIX_OUT=$(STRIDE_TEST_SKIP_SLOW=1; SUITE_SLOW_GROUPS="29"; suite_group_is_slow_skipped 2; echo "rc=$?")
+assert_eq "78d: an id that is a prefix of a listed one is not skipped" "rc=1" "$G78_PREFIX_OUT"
+
+# --- 78e: the registry and the guards agree, both ways ---
+G78_GUARDS=$(grep -oE '^if ! suite_group_is_slow_skipped [0-9a-z/]+; then' "$SCRIPT_DIR/test-stride-hook.sh" \
+  | awk '{print $4}' | tr -d ';' | LC_ALL=C sort | tr '\n' ' ')
+G78_REGISTRY=$(printf '%s\n' $SUITE_SLOW_GROUPS | LC_ALL=C sort | tr '\n' ' ')
+assert_eq "78e: every slow group has a guard and every guard is listed" "$G78_REGISTRY" "$G78_GUARDS"
+
+# --- 78f: the run skipped exactly the listed groups, or none ---
+if [ "${STRIDE_TEST_SKIP_SLOW:-}" = "1" ]; then
+  assert_eq "78f: a skip run skipped exactly the listed groups" \
+    "$G78_REGISTRY" "$(printf '%s\n' $SUITE_GROUP_SKIPPED_SLOW | LC_ALL=C sort | tr '\n' ' ')"
+else
+  assert_eq "78f: the default run skipped no group" "" "$SUITE_GROUP_SKIPPED_SLOW"
+fi
+
+# --- 78g: the flag is refused alongside a required-gate run ---
+G78_CONFLICT=$(STRIDE_TEST_SKIP_SLOW=1 STRIDE_PS1_GATE_REQUIRED=1 bash "$SCRIPT_DIR/test-stride-hook.sh" --gate-probe 2>&1)
+G78_CONFLICT_RC=$?
+assert_exit "78g: STRIDE_TEST_SKIP_SLOW=1 with STRIDE_PS1_GATE_REQUIRED=1 exits 2" 2 "$G78_CONFLICT_RC"
+assert_contains "78g: the refusal names both flags" "STRIDE_TEST_SKIP_SLOW=1 and STRIDE_PS1_GATE_REQUIRED=1" "$G78_CONFLICT"
+
+# ============================================================
 # Summary
 # ============================================================
+# (W2260) Close the last group and print the per-group table before the totals.
+suite_group_close
+echo ""
+suite_group_table "$SUITE_GROUP_LOG" "$SUITE_GROUP_SKIPPED_SLOW" "$(( $(suite_now_ms) - SUITE_START_MS ))"
+if [ -n "$SUITE_GROUP_SKIPPED_SLOW" ]; then
+  echo ""
+  echo "NOTE: STRIDE_TEST_SKIP_SLOW=1 skipped slow group(s): $SUITE_GROUP_SKIPPED_SLOW."
+  echo "      This is an iteration run, NOT a release-gate result (RELEASE.md)."
+fi
 echo ""
 echo "========================================"
 TOTAL=$((PASS + FAIL))

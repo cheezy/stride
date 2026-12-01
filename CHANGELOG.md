@@ -23,6 +23,14 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **Per-group timing in both hook suites, and an opt-in skip for the slow groups (W2260).** `hooks/test-stride-hook.sh` and `hooks/test-stride-hook.ps1` now print a duration table, slowest group first, just above the `Results:` line. Slow groups were found by watching `ps` before this. Every header goes through one helper, `suite_group_begin` in bash and `Start-SuiteGroup` in PowerShell, which prints the same header line as before. `STRIDE_TEST_SKIP_SLOW=1` skips the groups listed in `SUITE_SLOW_GROUPS` (bash) or `$script:SuiteSlowGroups` (PowerShell). Only the exact value `1` skips anything. Each skipped group prints a `SKIP:` line and still appears in the table, and the run says above its totals that it is not a release-gate result. With no flag, every group runs and the assertion count is unchanged apart from the new self-test groups (bash 78, PowerShell 49). The bash suite refuses the flag alongside `STRIDE_PS1_GATE_REQUIRED=1`. `RELEASE.md` now states that the release gate runs the full suite and never sets the flag.
+- **Measured, not guessed (bash suite, this maintainer's Mac, with the PowerShell suite running alongside).** Full run: 10m32s, 3,041 assertions. The slowest groups were 23 (per-task snapshot isolation, 291s), 30 (port-canon self-test, both halves, 100s), 75 (attachments, 24s), 15 (hook timeouts, 18s) and 32 (curl guard, 13s). Groups 23, 29 and 30 are marked slow. Each was checked for variables, functions and fixture paths that a later group reads, and none were found. With `STRIDE_TEST_SKIP_SLOW=1` the run took 3m49s for 2,875 assertions. Group 29 took only 2.9s here because PSScriptAnalyzer is not installed on this machine, so its 5.1 scan skipped. The 8-minute figure in the task was measured with the analyzer present. Group 29 stays on the list for that reason, and it was the group the task named first.
+- **Measured (PowerShell suite, same machine and conditions).** Full run: 33m16s, 1,914 assertions. The slowest groups were 35 (Stop gate, 507s), 36 (terminal states, 405s), 7 (snapshot upload, 152s), 26 (D272 ratchet, 142s), 38 (pending subagent, 132s), 15 (128s) and 32 (port-canon self-test, 107s). Groups 32 and 36 are marked slow. Group 35 is the slowest but is not listed, because Groups 36 and 38 call the helpers it defines, so skipping it would change what they assert. With `STRIDE_TEST_SKIP_SLOW=1` the run took 25m17s for 1,792 assertions.
+
 ## [1.88.1] - 2026-11-18
 
 Two security hardening fixes, both pre-existing and neither known to be exploited: the claim hook's attachment handling (D403) and the path flags of the port-canon drift check (D301). Both land in the bash and PowerShell halves.

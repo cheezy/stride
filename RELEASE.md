@@ -75,6 +75,15 @@ an entry before the release.
    bash scripts/check-port-canon.sh
    ```
 
+   **The release gate runs the full suite, slow groups included.** Never set
+   `STRIDE_TEST_SKIP_SLOW` for a release run: that flag exists only to make an
+   iteration run faster, and a run that used it says so above its `Results:`
+   line ("NOT a release-gate result") and does not count as this gate. Both
+   suites print a per-group timing table before the totals; it is there to find
+   slow groups, not to be trimmed to fit a budget. Set
+   `STRIDE_PS1_GATE_REQUIRED=1` here if the PowerShell 5.1 gate must not skip;
+   the bash suite refuses that flag combined with `STRIDE_TEST_SKIP_SLOW=1`.
+
    The fleet drift check (`check-port-canon.sh`) is a release gate for every
    port and catalog, not just this repository. Its exit codes are documented
    in the script's own `EXIT CODES` header, and the "Release gate" section of

@@ -23,13 +23,32 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
-## [Unreleased]
+## [1.89.0] - 2026-12-01
+
+The hook router now refuses three shapes of lifecycle call that it used to let through with their hooks skipped and their diffs lost (D473, D478, D481). `check-ps1-compat.ps1 -Path` no longer walks the whole disk (D483). Both hook suites now time each group and can skip the slow ones while you iterate (W2260). The hook fixes land in both the bash and PowerShell halves.
+
+### Changed
+
+- **PreToolUse refuses a lifecycle curl the router cannot read, before it is sent** (D473). When routing finds no endpoint, the command is normalised with exact shell quoting and scanned again. A claim, complete or mark_reviewed call it finds there, such as a URL built with a command substitution, is refused with exit 2 and the accepted form. Routing itself is unchanged, and text that only mentions such a call is left alone. The README, the claiming and completing skills and the workflow reference state the rule.
+- **PreToolUse refuses a command that holds two or more lifecycle calls** (D481). The router reads one call per command, so a second claim, complete or mark_reviewed in the same command used to run with its sections skipped. Calls are now counted on the normalised text with the router's own scan, and two or more are refused with exit 2 and a static message before anything is sent. A mention, a loop, a GET probe and unparsable text are left alone.
+
+### Fixed
+
+- **`curl --json` and bundled short options are read as value-taking** (D478). A completion sent with `-sSd @p` or `--json @p` used to route nowhere. Short options are now read letter by letter, as curl reads them. `--json` implies POST and takes a value. A redirection is neither a value nor a URL, and a command whose last option still waits for its value routes nowhere. The long-option table covers curl 8.22 and wget's value options. A route that two readings of the normalised text disagree on is withdrawn. The README's accepted misses no longer list `--json` without `-X`.
+- **`check-ps1-compat.ps1 -Path` keeps its scan targets an array** (D483). A single `-Path` used to unroll to a string whose first character, `/`, became the root of the unscanned-file walk, so the check walked the whole disk. A file `-Path` now takes its own branch. Group 29 rows 29c–29h cover it against a stub analyzer, so they run without PSScriptAnalyzer.
 
 ### Added
 
 - **Per-group timing in both hook suites, and an opt-in skip for the slow groups (W2260).** `hooks/test-stride-hook.sh` and `hooks/test-stride-hook.ps1` now print a duration table, slowest group first, just above the `Results:` line. Slow groups were found by watching `ps` before this. Every header goes through one helper, `suite_group_begin` in bash and `Start-SuiteGroup` in PowerShell, which prints the same header line as before. `STRIDE_TEST_SKIP_SLOW=1` skips the groups listed in `SUITE_SLOW_GROUPS` (bash) or `$script:SuiteSlowGroups` (PowerShell). Only the exact value `1` skips anything. Each skipped group prints a `SKIP:` line and still appears in the table, and the run says above its totals that it is not a release-gate result. With no flag, every group runs and the assertion count is unchanged apart from the new self-test groups (bash 78, PowerShell 49). The bash suite refuses the flag alongside `STRIDE_PS1_GATE_REQUIRED=1`. `RELEASE.md` now states that the release gate runs the full suite and never sets the flag.
 - **Measured, not guessed (bash suite, this maintainer's Mac, with the PowerShell suite running alongside).** Full run: 10m32s, 3,041 assertions. The slowest groups were 23 (per-task snapshot isolation, 291s), 30 (port-canon self-test, both halves, 100s), 75 (attachments, 24s), 15 (hook timeouts, 18s) and 32 (curl guard, 13s). Groups 23, 29 and 30 are marked slow. Each was checked for variables, functions and fixture paths that a later group reads, and none were found. With `STRIDE_TEST_SKIP_SLOW=1` the run took 3m49s for 2,875 assertions. Group 29 took only 2.9s here because PSScriptAnalyzer is not installed on this machine, so its 5.1 scan skipped. The 8-minute figure in the task was measured with the analyzer present. Group 29 stays on the list for that reason, and it was the group the task named first.
 - **Measured (PowerShell suite, same machine and conditions).** Full run: 33m16s, 1,914 assertions. The slowest groups were 35 (Stop gate, 507s), 36 (terminal states, 405s), 7 (snapshot upload, 152s), 26 (D272 ratchet, 142s), 38 (pending subagent, 132s), 15 (128s) and 32 (port-canon self-test, 107s). Groups 32 and 36 are marked slow. Group 35 is the slowest but is not listed, because Groups 36 and 38 call the helpers it defines, so skipping it would change what they assert. With `STRIDE_TEST_SKIP_SLOW=1` the run took 25m17s for 1,792 assertions.
+
+### Not verified in this release
+
+- **The PowerShell 5.1 compatibility gate did not run.** `check-ps1-compat.sh` exited 2 because PSScriptAnalyzer is not installed on the release machine. D483 changes that script, and its Group 29 rows run against a stub analyzer, so they pass without the real one.
+- **The fleet drift check examined only this repository.** `check-port-canon.sh` exited 2 because the sibling ports and vendored catalogs are not checked out on the release machine. This repository reported clean: 11 cells ok, none missing, stale or unexpected.
+- **Gates that did pass:** `test-stride-hook.sh` 3041/0 and `test-stride-hook.ps1` 1914/0, both full runs with no slow groups skipped, plus `test-stride-skill-gate.sh` 16/0 and `check-skill-budgets.sh`.
+- **The other ports do not carry these changes yet.** Each port that takes them carries them in its own release.
 
 ## [1.88.1] - 2026-11-18
 

@@ -191,7 +191,15 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # scanned either, so a 7-only construct added to a scripts/ file would pass
 # every gate and fail only on a user's Windows 5.1 box: exactly the class this
 # gate exists to catch, in the one place nobody was looking.
-$scanTargets = if ($Path) { @($Path) } else { @((Join-Path $repoRoot 'hooks'), (Join-Path $repoRoot 'scripts')) }
+#
+# (D483) The @( ) wraps the WHOLE if expression. An if expression's output goes
+# through the pipeline, which unrolls a one-element array, so the old
+# `if ($Path) { @($Path) } else { ... }` left $scanTargets the bare string and
+# $scanTargets[0] its first character: "/" for an absolute -Path. The unscanned-
+# file walk below then recursed over the whole disk, and a -Path naming a file
+# missed its own branch. Wrapping the result keeps it an array on Windows
+# PowerShell 5.1 and 7 alike.
+$scanTargets = @(if ($Path) { $Path } else { (Join-Path $repoRoot 'hooks'), (Join-Path $repoRoot 'scripts') })
 
 foreach ($t in $scanTargets) {
     if (-not (Test-Path -LiteralPath $t)) {

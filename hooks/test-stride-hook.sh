@@ -10886,6 +10886,140 @@ PROBE
   rm -rf "$W2099_PROBE_DIR"
 fi
 
+# 29c-29h (D483): a -Path run scans and enumerates ONLY the path it was given.
+# The worker once left its scan targets as a bare string when -Path was set,
+# so the first target was that string's first character -- "/" for an
+# absolute path -- and the unscanned-file warning recursed over the whole
+# disk, listing private file names and costing this suite minutes per run.
+#
+# These rows test the worker's scan-target handling, not PSScriptAnalyzer, so
+# they load a stub analyzer from a throwaway module path: they then run on any
+# machine with pwsh, PSScriptAnalyzer installed or not. The stub fires both
+# rules on the self-test probe and finds nothing in a file. Every path is
+# under $TMPDIR_TEST and every -Path is RELATIVE, run from a subshell cd'd
+# there: a relative path's first character never names a real directory, so
+# the bug fails these rows at once instead of walking the disk first.
+# pwd -P: the worker prints resolved paths, and macOS's temp dir sits under the
+# /var -> /private/var symlink.
+D483_DIR="$(cd "$TMPDIR_TEST" && pwd -P)/d483-scan"
+D483_STUB="$D483_DIR/psmodules/PSScriptAnalyzer/1.25.0"
+mkdir -p "$D483_STUB" "$D483_DIR/clean" "$D483_DIR/nested/sub" "$D483_DIR/with space" "$D483_DIR/empty"
+cat > "$D483_STUB/PSScriptAnalyzer.psm1" << 'STUB'
+function Invoke-ScriptAnalyzer {
+    param([string]$Path, [string]$ScriptDefinition, $Settings)
+    if ($ScriptDefinition) {
+        [pscustomobject]@{ RuleName = 'PSUseCompatibleSyntax'; Line = 2; Message = 'stub' }
+        [pscustomobject]@{ RuleName = 'PSUseCompatibleCmdlets'; Line = 4; Message = 'stub' }
+    }
+}
+Export-ModuleMember -Function Invoke-ScriptAnalyzer
+STUB
+cat > "$D483_STUB/PSScriptAnalyzer.psd1" << 'STUB'
+@{ RootModule = 'PSScriptAnalyzer.psm1'; ModuleVersion = '1.25.0'; GUID = 'd4830000-0000-4000-8000-000000000483'; FunctionsToExport = @('Invoke-ScriptAnalyzer') }
+STUB
+for d483_f in clean/a.ps1 nested/top.ps1 nested/sub/deep.ps1 "with space/b.ps1"; do
+  printf 'Write-Output "d483"\n' > "$D483_DIR/$d483_f"
+done
+# Runs the wrapper on one relative path from inside $D483_DIR, with the stub
+# first on the module path. Sets D483_OUT and D483_RC.
+d483_scan() {
+  D483_OUT=$(cd "$D483_DIR" && PSModulePath="$D483_DIR/psmodules" bash "$SCRIPT_DIR/../scripts/check-ps1-compat.sh" "$1" 2>&1)
+  D483_RC=$?
+}
+# Every ok:/unscanned: line must name a path inside $D483_DIR -- the check
+# that a scan stayed inside the path it was given.
+d483_stays_inside() {
+  ! printf '%s\n' "$D483_OUT" | grep -E '^(ok: |  unscanned: )/' | grep -v '^ok: gate self-test' \
+    | grep -vF -e "ok: $D483_DIR/" -e "  unscanned: $D483_DIR/" | grep -q .
+}
+
+d483_scan clean
+if [ "$D483_RC" -eq 2 ]; then
+  echo "  SKIP: 29c-29h: pwsh not installed — these rows need it"
+else
+  if [ "$D483_RC" -eq 0 ] && d483_stays_inside \
+     && [ "$(printf '%s\n' "$D483_OUT" | grep -c '^ok: .*/clean/a\.ps1 - clean$')" -eq 1 ] \
+     && ! printf '%s\n' "$D483_OUT" | grep -q '^warn: .*NOT scanned'; then
+    echo -e "  ${GREEN}PASS${RESET}: 29c: -Path stays inside its path"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29c: -Path stays inside its path (rc=$D483_RC)"
+    printf '%s\n' "$D483_OUT"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # A nested .ps1 is still warned about, and the warning names only it.
+  d483_scan nested
+  if [ "$D483_RC" -eq 0 ] && d483_stays_inside \
+     && printf '%s\n' "$D483_OUT" | grep -q "^warn: 1 PowerShell file(s) under $D483_DIR/nested were NOT scanned" \
+     && [ "$(printf '%s\n' "$D483_OUT" | grep -c '^  unscanned: ')" -eq 1 ] \
+     && printf '%s\n' "$D483_OUT" | grep -qF "  unscanned: $D483_DIR/nested/sub/deep.ps1"; then
+    echo -e "  ${GREEN}PASS${RESET}: 29d: -Path still warns about a nested .ps1, and only that one"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29d: -Path still warns about a nested .ps1, and only that one (rc=$D483_RC)"
+    printf '%s\n' "$D483_OUT"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # A file -Path takes the leaf branch: that file, and no directory walk.
+  # The space-holding directory also covers -LiteralPath on a space.
+  d483_scan "with space/b.ps1"
+  if [ "$D483_RC" -eq 0 ] && d483_stays_inside \
+     && [ "$(printf '%s\n' "$D483_OUT" | grep -c '^ok: .* - clean$')" -eq 1 ] \
+     && printf '%s\n' "$D483_OUT" | grep -qF "ok: $D483_DIR/with space/b.ps1 - clean" \
+     && ! printf '%s\n' "$D483_OUT" | grep -q '^warn: .*NOT scanned'; then
+    echo -e "  ${GREEN}PASS${RESET}: 29e: -Path takes a file"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29e: -Path takes a file (rc=$D483_RC)"
+    printf '%s\n' "$D483_OUT"
+    FAIL=$((FAIL + 1))
+  fi
+
+  d483_scan missing
+  if [ "$D483_RC" -eq 1 ] && printf '%s\n' "$D483_OUT" | grep -q '^GATE ERROR: scan target not found: missing$'; then
+    echo -e "  ${GREEN}PASS${RESET}: 29f: a missing path is an error"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29f: a missing path is an error (rc=$D483_RC)"
+    printf '%s\n' "$D483_OUT"
+    FAIL=$((FAIL + 1))
+  fi
+
+  d483_scan empty
+  if [ "$D483_RC" -eq 1 ] && printf '%s\n' "$D483_OUT" | grep -q '^GATE ERROR: no \*\.ps1 files matched under empty$'; then
+    echo -e "  ${GREEN}PASS${RESET}: 29g: an empty scan is red"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29g: an empty scan is red (rc=$D483_RC)"
+    printf '%s\n' "$D483_OUT"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # 29h: with no -Path the default run still scans every top-level .ps1 in
+  # hooks/ and scripts/ -- one ok: line for each, and no other file. 29a
+  # checks only the exit code, so without this row a default run that dropped
+  # scripts/ (or all but one file) would stay green. The expected list is the
+  # shell's own glob, not the worker's enumeration.
+  D483_EXPECTED=$(cd "$SCRIPT_DIR/.." && for d483_f in hooks/*.ps1 scripts/*.ps1; do
+    [ -f "$d483_f" ] && printf '%s\n' "$d483_f"
+  done | LC_ALL=C sort)
+  D483_OUT=$(PSModulePath="$D483_DIR/psmodules" bash "$SCRIPT_DIR/../scripts/check-ps1-compat.sh" 2>&1)
+  D483_RC=$?
+  D483_SEEN=$(printf '%s\n' "$D483_OUT" | sed -n 's/^ok: \(.*\.ps1\) - clean.*$/\1/p' | LC_ALL=C sort)
+  if [ "$D483_RC" -eq 0 ] && printf '%s\n' "$D483_EXPECTED" | grep -q '^scripts/' \
+     && [ "$D483_SEEN" = "$D483_EXPECTED" ]; then
+    echo -e "  ${GREEN}PASS${RESET}: 29h: the default run scans every .ps1 in hooks/ and scripts/"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${RESET}: 29h: the default run scans every .ps1 in hooks/ and scripts/ (rc=$D483_RC)"
+    printf 'expected:\n%s\nseen:\n%s\n' "$D483_EXPECTED" "$D483_SEEN"
+    FAIL=$((FAIL + 1))
+  fi
+fi
+rm -rf "$D483_DIR"
+
 # ============================================================
 # Test Group 30: W2107 -- the port-canon drift check, both halves
 # ============================================================

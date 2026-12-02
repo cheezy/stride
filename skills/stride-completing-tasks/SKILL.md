@@ -242,7 +242,8 @@ with **no error**. Four rules, always:
 **Write the URL so the hook can route it (D473):** literal, or a `"$VAR"` base
 plus the literal path, before the payload. A `$(…)` in or before the URL hides
 the call from the hook, so the guard refuses it and nothing is sent. Put such a
-value in its own unquoted assignment first.
+value in its own unquoted assignment first. A `-d @file` payload the server
+would 422 is refused before after_doing (D484).
 
 **Capture the response (D118).** The `tee` above writes the full response to
 `$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json` and passes it through to

@@ -3465,6 +3465,115 @@ function Get-StrideLifecycleCallCount {
     return $count
 }
 
+# (D484) The payload file of the completion call in $CommandText, or '': the
+# twin of stride-hook.sh's stride_completion_payload_file, rule for rule; that
+# function says why it exists. Only a literal @file after -d, --data,
+# --data-binary, --data-ascii or --json (or a short-option cluster ending in d)
+# is read; an inline payload, @- and a quoted path give ''. A relative path is
+# joined to $BaseDir. This half also takes a drive path (C:/x.json) as absolute.
+function Get-StrideCompletionPayloadFile {
+    param([string]$CommandText, [string]$BaseDir)
+    if (-not $CommandText -or $CommandText -cnotlike '*/api/tasks/*/complete*') { return '' }
+    $norm = Get-StrideNormalCommand $CommandText
+    if (-not $norm) { return '' }
+    $val = ''
+    foreach ($line in ($norm -split "`n")) {
+        if ($line -cnotlike '*/api/tasks/*/complete*') { continue }
+        $next = $false
+        foreach ($w in ($line -split '\s+')) {
+            if ($w -eq '') { continue }
+            if ($next) { $val = $w; break }
+            if ($w -cmatch '^(-d|--data|--data-binary|--data-ascii|--json)$') { $next = $true }
+            elseif ($w -cmatch '^(--data|--data-binary|--data-ascii|--json)=(.*)$') { $val = $Matches[2]; break }
+            elseif ($w -cmatch '^-d(.+)$') { $val = $Matches[1]; break }
+            elseif ($w -cmatch '^-[sSLkfvigN].*d$') { $next = $true }
+            elseif ($w -cmatch '^-[sSLkfvigN][^d]*d(.+)$') { $val = $Matches[1]; break }
+        }
+        if ($val) { break }
+    }
+    if (-not $val.StartsWith('@') -or $val -eq '@' -or $val -eq '@-') { return '' }
+    $path = $val.Substring(1)
+    if ($path.StartsWith('/') -or $path -match '^[A-Za-z]:[/\\]') { return $path }
+    return ($BaseDir.TrimEnd('/', '\') + '/' + $path)
+}
+
+$script:StrideSkipReasons = @('no_subagent_support', 'small_task_0_1_key_files', 'trivial_change_docs_only',
+                              'self_reported_exploration', 'self_reported_review')
+$script:StrideStepReasonCodes = @('decision_matrix_skip', 'ran_inline', 'hook_body_empty',
+                                  'subsumed_by_task_spec', 'folded_into_prior_step', 'matrix_deviation')
+
+# (D484) The property $Name of the parsed JSON object $Obj, or $null when $Obj is
+# not an object or has no such property (Set-StrictMode makes reading a missing
+# property an error).
+function Get-StrideJsonField {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj -or $Obj -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+# (D484) True when $Value is a JSON string (pwsh 7 reads an ISO 8601 string as a
+# DateTime) or a JSON integer, as the server's validators mean them.
+function Test-StrideJsonString { param($Value) return ($Value -is [string] -or $Value -is [datetime]) }
+function Test-StrideJsonInteger {
+    param($Value)
+    if ($Value -is [int] -or $Value -is [long]) { return $true }
+    if ($Value -is [double] -or $Value -is [decimal]) { return ($Value -eq [Math]::Floor($Value)) }
+    return $false
+}
+
+# (D484) The fields of the completion payload in $Path that the Stride server
+# would refuse with a 422, joined with ', ', or '' when it would accept them: the
+# twin of stride-hook.sh's stride_completion_payload_problems, rule for rule. It
+# names fields only and never echoes a value. A file that does not parse as a
+# JSON object gives 'the payload (not a JSON object)'.
+function Get-StrideCompletionPayloadProblems {
+    param([string]$Path)
+    try {
+        $obj = (Get-Content -LiteralPath $Path -Raw -Encoding UTF8) | ConvertFrom-Json
+    } catch { return 'the payload (not a JSON object)' }
+    if ($obj -isnot [System.Management.Automation.PSCustomObject]) { return 'the payload (not a JSON object)' }
+    $bad = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @('explorer_result', 'reviewer_result')) {
+        $r = Get-StrideJsonField $obj $f
+        if ($r -is [System.Management.Automation.PSCustomObject]) {
+            $d = Get-StrideJsonField $r 'dispatched'
+            $reason = Get-StrideJsonField $r 'reason'
+            if ($d -is [bool] -and -not $d -and -not ($reason -is [string] -and $script:StrideSkipReasons -ccontains $reason)) {
+                $bad.Add("$f.reason")
+            }
+        }
+    }
+    $stepsProp = $obj.PSObject.Properties['workflow_steps']
+    if ($null -ne $stepsProp -and $null -ne $stepsProp.Value) {
+        $steps = $stepsProp.Value
+        if ($steps -isnot [array]) {
+            $bad.Add('workflow_steps (not a list)')
+        } else {
+            for ($i = 0; $i -lt $steps.Count; $i++) {
+                $st = $steps[$i]
+                $isObj = $st -is [System.Management.Automation.PSCustomObject]
+                $d = Get-StrideJsonField $st 'dispatched'
+                if (-not $isObj -or -not (Test-StrideJsonString (Get-StrideJsonField $st 'name'))) {
+                    $bad.Add("workflow_steps[$i].name")
+                } elseif ($d -is [bool] -and $d) {
+                    if (-not (Test-StrideJsonInteger (Get-StrideJsonField $st 'duration_ms'))) { $bad.Add("workflow_steps[$i].duration_ms") }
+                } elseif ($d -is [bool]) {
+                    if (-not (Test-StrideJsonString (Get-StrideJsonField $st 'reason'))) { $bad.Add("workflow_steps[$i].reason") }
+                } else {
+                    $bad.Add("workflow_steps[$i].dispatched")
+                }
+                $rc = Get-StrideJsonField $st 'reason_code'
+                if ($isObj -and $null -ne $rc -and -not ($rc -is [string] -and $script:StrideStepReasonCodes -ccontains $rc)) {
+                    $bad.Add("workflow_steps[$i].reason_code")
+                }
+            }
+        }
+    }
+    return ($bad -join ', ')
+}
+
 # Exit early if no phase argument
 if (-not $Phase) { exit 0 }
 
@@ -4050,6 +4159,27 @@ if ($Phase -eq 'pre' -and (Get-StrideLifecycleCallCount $Command) -ge 2) {
 # note in the guard above.
 if ($Phase -eq 'pre' -and -not $StrideRoute.Endpoint -and (Get-StrideUnroutedLifecycle $Command)) {
     Deny-StrideCommand 'Refused: this command sends a Stride lifecycle call (claim, complete or mark_reviewed) in a form the Stride hook cannot route, so its hook sections would be skipped and its changed_files diff lost with no error. Nothing was sent. The usual causes are a command substitution in the URL, a substitution or a multi-line payload before the URL, quotes inside an earlier substitution, and an apostrophe in a comment. Put the URL before the payload, as a literal or as a quoted variable base followed by the literal path, keep the payload in a file, and read any other value from a helper script in its own unquoted assignment first. Use: T=$(/path/to/token.sh); curl -sS -X PATCH "$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim" -H "Authorization: Bearer $T" -H ''Content-Type: application/json'' -d @payload.json | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
+}
+
+# (D484) A completion whose payload file the server would refuse with a 422 is
+# refused here, before after_doing runs: a refused completion still runs
+# after_doing, which often commits, so each retry lands on a new commit. The
+# twin of the same guard in stride-hook.sh, with the same message. Only a
+# literal @file payload is read; the message names fields, never values.
+if ($Phase -eq 'pre' -and $HookName -ceq 'after_doing') {
+    $cpCwd = ''
+    try {
+        $cpIn = $RawInput | ConvertFrom-Json
+        $cpCwd = [string](Get-StrideJsonField $cpIn 'cwd')
+    } catch { $cpCwd = '' }
+    if (-not $cpCwd) { $cpCwd = $ProjectDir }
+    $cpFile = Get-StrideCompletionPayloadFile $Command $cpCwd
+    if ($cpFile -and (Test-Path -LiteralPath $cpFile -PathType Leaf)) {
+        $cpBad = Get-StrideCompletionPayloadProblems $cpFile
+        if ($cpBad) {
+            Deny-StrideCommand ("Refused: the Stride server would refuse this completion's payload with a 422, and a refused completion still runs after_doing, which often commits. Nothing was sent and no hook ran. Fix: $cpBad. An explorer_result or reviewer_result with dispatched false takes a reason from: no_subagent_support, small_task_0_1_key_files, trivial_change_docs_only, self_reported_exploration, self_reported_review. A workflow_steps entry needs a name; dispatched true needs an integer duration_ms, dispatched false a reason; a reason_code is one of: decision_matrix_skip, ran_inline, hook_body_empty, subsumed_by_task_spec, folded_into_prior_step, matrix_deviation.")
+        }
+    }
 }
 
 # Not a Stride API call — exit cleanly

@@ -2399,6 +2399,75 @@ stride_lifecycle_call_count() {
   return 0
 }
 
+# (D484) The payload file of the completion call in command $1, or nothing: the
+# value of -d, --data, --data-binary, --data-ascii or --json (also bundled, as in
+# -sSd, and joined, as in -d@f or --json=@f) when it names a file with @. Read
+# from the text _stride_normal_command prints, so only a literal path survives;
+# a path built from a variable or holding a space reads as no file. A relative
+# path is joined to $2, the directory the command runs in.
+stride_completion_payload_file() {
+  _pf_norm=$(printf '%s' "$1" | _stride_normal_command)
+  _pf_val=""
+  while IFS= read -r _pf_line; do
+    case "$_pf_line" in */api/tasks/*/complete*) : ;; *) continue ;; esac
+    read -ra _pf_words <<< "$_pf_line"
+    _pf_next=0
+    for _pf_w in "${_pf_words[@]}"; do
+      if [ "$_pf_next" = 1 ]; then _pf_val="$_pf_w"; break; fi
+      case "$_pf_w" in
+        -d|--data|--data-binary|--data-ascii|--json) _pf_next=1 ;;
+        --data=*|--data-binary=*|--data-ascii=*|--json=*) _pf_val="${_pf_w#*=}"; break ;;
+        -d?*) _pf_val="${_pf_w#-d}"; break ;;
+        -[sSLkfvigN]*d) _pf_next=1 ;;
+        -[sSLkfvigN]*d?*) _pf_val="${_pf_w#*d}"; break ;;
+      esac
+    done
+    [ -n "$_pf_val" ] && break
+  done <<< "$_pf_norm"
+  case "$_pf_val" in @-|@) return 0 ;; @/*) printf '%s' "${_pf_val#@}" ;; @*) printf '%s/%s' "$2" "${_pf_val#@}" ;; esac
+  return 0
+}
+
+# (D484) Print the fields of completion payload file $1 that the Stride server
+# would refuse with a 422, joined by ", ", or nothing when it would accept them.
+# A refused completion has already run after_doing, whose project section often
+# commits, so the caller refuses such a payload before anything runs. The lists
+# are the server's: CompletionValidation.skip_reasons/0 for an explorer_result
+# or reviewer_result that was not dispatched, WorkflowSteps.skip_reason_codes/0
+# for a workflow_steps reason_code. Only field paths the program builds itself
+# are printed, never a value from the payload.
+STRIDE_SKIP_REASONS='["no_subagent_support","small_task_0_1_key_files","trivial_change_docs_only","self_reported_exploration","self_reported_review"]'
+STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+stride_completion_payload_problems() {
+  if ! jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
+    printf 'the payload (not a JSON object)'
+    return 0
+  fi
+  jq -r --argjson skip "$STRIDE_SKIP_REASONS" --argjson codes "$STRIDE_STEP_REASON_CODES" '
+    def skipped($f):
+      if (.[$f] | type) == "object" and .[$f].dispatched == false
+         and (.[$f].reason as $r | $skip | index([$r]) | not)
+      then "\($f).reason" else empty end;
+    def int: type == "number" and . == floor;
+    [ skipped("explorer_result"),
+      skipped("reviewer_result"),
+      ( if .workflow_steps == null then empty
+        elif (.workflow_steps | type) != "array" then "workflow_steps (not a list)"
+        else .workflow_steps | to_entries[] | .key as $i | .value |
+          if type != "object" or (.name | type) != "string" then "workflow_steps[\($i)].name"
+          elif .dispatched == true then
+            (if (.duration_ms | int) then empty else "workflow_steps[\($i)].duration_ms" end)
+          elif .dispatched == false then
+            (if (.reason | type) == "string" then empty else "workflow_steps[\($i)].reason" end)
+          else "workflow_steps[\($i)].dispatched" end,
+          (if type == "object" and .reason_code != null
+              and (.reason_code as $c | $codes | index([$c]) | not)
+           then "workflow_steps[\($i)].reason_code" else empty end)
+        end )
+    ] | join(", ")' "$1" 2>/dev/null
+  return 0
+}
+
 # (D127) Resolve the authoritative task id for the CURRENT completion from the
 # /complete or /mark_reviewed URL in the command, independent of the env cache.
 # Those URLs always carry /api/tasks/<id>/<action>, so the changed_files upload
@@ -6764,6 +6833,21 @@ fi
 if [ "$PHASE" = "pre" ] && [ -z "$STRIDE_ROUTE_ENDPOINT" ] \
   && [ -n "$(stride_unrouted_lifecycle "$COMMAND")" ]; then
   stride_guard_refuse "Refused: this command sends a Stride lifecycle call (claim, complete or mark_reviewed) in a form the Stride hook cannot route, so its hook sections would be skipped and its changed_files diff lost with no error. Nothing was sent. The usual causes are a command substitution in the URL, a substitution or a multi-line payload before the URL, quotes inside an earlier substitution, and an apostrophe in a comment. Put the URL before the payload, as a literal or as a quoted variable base followed by the literal path, keep the payload in a file, and read any other value from a helper script in its own unquoted assignment first. Use: T=\$(/path/to/token.sh); curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/<id>/complete?response_view=slim\" -H \"Authorization: Bearer \$T\" -H 'Content-Type: application/json' -d @payload.json | tee \"\$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json\""
+fi
+
+# (D484) A completion whose payload file the server would refuse with a 422 is
+# refused here, before after_doing runs: a refused completion has still run its
+# after_doing, whose section often commits, so each retry lands on a new commit.
+# The message names only field paths, never a payload value.
+if [ "$PHASE" = "pre" ] && [ "$STRIDE_ROUTE_HOOK" = "after_doing" ] && [ "$HAS_JQ" = "true" ]; then
+  _cp_cwd=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+  _cp_file=$(stride_completion_payload_file "$COMMAND" "${_cp_cwd:-$PROJECT_DIR}")
+  if [ -n "$_cp_file" ] && [ -f "$_cp_file" ]; then
+    _cp_bad=$(stride_completion_payload_problems "$_cp_file")
+    if [ -n "$_cp_bad" ]; then
+      stride_guard_refuse "Refused: the Stride server would refuse this completion's payload with a 422, and a refused completion still runs after_doing, which often commits. Nothing was sent and no hook ran. Fix: $_cp_bad. An explorer_result or reviewer_result with dispatched false takes a reason from: no_subagent_support, small_task_0_1_key_files, trivial_change_docs_only, self_reported_exploration, self_reported_review. A workflow_steps entry needs a name; dispatched true needs an integer duration_ms, dispatched false a reason; a reason_code is one of: decision_matrix_skip, ran_inline, hook_body_empty, subsumed_by_task_spec, folded_into_prior_step, matrix_deviation."
+    fi
+  fi
 fi
 
 # Not a Stride API call — exit cleanly

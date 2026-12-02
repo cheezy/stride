@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Changed
+
+- **PreToolUse refuses a completion whose payload the server would refuse with a 422** (D484). A refused completion has already run `after_doing`, which often commits, so each retry used to land on a new commit. The hook now reads the `-d @file` payload of a completion and checks the `explorer_result`/`reviewer_result` skip `reason`, each `workflow_steps` entry's `name`, `duration_ms` and `reason`, and any `reason_code` against the server's lists. A payload that breaks one is refused with exit 2 before `after_doing` runs, naming the fields and never a value. Inline payloads and missing files are left to the server. Both halves carry it; bash Group 82 and PowerShell Group 50 cover it, ahead of the timing groups that must stay last. The README and the completing skill state the rule.
+
 ## [1.91.1] - 2026-12-03
 
 ### Fixed

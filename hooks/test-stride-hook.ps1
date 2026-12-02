@@ -14359,6 +14359,134 @@ if ((Test-Path $g48xWF) -and (Test-Path $g48xOCM) -and (Test-Path $g48xODM) -and
     Write-Host "  SKIP: 48x: a continuous wait-loop contract file is missing"
 }
 
+# ============================================================
+# Test Group 50: D484 -- a completion payload the server would refuse
+# ============================================================
+# Mirrors the bash suite's Group 82, row for row. A 422 from /complete came after
+# after_doing had run and committed, so the hook now reads the -d @file payload
+# and refuses it before after_doing when the server would refuse it. It sits
+# before Group 49, which must stay last: its 49c counts every group before it.
+Write-Host ""
+Start-SuiteGroup '50' "D484 completion payload refused before after_doing"
+
+$g50Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
+foreach ($f in $g50Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($f.Name -in @('Get-StrideCompletionPayloadFile', 'Get-StrideCompletionPayloadProblems', 'Get-StrideJsonField',
+                      'Test-StrideJsonString', 'Test-StrideJsonInteger', 'Get-StrideNormalCommand')) {
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+}
+# The two lists are script variables in the hook; bind them from its own text so
+# the rows below read the shipped values rather than a copy.
+foreach ($a in $g50Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $false)) {
+    if ($a.Left.Extent.Text -in @('$script:StrideSkipReasons', '$script:StrideStepReasonCodes')) {
+        . ([scriptblock]::Create($a.Extent.Text))
+    }
+}
+
+$g50Dir = Join-Path $TmpDir 'd484'
+New-Item -ItemType Directory -Force -Path (Join-Path $g50Dir 'sub') | Out-Null
+Set-Content -Path (Join-Path $g50Dir '.stride.md') -Value @'
+## after_doing
+
+```bash
+echo ran >> "$CLAUDE_PROJECT_DIR/d484-ran.log"
+```
+'@ -Encoding UTF8
+$g50Good = '{"completion_summary":"x","explorer_result":{"dispatched":false,"reason":"self_reported_exploration","summary":"s"},"reviewer_result":{"dispatched":true,"summary":"s"},"workflow_steps":[{"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},{"name":"planner","dispatched":false,"reason":"no code given"},{"name":"reviewer","dispatched":true,"duration_ms":1200}]}'
+$g50GoodPath = Join-Path $g50Dir 'good.json'
+[System.IO.File]::WriteAllText($g50GoodPath, $g50Good)
+
+# Unit: the payload file each form of the call names.
+$g50Files = ''
+foreach ($c in @(
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @/p/a.json | tee x',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" --data-binary @/p/b.json',
+    'curl -sS -X PATCH "$U/api/tasks/7/complete" -d@/p/c.json',
+    'curl -sSd @/p/d.json -X PATCH "$U/api/tasks/7/complete"',
+    'curl -X PATCH "$U/api/tasks/7/complete" --json=@/p/e.json',
+    'curl -X PATCH "$U/api/tasks/7/complete" -d @rel/f.json',
+    'curl -X PATCH "$U/api/tasks/7/complete" -d ''{"a":1}''',
+    'curl -X PATCH "$U/api/tasks/7/complete" -d @-',
+    'curl -X PATCH "$U/api/tasks/7/complete" --data-raw @/p/g.json')) {
+    $g50Files += (Get-StrideCompletionPayloadFile $c '/w') + '|'
+}
+Assert-Eq "50: the payload file each form of the call names" '/p/a.json|/p/b.json|/p/c.json|/p/d.json|/p/e.json|/w/rel/f.json||||' $g50Files
+
+# Unit: the fields the server would refuse, one case per rule.
+function Get-G50Problems {
+    param([scriptblock]$Edit)
+    $o = $g50Good | ConvertFrom-Json
+    & $Edit $o
+    $path = Join-Path $g50Dir 'case.json'
+    [System.IO.File]::WriteAllText($path, ($o | ConvertTo-Json -Depth 10 -Compress))
+    return (Get-StrideCompletionPayloadProblems $path)
+}
+Assert-Eq "50: a payload the server accepts has no problem" '' (Get-G50Problems { param($o) })
+Assert-Eq "50: an explorer_result skip reason outside the list" 'explorer_result.reason' `
+    (Get-G50Problems { param($o) $o.explorer_result.reason = 'context_already_held' })
+Assert-Eq "50: a reviewer_result skip reason outside the list" 'reviewer_result.reason' `
+    (Get-G50Problems { param($o) $o.reviewer_result = [pscustomobject]@{ dispatched = $false; reason = 'nope'; summary = 's' } })
+Assert-Eq "50: a reason_code outside the list" 'workflow_steps[0].reason_code' `
+    (Get-G50Problems { param($o) $o.workflow_steps[0].reason_code = 'context_already_held' })
+Assert-Eq "50: a dispatched step without an integer duration_ms" 'workflow_steps[2].duration_ms' `
+    (Get-G50Problems { param($o) $o.workflow_steps[2].duration_ms = 1.5 })
+Assert-Eq "50: a skipped step without a reason" 'workflow_steps[1].reason' `
+    (Get-G50Problems { param($o) $o.workflow_steps[1].PSObject.Properties.Remove('reason') })
+Assert-Eq "50: a step without a name" 'workflow_steps[1].name' `
+    (Get-G50Problems { param($o) $o.workflow_steps[1].PSObject.Properties.Remove('name') })
+Assert-Eq "50: a step whose dispatched is not a boolean" 'workflow_steps[1].dispatched' `
+    (Get-G50Problems { param($o) $o.workflow_steps[1].dispatched = 'no' })
+Assert-Eq "50: workflow_steps that is not a list" 'workflow_steps (not a list)' `
+    (Get-G50Problems { param($o) $o.workflow_steps = [pscustomobject]@{} })
+Assert-Eq "50: every problem at once, in order" 'explorer_result.reason, workflow_steps[0].reason_code, workflow_steps[2].duration_ms' `
+    (Get-G50Problems { param($o) $o.explorer_result.reason = 'x'; $o.workflow_steps[0].reason_code = 'x'; $o.workflow_steps[2].PSObject.Properties.Remove('duration_ms') })
+$g50Case = Join-Path $g50Dir 'case.json'
+[System.IO.File]::WriteAllText($g50Case, '[1,')
+Assert-Eq "50: a payload that is not a JSON object" 'the payload (not a JSON object)' (Get-StrideCompletionPayloadProblems $g50Case)
+
+# Through the hook: a refused payload runs no section; an accepted one runs it once.
+$g50RunLog = Join-Path $g50Dir 'd484-ran.log'
+function Invoke-G50Run {
+    param([string]$Cmd, [string]$Cwd, [string]$Phase = 'pre')
+    Remove-Item -Force -ErrorAction SilentlyContinue $g50RunLog
+    $payload = @{ cwd = $Cwd; tool_input = @{ command = $Cmd } } | ConvertTo-Json -Compress
+    $res = Invoke-HookScript -InputJson $payload -Phase $Phase -ProjectDir $g50Dir
+    $runs = 0
+    if (Test-Path $g50RunLog) { $runs = @(Get-Content $g50RunLog | Where-Object { $_ -match 'ran' }).Count }
+    return [pscustomobject]@{ ExitCode = $res.ExitCode; Stdout = $res.Stdout; Stderr = $res.Stderr; Runs = $runs }
+}
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50GoodPath | tee x" $g50Dir
+Assert-Exit "50: an accepted payload is not refused" 0 $g50Run.ExitCode
+Assert-Eq "50: an accepted payload runs after_doing once" '1' ([string]$g50Run.Runs)
+
+$g50Bad = $g50Good | ConvertFrom-Json
+$g50Bad.workflow_steps[0].reason_code = 'G50SECRETCODE'
+$g50BadPath = Join-Path $g50Dir 'bad.json'
+[System.IO.File]::WriteAllText($g50BadPath, ($g50Bad | ConvertTo-Json -Depth 10 -Compress))
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50BadPath | tee x" $g50Dir
+Assert-Exit "50: a payload the server would refuse is refused" 2 $g50Run.ExitCode
+Assert-Eq "50: the refusal runs no section" '0' ([string]$g50Run.Runs)
+Assert-Contains "50: the refusal carries a block decision" '"decision":"block"' $g50Run.Stdout
+Assert-Contains "50: the refusal names the field" 'Fix: workflow_steps[0].reason_code.' $g50Run.Stderr
+Assert-Contains "50: the refusal lists the allowed reason codes" 'decision_matrix_skip, ran_inline' $g50Run.Stderr
+Assert-NotContains "50: the refusal never echoes a payload value" 'G50SECRETCODE' ($g50Run.Stdout + $g50Run.Stderr)
+
+# A relative payload path is read from the directory the command runs in.
+$g50RelBad = $g50Good | ConvertFrom-Json
+$g50RelBad.explorer_result.reason = 'nope'
+[System.IO.File]::WriteAllText((Join-Path $g50Dir 'sub/relbad.json'), ($g50RelBad | ConvertTo-Json -Depth 10 -Compress))
+$g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @relbad.json | tee x' (Join-Path $g50Dir 'sub')
+Assert-Exit "50: a relative payload path is read from the command's directory" 2 $g50Run.ExitCode
+Assert-Contains "50: the relative refusal names the field" 'Fix: explorer_result.reason.' $g50Run.Stderr
+
+# Left alone: an inline payload, a missing file, and the post phase.
+$g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d {} | tee x' $g50Dir
+Assert-Exit "50: an inline payload is not checked" 0 $g50Run.ExitCode
+$g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @/nowhere/p.json | tee x' $g50Dir
+Assert-Exit "50: a payload file that is not there is not refused here" 0 $g50Run.ExitCode
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50BadPath | tee x" $g50Dir 'post'
+Assert-NotContains "50: the payload check runs only before the call" 'would refuse this completion' ($g50Run.Stdout + $g50Run.Stderr)
 
 # ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip

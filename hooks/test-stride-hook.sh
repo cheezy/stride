@@ -21024,6 +21024,143 @@ else
 fi
 
 # ============================================================
+# Test Group 82: D484 -- a completion payload the server would refuse
+# ============================================================
+# A 422 from /complete came after after_doing had run and committed, so each
+# retry landed on a new commit. The hook now reads the -d @file payload and
+# refuses it before after_doing when the server would refuse it.
+# stride-hook.ps1's suite holds the same rows (Group 50, D484). It sits before
+# Group 78, which must stay last: its 78c counts every group begun before it.
+echo ""
+suite_group_begin 82 "D484 completion payload refused before after_doing"
+
+G82_DIR="$TMPDIR_TEST/d484"
+mkdir -p "$G82_DIR/sub"
+cat > "$G82_DIR/.stride.md" <<'G82MD'
+## after_doing
+
+```bash
+echo ran >> "$CLAUDE_PROJECT_DIR/d484-ran.log"
+```
+G82MD
+cat > "$G82_DIR/good.json" <<'G82GOOD'
+{"completion_summary":"x",
+ "explorer_result":{"dispatched":false,"reason":"self_reported_exploration","summary":"s"},
+ "reviewer_result":{"dispatched":true,"summary":"s"},
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"reviewer","dispatched":true,"duration_ms":1200}]}
+G82GOOD
+cp "$G82_DIR/good.json" "$G82_DIR/sub/rel.json"
+
+# Unit: the payload file each form of the call names.
+G82_FILES=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+  f() { stride_completion_payload_file "$1" /w; printf '|'; }
+  f 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d @/p/a.json | tee x'
+  f 'curl -sS -X PATCH "$U/api/tasks/7/complete" --data-binary @/p/b.json'
+  f 'curl -sS -X PATCH "$U/api/tasks/7/complete" -d@/p/c.json'
+  f 'curl -sSd @/p/d.json -X PATCH "$U/api/tasks/7/complete"'
+  f 'curl -X PATCH "$U/api/tasks/7/complete" --json=@/p/e.json'
+  f 'curl -X PATCH "$U/api/tasks/7/complete" -d @rel/f.json'
+  f "curl -X PATCH \"\$U/api/tasks/7/complete\" -d '{\"a\":1}'"
+  f 'curl -X PATCH "$U/api/tasks/7/complete" -d @-'
+  f 'curl -X PATCH "$U/api/tasks/7/complete" --data-raw @/p/g.json'
+)
+assert_eq "82: the payload file each form of the call names" \
+  "/p/a.json|/p/b.json|/p/c.json|/p/d.json|/p/e.json|/w/rel/f.json||||" "$G82_FILES"
+
+# Unit: the fields the server would refuse, one case per rule.
+g82_bad() { # $1 = jq filter applied to good.json -> prints the problems
+  jq "$1" "$G82_DIR/good.json" > "$G82_DIR/case.json"
+  (
+    # shellcheck source=/dev/null
+    . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+    stride_completion_payload_problems "$G82_DIR/case.json"
+  )
+}
+assert_eq "82: a payload the server accepts has no problem" "" "$(g82_bad '.')"
+assert_eq "82: an explorer_result skip reason outside the list" "explorer_result.reason" \
+  "$(g82_bad '.explorer_result.reason = "context_already_held"')"
+assert_eq "82: a reviewer_result skip reason outside the list" "reviewer_result.reason" \
+  "$(g82_bad '.reviewer_result = {"dispatched":false,"reason":"nope","summary":"s"}')"
+assert_eq "82: a reason_code outside the list" "workflow_steps[0].reason_code" \
+  "$(g82_bad '.workflow_steps[0].reason_code = "context_already_held"')"
+assert_eq "82: a dispatched step without an integer duration_ms" "workflow_steps[2].duration_ms" \
+  "$(g82_bad '.workflow_steps[2].duration_ms = 1.5')"
+assert_eq "82: a skipped step without a reason" "workflow_steps[1].reason" \
+  "$(g82_bad 'del(.workflow_steps[1].reason)')"
+assert_eq "82: a step without a name" "workflow_steps[1].name" \
+  "$(g82_bad 'del(.workflow_steps[1].name)')"
+assert_eq "82: a step whose dispatched is not a boolean" "workflow_steps[1].dispatched" \
+  "$(g82_bad '.workflow_steps[1].dispatched = "no"')"
+assert_eq "82: workflow_steps that is not a list" "workflow_steps (not a list)" \
+  "$(g82_bad '.workflow_steps = {}')"
+assert_eq "82: every problem at once, in order" \
+  "explorer_result.reason, workflow_steps[0].reason_code, workflow_steps[2].duration_ms" \
+  "$(g82_bad '.explorer_result.reason = "x" | .workflow_steps[0].reason_code = "x" | del(.workflow_steps[2].duration_ms)')"
+printf '[1,' > "$G82_DIR/case.json"
+G82_NOTJSON=$(
+  # shellcheck source=/dev/null
+  . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+  stride_completion_payload_problems "$G82_DIR/case.json"
+)
+assert_eq "82: a payload that is not a JSON object" "the payload (not a JSON object)" "$G82_NOTJSON"
+
+# Through the hook: a refused payload runs no section; an accepted one runs it once.
+g82_run() { # $1 = command, $2 = cwd -> sets G82_RC, G82_OUT, G82_ERR, G82_RUNS
+  rm -f "$G82_DIR/d484-ran.log"
+  G82_OUT=$(printf '{"cwd":"%s","tool_input":{"command":"%s"}}' "$2" "$1" \
+    | CLAUDE_PROJECT_DIR="$G82_DIR" bash "$HOOK_SCRIPT" pre 2>"$TMPDIR_TEST/g82.err")
+  G82_RC=$?
+  G82_ERR=$(cat "$TMPDIR_TEST/g82.err")
+  G82_RUNS=$(grep -c ran "$G82_DIR/d484-ran.log" 2>/dev/null || true)
+  G82_RUNS=${G82_RUNS:-0}
+}
+g82_run "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/good.json | tee x" "$G82_DIR"
+assert_exit "82: an accepted payload is not refused" 0 "$G82_RC"
+assert_eq "82: an accepted payload runs after_doing once" "1" "$G82_RUNS"
+
+jq '.workflow_steps[0].reason_code = "G82SECRETCODE"' "$G82_DIR/good.json" > "$G82_DIR/bad.json"
+g82_run "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/bad.json | tee x" "$G82_DIR"
+assert_exit "82: a payload the server would refuse is refused" 2 "$G82_RC"
+assert_eq "82: the refusal runs no section" "0" "$G82_RUNS"
+assert_contains "82: the refusal carries a block decision" '"decision":"block"' "$G82_OUT"
+assert_contains "82: the refusal names the field" "Fix: workflow_steps[0].reason_code." "$G82_ERR"
+assert_contains "82: the refusal lists the allowed reason codes" "decision_matrix_skip, ran_inline" "$G82_ERR"
+if printf '%s%s' "$G82_OUT" "$G82_ERR" | grep -q 'G82SECRETCODE'; then
+  echo -e "  ${RED}FAIL${RESET}: 79: the refusal echoed a payload value"
+  FAIL=$((FAIL + 1))
+else
+  echo -e "  ${GREEN}PASS${RESET}: 79: the refusal never echoes a payload value"
+  PASS=$((PASS + 1))
+fi
+
+# A relative payload path is read from the directory the command runs in.
+jq '.explorer_result.reason = "nope"' "$G82_DIR/good.json" > "$G82_DIR/sub/relbad.json"
+g82_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d @relbad.json | tee x' "$G82_DIR/sub"
+assert_exit "82: a relative payload path is read from the command's directory" 2 "$G82_RC"
+assert_contains "82: the relative refusal names the field" "Fix: explorer_result.reason." "$G82_ERR"
+
+# Left alone: an inline payload, a missing file, and the post phase.
+g82_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d {} | tee x' "$G82_DIR"
+assert_exit "82: an inline payload is not checked" 0 "$G82_RC"
+g82_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d @/nowhere/p.json | tee x' "$G82_DIR"
+assert_exit "82: a payload file that is not there is not refused here" 0 "$G82_RC"
+G82_POST=$(printf '{"cwd":"%s","tool_input":{"command":"%s"}}' "$G82_DIR" \
+  "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/bad.json | tee x" \
+  | CLAUDE_PROJECT_DIR="$G82_DIR" bash "$HOOK_SCRIPT" post 2>&1)
+if printf '%s' "$G82_POST" | grep -q 'would refuse this completion'; then
+  echo -e "  ${RED}FAIL${RESET}: 79: the payload check ran in the post phase"
+  FAIL=$((FAIL + 1))
+else
+  echo -e "  ${GREEN}PASS${RESET}: 79: the payload check runs only before the call"
+  PASS=$((PASS + 1))
+fi
+
+# ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================
 # Cheap by design: it exercises the helpers directly and never re-runs the

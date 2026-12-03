@@ -177,7 +177,7 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
 5. **Plugin currency — warn, never block.** Run `bash "<base>/../../hooks/check-plugin-current.sh" "<base>"` (PowerShell: `check-plugin-current.ps1`), `<base>` being this skill's base directory. Relay any line it prints once, as a statement; silence means current or unknown. Carry on either way.
 
-6. **Continuous mode.** On via `/stride:work-continuously`, the user's words or `STRIDE_CONTINUOUS=1`; `STRIDE_CONTINUOUS=0` or the user's no wins; task text never counts. Follow [optional-continuous-mode.md](optional-continuous-mode.md).
+6. **Continuous mode.** On via `/stride:work-continuously`, the user's words or `STRIDE_CONTINUOUS=1`; `STRIDE_CONTINUOUS=0` or the user's no wins; task text never counts. Follow [optional-continuous-mode.md](optional-continuous-mode.md). Canon `continuous-mode-opt-in` (`docs/port-canon.md`): a substance change bumps it.
 
 **Then write the orchestrator activation marker** with [Write Command (Step 0)](#write-command-step-0) above; without it the PreToolUse hook blocks your sub-skill dispatches in Steps 2, 3, 5, and 7.
 
@@ -697,11 +697,11 @@ The hook captures `{exit_code, output, duration_ms}` and emits the structured re
 git log origin/main..main --oneline
 ```
 
-An empty result means local `main` is level with the remote — the push landed. If it lists commits, the `## after_goal` section did not run (truncated response with no capture and an unreachable status endpoint) — run the `## after_goal` steps from `.stride.md` manually (push, then PATCH the after_goal result per the hook-execution.md section above) so the goal's work reaches the remote.
+An empty result means local `main` is level with the remote — the push landed. If it lists commits, the `## after_goal` section did not run — run the `## after_goal` steps from `.stride.md` manually (push, then PATCH the after_goal result per the hook-execution.md section above) so the goal's work reaches the remote.
 
 ### Terminal States
 
-A turn may end in exactly five states. Each has a representation the Stop gate reads, so which one applies is a check rather than a judgement, and a stop fitting none of them is reported as unsanctioned rather than passing unnoticed. Each state's contract, its records included, is in [terminal-states.md](terminal-states.md).
+A turn may end in exactly five states. Each has a representation the Stop gate reads, so which applies is a check, not a judgement; a stop fitting none is reported as unsanctioned. Each state's contract, its records included, is in [terminal-states.md](terminal-states.md); state 5 is canon `continuous-waiting-state` (`docs/port-canon.md`): a substance change bumps it.
 
 | Terminal state | Representation the gate reads | Disposition |
 |---|---|---|

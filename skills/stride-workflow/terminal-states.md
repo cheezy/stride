@@ -168,6 +168,8 @@ rm -f "$CLAUDE_PROJECT_DIR/.stride/.terminal-state.json"
 
 ## The waiting record (state 5)
 
+<!-- canon:continuous-waiting-state v1 -->
+
 In continuous mode the loop never ends at state 1 or 2. Instead the agent
 writes this record and starts `stride-wait.sh` in the background, and the turn
 ends while it polls. Without the record the gate would meet a completion
@@ -211,6 +213,8 @@ session's mode but does not parse or validate permits the stop as
 **unsanctioned**, naming the waiting record — never a crash, and never a block
 telling the agent to claim. When a claim is held, the held-claim rule decides
 even then. The gate never echoes the record's content, the identifier included.
+
+**Canon-governed — entry `continuous-waiting-state` in `stride/docs/port-canon.md`.** A substance change owes a version bump there and in the anchor above, before the next release.
 
 ### Write
 

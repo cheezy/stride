@@ -20964,6 +20964,66 @@ else
 fi
 
 # ============================================================
+# Test Group 81: W3004 -- continuous-mode docs match the shipped wait script
+# ============================================================
+# Placed before Group 78 on purpose: 78c requires every group to begin before
+# it in source order. The README and docs/PORTING-continuous-mode.md restate
+# the wait script's output lines, exit codes and setting defaults. This group
+# reads each value from hooks/stride-wait.sh itself and requires both docs to
+# carry it, so a change to the script that the docs do not follow fails here.
+echo ""
+suite_group_begin 81 "W3004 continuous-mode docs match the wait script (bash)"
+G81_SH="$SCRIPT_DIR/stride-wait.sh"
+G81_RM="$SCRIPT_DIR/../README.md"
+G81_PG="$SCRIPT_DIR/../docs/PORTING-continuous-mode.md"
+if [ -f "$G81_SH" ] && [ -f "$G81_RM" ] && [ -f "$G81_PG" ]; then
+  G81_SH_T=$(cat "$G81_SH"); G81_RM_T=$(cat "$G81_RM"); G81_PG_T=$(cat "$G81_PG")
+  # Each fixed line and its exit code, as the script's header table states them.
+  for G81_ROW in 'no task yet|0' 'no decision yet|0' 'stopped|0' 'auth failed (<code>)|3' 'config missing|4' 'error (<code>)|5'; do
+    G81_LINE=${G81_ROW%|*}; G81_EXIT=${G81_ROW##*|}
+    G81_HIT=$(printf '%s\n' "$G81_SH_T" | grep -F "| $G81_LINE " | grep -c "| $G81_EXIT  *|$")
+    assert_eq "81a: the script header maps '$G81_LINE' to exit $G81_EXIT" "1" "$G81_HIT"
+    assert_contains "81b: the porting guide maps '$G81_LINE' to exit $G81_EXIT" "\`$G81_LINE\` | $G81_EXIT |" "$G81_PG_T"
+  done
+  assert_contains "81b: the porting guide maps the usage line to exit 2" "\`usage: stride-wait.sh ready \\| review <task-id> <completed-at>\` | 2 |" "$G81_PG_T"
+  assert_contains "81c: the script's usage line is the one the guide quotes" "USAGE='usage: stride-wait.sh ready | review <task-id> <completed-at>'" "$G81_SH_T"
+  for G81_DEC in approved changes_requested rejected; do
+    assert_contains "81d: the script prints review decision $G81_DEC" "$G81_DEC" "$(printf '%s\n' "$G81_SH_T" | grep -F 'approved | changes_requested | rejected)')"
+  done
+  assert_contains "81d: the porting guide lists the three decisions" '`approved`, `changes_requested` or `rejected`' "$G81_PG_T"
+  assert_contains "81d: the README lists the three decisions" 'prints `approved`, `changes_requested` or `rejected`, or `no decision yet`' "$G81_RM_T"
+  assert_contains "81e: the README names the ready lines" '`stride-wait.sh ready` prints a claimable task'"'"'s identifier, or `no task yet`' "$G81_RM_T"
+  assert_contains "81e: the README maps stopped to exit 0" '`stopped` (exit 0)' "$G81_RM_T"
+  assert_contains "81e: the README maps an auth failure to exit 3" '`auth failed (401)` or `auth failed (403)` (exit 3)' "$G81_RM_T"
+  assert_contains "81e: the README maps config missing to exit 4" '`config missing` (exit 4)' "$G81_RM_T"
+  assert_contains "81e: the README maps another 4xx to exit 5" '`error (<code>)` for another 4xx it cannot retry (exit 5)' "$G81_RM_T"
+  assert_contains "81e: the README maps a usage line to exit 2" 'a `usage:` line (exit 2)' "$G81_RM_T"
+  # Setting defaults, read from the script's own knob calls rather than its comments.
+  G81_WIN=$(printf '%s\n' "$G81_SH_T" | sed -n 's/^knob "\${STRIDE_WAIT_WINDOW_S:-}" \([0-9]*\);.*/\1/p')
+  G81_INT=$(printf '%s\n' "$G81_SH_T" | sed -n 's/^knob "\${STRIDE_WAIT_INTERVAL_S:-}" \([0-9]*\);.*/\1/p')
+  G81_JIT=$(printf '%s\n' "$G81_SH_T" | sed -n 's/^knob "\${STRIDE_WAIT_JITTER_S:-}" \([0-9]*\);.*/\1/p')
+  G81_MAX=$(printf '%s\n' "$G81_SH_T" | sed -n 's/^knob "\${STRIDE_WAIT_MAX_TIME_S:-}" \([0-9]*\);.*/\1/p')
+  G81_CAP=$(printf '%s\n' "$G81_SH_T" | sed -n 's/.*\[ "\$WINDOW" -gt \([0-9]*\) \].*/\1/p')
+  assert_contains "81f: the porting guide states the window default and range" "| \`STRIDE_WAIT_WINDOW_S\` | ${G81_WIN:-?} (1 to ${G81_CAP:-?}) |" "$G81_PG_T"
+  assert_contains "81f: the porting guide states the interval default" "| \`STRIDE_WAIT_INTERVAL_S\` | ${G81_INT:-?} (at least 1) |" "$G81_PG_T"
+  assert_contains "81f: the porting guide states the jitter default" "| \`STRIDE_WAIT_JITTER_S\` | ${G81_JIT:-?} |" "$G81_PG_T"
+  assert_contains "81f: the porting guide states the request timeout default" "| \`STRIDE_WAIT_MAX_TIME_S\` | ${G81_MAX:-?} |" "$G81_PG_T"
+  assert_contains "81g: the README states the poll interval and jitter" "every ${G81_INT:-?} seconds plus up to ${G81_JIT:-?} seconds of jitter" "$G81_RM_T"
+  assert_contains "81g: the README states the window" "each wait gives up after ${G81_WIN:-?} seconds" "$G81_RM_T"
+  assert_contains "81g: the README states the window range" "\`STRIDE_WAIT_WINDOW_S\` (1 to ${G81_CAP:-?} seconds)" "$G81_RM_T"
+  # The token rule: the script hands the token to curl on stdin, as both docs say.
+  # Code lines only: the header comment also says -H @-, so it must not count.
+  G81_CODE=$(printf '%s\n' "$G81_SH_T" | grep -v '^[[:space:]]*#')
+  assert_eq "81h: the script pipes the token into curl" "1" "$(printf '%s\n' "$G81_CODE" | grep -c 'printf .Authorization: Bearer %s.n. "\$TOKEN" | curl ')"
+  assert_eq "81h: that curl reads its headers from stdin" "1" "$(printf '%s\n' "$G81_CODE" | grep -c -- ' -H @- ')"
+  assert_eq "81h: no code line puts the Authorization header in argv" "0" "$(printf '%s\n' "$G81_CODE" | grep -c -- '-H "Authorization\|-H .Authorization: Bearer \$')"
+  assert_contains "81h: the README says the token never reaches a command line" '**The API token stays in `.stride_auth.md`.**' "$G81_RM_T"
+  assert_contains "81h: the porting guide says the token never reaches a command line" '**The token never reaches a command line.**' "$G81_PG_T"
+else
+  echo "  SKIP: 81: the wait script, README or porting guide is missing"
+fi
+
+# ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================
 # Cheap by design: it exercises the helpers directly and never re-runs the

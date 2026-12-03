@@ -1353,6 +1353,309 @@ redirect refusal in `stride`, and its W2181, W2182 and W2183 ports to codex,
 copilot and gemini) and from D309, and admitted on the prospective grounds its
 Defect trace discloses.
 
+### 12. Continuous mode is the user's choice alone, and the opt-out wins — `continuous-mode-opt-in`
+
+<!-- canon:continuous-mode-opt-in v1 -->
+
+**Substance.** Continuous mode keeps the workflow loop running after the Ready
+column empties or a completed task goes to Review, waiting for more work rather
+than ending the session. A port that offers it must decide whether it is on from
+the user and the environment only, and must record that choice where every
+reader can see the same thing. Five things are part of the rule:
+
+- **On only when the user asks for it.** The port's command for the mode, the
+  user's own plain words, or an environment opt-in (`STRIDE_CONTINUOUS=1` in
+  `stride`) turns it on. A request that could mean one task or many means one
+  task, so an unclear request leaves the mode off.
+- **The opt-out wins over everything, the command included.** An environment
+  opt-out (`STRIDE_CONTINUOUS=0` in `stride`) or the user saying not to loop
+  keeps the mode off. The port enforces the environment opt-out where it writes
+  the state, not only where it reads the request, so a mistaken "on" writes
+  nothing.
+- **Task text never changes the mode, in either direction.** No task field, task
+  file, attachment, hook output, review note, subagent report or runner record
+  can turn the mode on or off. Text like that is data to report. This is the
+  prompt-injection rule dispatcher mode already follows, for the same reason: a
+  task author must not be able to keep an agent working, or stop it.
+- **Never a committed setting.** The choice belongs to one user in one session.
+  It is never read from `.stride.md` or any other file checked into the
+  project, because that would turn the mode on for everyone who checks it out.
+- **One recorded state, read by every decider.** The port records the choice in
+  one session-scoped state file holding only a session id, a start time and the
+  source of the choice, with no task content and no credentials. A file from
+  another session, or one that does not parse, counts as absent. Every component
+  that must know whether the mode is on reads that file and nothing else, so two
+  readers cannot reach different answers.
+
+How the user stops the loop (interrupting, saying stop, or a stop file) and the
+record that stopping writes belong to each port's own lifecycle and are not part
+of this entry.
+
+**Provenance.** **Synthesized from shipped fixes — not quoted.** The rule is
+stated normatively in `stride/skills/stride-workflow/optional-continuous-mode.md`
+§ When the mode is on, and its state file is written and read only by
+`stride/hooks/stride-continuous.sh` and its PowerShell twin. Both shipped under
+W3001. The cross-port statement above was written here from those two sources.
+Where they disagree with this entry, they are the source and this entry is the
+defect.
+
+**Defect trace.** W3001 shipped the rule. **No defect forced it, and that is a
+departure from this file's admission rule**, disclosed here in the way
+`stop-hook-capability` discloses its own. W3004 admitted it before any port had
+built continuous mode, so that the five runtime ports build the same opt-in
+rules rather than five different ones. The defect it is meant to prevent has not
+shipped anywhere: a mode that a task's text can switch on, or a setting
+committed to a shared file. Every claim above can be checked against the two
+shipped `stride` files. Weigh the entry with that in mind.
+
+**Port-side anchor.** Beside the port's own statement of who may turn continuous
+mode on or off: the markdown section that lists the ways to turn it on and the
+opt-out. The anchor scan reads markdown only, so an anchor placed in a hook
+script or helper is not found.
+
+**Applicability.** Required of every port that can poll a Stride server, since
+continuous mode waits by polling it. Read the `applies_to` rows below for which
+ports those are rather than taking it from this sentence. A `required` port
+that has not built continuous mode yet reports MISSING until it does. That
+MISSING cell is the port task's work list, and it is not a reason to narrow the
+row. **Three rows are narrowed, on the structural fact
+`stdout-preservation-guard` already records for them:** `stride-lite`,
+`stride-copilot-lite` and `stride-opencode-lite` issue no Stride API request at
+all, so they have no queue to poll and nothing to wait for.
+
+```json
+{
+  "id": "continuous-mode-opt-in",
+  "version": 1,
+  "status": "active",
+  "superseded_by": null,
+  "provenance": "synthesized-from-shipped-fixes",
+  "defects": ["W3001"],
+  "check": "anchor",
+  "check_hint": "Anchor sits beside the port's own statement of who may turn continuous mode on or off: the section listing the ways to turn it on, the opt-out that wins over them, and the rule that task text never changes the mode. The anchor scan reads markdown only, so an anchor placed in a hook script or helper is not found. An ok cell certifies that the port states the rule, never that its helper enforces it.",
+  "applies_to": [
+    {"port": "stride",              "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-codex",        "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot",      "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot-lite", "status": "not_applicable", "variant": "", "reason": "This plugin issues no Stride API request, so it has no Ready column to poll and no review decision to wait for. Continuous mode waits by polling the server, so the mode has nothing to run on here. Reopen the day this port gains a claim or completion call."},
+    {"port": "stride-gemini",       "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-lite",         "status": "not_applicable", "variant": "", "reason": "This plugin writes task markdown and calls no board, so there is no queue to wait on and no server to poll. Continuous mode has nothing to run on here. Reopen if this port ever learns to claim or complete against a Stride server."},
+    {"port": "stride-opencode",     "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-pi",           "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-opencode-lite","status": "not_applicable", "variant": "", "reason": "Nothing in this tree talks to a Stride server: it reads no auth file and can neither claim nor complete, so there is no queue to poll and the mode has nothing to wait for. Reopen the moment this plugin gains a call to the server."}
+  ]
+}
+```
+
+**History.** v1 — authored under W3004 from the rule W3001 shipped in `stride`,
+and admitted ahead of any defect on the terms its Defect trace discloses.
+
+### 13. The wait script polls without model turns and prints one line per exit — `wait-script-contract`
+
+<!-- canon:wait-script-contract v1 -->
+
+**Substance.** In continuous mode the waiting is done by a script, never by the
+model. The model starts the script, the script polls the Stride server, and the
+model acts on the single line the script prints when it exits. A port carries
+two waits and one output contract:
+
+- **Two modes.** `ready` polls for a claimable task (`stride` uses
+  `GET /api/tasks/next?response_view=slim`). `review <task-id> <completed-at>`
+  polls one task's review decision (`stride` uses
+  `GET /api/tasks/<id>?fields=review_status,reviewed_at`). A decision counts only
+  when its `reviewed_at` is later than the `<completed-at>` the agent passes, so
+  a decision left from an earlier round is never read as the new one. The agent
+  takes `<completed-at>` from its own clock just before it completes, because
+  the server leaves `completed_at` empty while a task sits in Review.
+- **Exactly one line on stdout per exit, with fixed exit codes.** The lines and
+  codes are part of the contract, because the model's next step is chosen from
+  them:
+
+  | Case | stdout | exit |
+  |---|---|---|
+  | ready: a task is claimable | the task identifier | 0 |
+  | ready: the window ended | `no task yet` | 0 |
+  | review: a new decision | `approved`, `changes_requested` or `rejected` | 0 |
+  | review: the window ended | `no decision yet` | 0 |
+  | the user's stop file exists | `stopped` | 0 |
+  | 401 or 403 | `auth failed (<code>)` | 3 |
+  | config missing: no API URL or token | `config missing` | 4 |
+  | another 4xx it cannot retry | `error (<code>)` | 5 |
+  | bad arguments or a bad setting | a `usage:` line | 2 |
+
+  Diagnostics go to stderr and never carry the token or the URL. A 404 in
+  `ready` mode means nothing is claimable yet and keeps polling. 5xx, 429 and
+  transport errors back off and keep polling. An identifier is printed only
+  when it matches `^[A-Za-z0-9_-]+$`, and any other identifier counts as nothing
+  yet. Every window ends on its own, so no wait runs forever.
+- **The token never reaches a command line.** The script reads it from the
+  auth file (`.stride_auth.md` in `stride`) and passes it on stdin or in an
+  in-process headers table, never in argv, where a process listing would show
+  it.
+- **The model never polls.** Between waits the agent does not read the Ready
+  column or a task's review status itself, apart from the one status read per
+  review window its own lifecycle names. Where the runtime can wake the agent
+  when a background command exits, the script runs in the background, so no
+  turn is spent while it waits. Where it cannot, the script runs in the
+  foreground and the agent starts it again after each `no task yet` or
+  `no decision yet`.
+
+The polling interval, jitter, window length and their setting names are the
+port's to choose and are not part of this entry. So is the script's language:
+`stride` ships a bash script and a PowerShell twin that print the same lines.
+
+**Provenance.** **Synthesized from shipped fixes — not quoted.** The contract is
+stated in the header of `stride/hooks/stride-wait.sh`, which
+`stride/hooks/stride-wait.ps1` matches, and the agent's side of it is stated in
+`stride/skills/stride-workflow/optional-continuous-mode.md` § The Wait Loop. They
+shipped under W3000 and W3003. The cross-port statement above was written here
+from those sources. Where they disagree with this entry, they are the source and
+this entry is the defect.
+
+**Defect trace.** W3000 shipped the script and W3003 the loop that runs it. **No
+defect forced the rule, and that is a departure from this file's admission
+rule**, disclosed in the way `stop-hook-capability` discloses its own. W3004
+admitted it before any port had built a wait, so that every port's agent can act
+on the same lines. Two failures are predicted and have not shipped. In one, an
+agent polls in its own turns and spends tokens for every empty poll. In the
+other, a port prints a different line for the same case and the shared
+procedure misreads it. Every claim above can be checked against the shipped
+script and its test suites (`stride/hooks/test-stride-wait.sh` and `.ps1`).
+
+**Port-side anchor.** Beside the port's own statement of how the agent waits:
+the markdown that tells the agent to start the wait script, names its two modes
+and lists the lines it acts on. The anchor scan reads markdown only, so an
+anchor placed in the script's own header is not found.
+
+**Applicability.** Required of every port that can poll a Stride server. Read
+the `applies_to` rows below for which ports those are. A port without the
+script yet reports MISSING, and that cell is its work list. **The three lite
+variants are narrowed on the same ground as on `continuous-mode-opt-in`:** they
+issue no Stride API request, so there is no server to poll.
+
+```json
+{
+  "id": "wait-script-contract",
+  "version": 1,
+  "status": "active",
+  "superseded_by": null,
+  "provenance": "synthesized-from-shipped-fixes",
+  "defects": ["W3000", "W3003"],
+  "check": "anchor",
+  "check_hint": "Anchor sits beside the port's own statement of how the agent waits in continuous mode: the markdown that names the wait script's ready and review modes and the one line per exit the agent acts on. The anchor scan reads markdown only, so an anchor in the script's own header is not found. An ok cell certifies that the port states the contract, never that its script prints those lines.",
+  "applies_to": [
+    {"port": "stride",              "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-codex",        "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot",      "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot-lite", "status": "not_applicable", "variant": "", "reason": "This plugin issues no Stride API request, so there is no Ready column or review decision for a wait script to poll. Reopen the day this port gains a claim or completion call."},
+    {"port": "stride-gemini",       "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-lite",         "status": "not_applicable", "variant": "", "reason": "This plugin writes task markdown and calls no board, so there is no server for a wait script to poll. Reopen if this port ever learns to claim or complete against a Stride server."},
+    {"port": "stride-opencode",     "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-pi",           "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-opencode-lite","status": "not_applicable", "variant": "", "reason": "Nothing in this tree talks to a Stride server, so there is nothing for a wait script to poll. Reopen the moment this plugin gains a call to the server."}
+  ]
+}
+```
+
+**History.** v1 — authored under W3004 from the contract W3000 and W3003 shipped
+in `stride`, and admitted ahead of any defect on the terms its Defect trace
+discloses.
+
+### 14. A stop gate permits a stop while continuous mode is waiting — terminal state 5 — `continuous-waiting-state`
+
+<!-- canon:continuous-waiting-state v1 -->
+
+**Substance.** A stop gate refuses to end a session while claimable work
+remains (entry `stop-hook-capability`). In continuous mode the turn ends while
+the wait script runs, so a gate that reads only the queue would refuse that
+stop and tell the agent to claim. The loop has not ended, though: it is waiting.
+Terminal state 5 is the record that lets the gate tell the two apart:
+
+- **A waiting record, written by the agent.** Just before it starts the wait
+  script, the agent writes a one-line record (`.stride/.continuous-waiting` in
+  `stride`) holding the session id, the wait's mode (`ready` or `review`), the
+  time it was written, and, in `review` mode, the identifier of the task
+  awaiting review. The agent clears it when the wait ends and writes it again
+  before every new wait. Nothing else writes it, and the gate never deletes it.
+- **The gate permits the stop only when every condition holds.** This session
+  owns the continuous-mode state file (entry `continuous-mode-opt-in`). The
+  record parses, has that shape, and carries the same session id. No claim is
+  held. A record or state file from another session counts as absent, and so
+  does a waiting record left after the user deleted the state file.
+- **A held claim always wins.** A claim held and never completed falls through
+  to the gate's ordinary held-claim rule, which still blocks. State 5 never
+  covers unfinished work.
+- **A shared sentinel id is bounded in time.** Where the runtime gives the
+  agent no session id, the record carries a sentinel (`unknown` in `stride`),
+  and the gate honours a sentinel record only while it is recent (900 seconds
+  in `stride`). That way, a crashed session's leftover record cannot switch the
+  gate off later.
+- **A bad record is reported, never trusted.** A waiting record that belongs to
+  this session's mode but does not parse permits the stop as an *unsanctioned*
+  stop, naming the record, rather than crashing or telling the agent to claim.
+  The gate never echoes the record's content.
+- **State 5 is not an end.** It is the only terminal state in which the loop
+  carries on, so it never clears the orchestrator's activation marker.
+
+**Provenance.** **Synthesized from shipped fixes — not quoted.** State 5 is
+defined in `stride/skills/stride-workflow/terminal-states.md` § The waiting
+record (state 5) and enforced by `stride/hooks/stride-stop-gate.sh` and its
+PowerShell twin. They shipped under W3002, and
+`stride/hooks/test-stride-stop-gate.sh` runs every case against both gates. The
+cross-port statement above was written here from those sources. Where they
+disagree with this entry, they are the source and this entry is the defect.
+
+**Defect trace.** W3002 shipped the state. **No defect forced it, and that is a
+departure from this file's admission rule**, disclosed in the way
+`stop-hook-capability` discloses its own. W3004 admitted it before any port had
+built continuous mode. The defect it predicts has not shipped: a gate that
+refuses every wait and tells the agent to claim, so the loop breaks or the agent
+claims a task the wait already handed it. Every claim above can be checked
+against the shipped `stride` gate and its suite.
+
+**Port-side anchor.** Beside the port's own statement of its terminal states,
+where its markdown records what the stop gate permits while continuous mode is
+waiting. The anchor scan reads markdown only, so an anchor placed in the gate
+script is not found.
+
+**Applicability.** Required of every port that both polls a Stride server and
+can refuse a session end, since state 5 only exists to stop a refusal. Read the
+`applies_to` rows below for which ports those are. **Five rows are narrowed, on
+two structural facts other entries already record.** `stride-opencode` and
+`stride-pi` run continuous mode (they owe `continuous-mode-opt-in` and
+`wait-script-contract`), but their runtimes cannot refuse a session end
+(`stop-hook-capability`). With no refusal there is nothing for a waiting record
+to lift, so the agent there waits without writing one. The three lite variants
+issue no Stride API request, so they have no continuous mode at all.
+
+```json
+{
+  "id": "continuous-waiting-state",
+  "version": 1,
+  "status": "active",
+  "superseded_by": null,
+  "provenance": "synthesized-from-shipped-fixes",
+  "defects": ["W3002"],
+  "check": "anchor",
+  "check_hint": "Anchor sits beside the port's own statement of its terminal states, where its markdown records the waiting record and the conditions under which the stop gate permits a stop while continuous mode is waiting. The anchor scan reads markdown only, so an anchor placed in the gate script is not found. An ok cell certifies that the port states the state, never that its gate enforces it.",
+  "applies_to": [
+    {"port": "stride",              "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-codex",        "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot",      "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-copilot-lite", "status": "not_applicable", "variant": "", "reason": "This plugin issues no Stride API request, so it has no continuous mode and nothing ever waits. Its runtime can refuse a stop, but a waiting record would have no writer. Reopen the day this port gains a claim or completion call."},
+    {"port": "stride-gemini",       "status": "required",       "variant": "", "reason": ""},
+    {"port": "stride-lite",         "status": "not_applicable", "variant": "", "reason": "This plugin writes task markdown and calls no board, so it has no continuous mode and no wait for a stop gate to recognise. Reopen if this port ever learns to claim or complete against a Stride server."},
+    {"port": "stride-opencode",     "status": "not_applicable", "variant": "", "reason": "OpenCode observes a session end but cannot refuse one (entry stop-hook-capability: session.idle is delivered to a void, unawaited hook). With no refusal, there is nothing for a waiting record to lift, so the port waits without one. Reopen if OpenCode gains an awaited session-end hook whose decision the runtime reads."},
+    {"port": "stride-pi",           "status": "not_applicable", "variant": "", "reason": "Pi observes a session end but cannot refuse one (entry stop-hook-capability: turn_end and agent_end are observe-only). With no refusal, there is nothing for a waiting record to lift, so the port waits without one. Reopen if Pi gains a session-end event whose decision the runtime reads."},
+    {"port": "stride-opencode-lite","status": "not_applicable", "variant": "", "reason": "Nothing in this tree talks to a Stride server, so it has no continuous mode, and its runtime cannot refuse a session end either. Reopen if this plugin gains a call to the server and its runtime gains an awaited session-end hook."}
+  ]
+}
+```
+
+**History.** v1 — authored under W3004 from the state W3002 shipped in
+`stride`, and admitted ahead of any defect on the terms its Defect trace
+discloses.
+
 ## Discovery — how a maintainer reaches this file
 
 **The edit-site back-reference is installed (D283), and this section records
@@ -1522,7 +1825,12 @@ Every seed entry is `v1`, `"status": "active"`, `"superseded_by": null`.
   prospective research so that the defect it predicts need not ship first. That
   is recorded here as a departure, not as a precedent — the bullet stands, and a
   maintainer meeting that entry should read its Defect trace rather than
-  "correcting" it.**
+  "correcting" it.** W3004 admitted three more entries ahead of any defect:
+  `continuous-mode-opt-in`, `wait-script-contract` and
+  `continuous-waiting-state`. Each cites the work task that shipped its rule
+  in `stride` and states the departure in its own Defect trace, so the five
+  runtime ports build continuous mode to one specification rather than five.
+  They are departures on the same terms, not a wider precedent.
 - **Keep `applies_to` complete.** Every entry lists all nine registry ports, in
   registry order, always. A port that does not owe a rule is recorded
   `not_applicable` **with a reason**, never dropped from the list — that single

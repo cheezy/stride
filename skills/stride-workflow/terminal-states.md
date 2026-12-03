@@ -1,6 +1,6 @@
 # Terminal States Reference
 
-The four states in which a Stride session may end, and the representation each
+The five states in which a Stride turn may end, and the representation each
 one has so the Stop gate can distinguish it rather than take the agent's word
 for it.
 
@@ -13,12 +13,12 @@ Step 8; everything below is the contract behind it.
 
 "The workflow finally stops" used to be a judgement the agent made and nothing
 audited. An agent could end a session for any reason, or none, and the record
-afterwards looked identical to a session that ended correctly. Naming the four
+afterwards looked identical to a session that ended correctly. Naming the
 states and giving each a representation turns that judgement into a check: the
 gate reads the representation, names the state it is honouring, and says so out
 loud when a stop fits none of them.
 
-## The four states
+## The five states
 
 | # | State | Representation the gate reads | How it is established |
 |---|---|---|---|
@@ -26,16 +26,19 @@ loud when a stop fits none of them.
 | 2 | The completed task needs human review | `.stride/.loop-state.json` parses and its `needs_review` is the literal boolean `true` | Derived from the completion the loop-state file records. A file that does not parse, or whose `needs_review` is not a boolean, records no completion and is undetermined rather than state 2 |
 | 3 | The user explicitly halted the loop | `.stride/.terminal-state.json` with `kind: "halt"` | Recorded by the agent, never inferred |
 | 4 | An unrecoverable error occurred | `.stride/.terminal-state.json` with `kind: "error"` | Recorded by the agent, with machine-produced evidence |
+| 5 | Continuous mode is waiting for work | `.stride/.continuous-waiting` from this session, beside this session's `.stride/.continuous-mode`, and no claim held | Recorded by the agent just before it starts the wait script; see [The waiting record](#the-waiting-record-state-5) |
 
 States 1 and 2 need nothing written: they already follow from the loop-state
 file plus the API. States 3 and 4 have no derivable evidence, which is exactly
-why they need a record.
+why they need a record. State 5 is the only one in which the loop has **not**
+ended: the turn ends while `stride-wait.sh` runs in the background, and the
+agent is woken when it exits. So state 5 never clears the activation marker.
 
-**A stop that fits none of the four is an unsanctioned stop.** The gate still
+**A stop that fits none of the five is an unsanctioned stop.** The gate still
 permits it — it fails open by design, and refusing to end a session it cannot
 reason about would be worse than ending one it should not have. But it says so:
 the permit message reports that no sanctioned terminal state could be
-determined. Being visible is the whole point; there is no fifth state to file
+determined. Being visible is the whole point; there is no further state to file
 an awkward stop under.
 
 ## An inter-task summary is not a terminal state
@@ -47,7 +50,7 @@ the next task — not the end of the turn.
 This is stated because it is the specific unsanctioned stop that motivated
 these states: a summary reads like a conclusion, it feels like a natural place
 to hand back, and nothing in the record distinguishes it from a session that
-ended for a real reason. It is not one of the four, and it does not become one
+ended for a real reason. It is not one of the five, and it does not become one
 by being well written.
 
 ## The record
@@ -161,6 +164,71 @@ jq -nc --arg k "error" \
 
 ```bash
 rm -f "$CLAUDE_PROJECT_DIR/.stride/.terminal-state.json"
+```
+
+## The waiting record (state 5)
+
+In continuous mode the loop never ends at state 1 or 2. Instead the agent
+writes this record and starts `stride-wait.sh` in the background, and the turn
+ends while it polls. Without the record the gate would meet a completion
+followed by a claimable task and refuse the stop, telling the agent to claim
+while the loop is legitimately waiting.
+
+| Field | Value |
+|---|---|
+| Path | `$CLAUDE_PROJECT_DIR/.stride/.continuous-waiting` |
+| Format | Single-line JSON object |
+| Always | `session_id` (the same value `.stride/.continuous-mode` records, so `unknown` when `CLAUDE_SESSION_ID` is unset), `mode` (`ready` or `review`), `recorded_at_epoch` (a whole number) |
+| `mode: "review"` adds | `identifier`, the task awaiting review, matching `^[A-Za-z0-9_-]{1,64}$`. Optional (absent or `null`) for `ready` |
+| Written by | The agent, just before it starts the wait script. Nothing else writes it |
+| Cleared by | The agent, when the wait ends. The gate never deletes it |
+
+The gate permits a stop under state 5 only when **all** of these hold:
+
+- `.stride/.continuous-mode` exists and belongs to this session — its
+  `session_id` equals the Stop payload's (else `CLAUDE_SESSION_ID`), or is the
+  `unknown` sentinel. A missing, malformed or foreign mode file means
+  continuous mode is off here, and the waiting record is ignored. That includes
+  a record left behind after the user deleted the mode file.
+- The waiting record parses, has the shape above, and its `session_id` equals
+  the mode file's. A record carrying another session's real id is ignored.
+- When that `session_id` is `unknown`, the record is at most 900 seconds old,
+  so a crashed session's leftover cannot switch the gate off. As for state 3,
+  the window applies whatever the Stop payload carries: in Claude Code the
+  payload has a real id while `CLAUDE_SESSION_ID` is often unset, so the
+  writers record `unknown`, and demanding an identity match would make state 5
+  unreachable there. The cost is the one `hooks/stride-continuous.sh` already
+  accepts: two `unknown` sessions in one project cannot be told apart, so
+  another such session's fresh waiting record is honoured within the window.
+- No claim is held: the loop-state file is present, or the env cache does not
+  say a task is `in_progress`. **A held claim always wins** — the gate falls
+  through to its held-claim rule, which still blocks a claim that was never
+  completed.
+
+Every rejection falls through to the gate's normal logic, as for states 3 and
+4. One case is reported instead: a waiting record that belongs to this
+session's mode but does not parse or validate permits the stop as
+**unsanctioned**, naming the waiting record — never a crash, and never a block
+telling the agent to claim. When a claim is held, the held-claim rule decides
+even then. The gate never echoes the record's content, the identifier included.
+
+### Write
+
+```bash
+jq -nc --arg s "${CLAUDE_SESSION_ID:-unknown}" --arg m "review" \
+  --arg i "$TASK_IDENTIFIER" --argjson e "$(date -u +%s)" \
+  '{session_id:$s, mode:$m, identifier:$i, recorded_at_epoch:$e}' \
+  > "$CLAUDE_PROJECT_DIR/.stride/.continuous-waiting"
+```
+
+For `ready`, drop `identifier`. Use the same session id the mode file
+recorded; `hooks/stride-continuous.sh` writes `unknown` when the variable is
+unset or not identifier-shaped.
+
+### Clear
+
+```bash
+rm -f "$CLAUDE_PROJECT_DIR/.stride/.continuous-waiting"
 ```
 
 ## What "explicit" means

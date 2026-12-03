@@ -85,7 +85,7 @@ function Exit-PermitState {
     exit 0
 }
 
-# A stop fitting none of the four is not filed under a fifth state — it is
+# A stop fitting none of the five is not filed under a further state — it is
 # reported as what it is. The gate still permits; the stop becomes visible.
 function Exit-PermitUndetermined {
     param([string]$Why)
@@ -333,6 +333,132 @@ if (Test-Path -LiteralPath $TerminalStateFile) {
                     ($tsStep -cmatch '\A[a-z_]{1,32}\z')) {
                     Exit-PermitState -State '4 (an unrecoverable error was recorded)'
                 }
+            }
+        }
+    }
+}
+
+# --- Terminal state 5: continuous mode is waiting for work (W3002) ---
+# The shell half's comment states the full rule. In short: the waiting record
+# permits a stop only when the mode file belongs to this session, the record's
+# session_id equals the mode file's (and, for the 'unknown' sentinel, the record
+# is at most 900 seconds old), and no claim is held. Every rejection falls
+# through; the gate never deletes either file and never echoes their content. A
+# record that is ours but malformed is reported as unsanctioned, unless a claim
+# is held, when the held-claim rule decides.
+$ContinuousModeFile = Join-Path $ProjectDir '.stride/.continuous-mode'
+$ContinuousWaitingFile = Join-Path $ProjectDir '.stride/.continuous-waiting'
+if ((Test-Path -LiteralPath $ContinuousWaitingFile) -and (Test-Path -LiteralPath $ContinuousModeFile)) {
+    $cwCurrent = ''
+    if ($rawInput) {
+        try {
+            $cwIn = $rawInput | ConvertFrom-Json
+            if ($null -ne $cwIn -and $cwIn -is [PSCustomObject] -and
+                $cwIn.PSObject.Properties.Match('session_id').Count -gt 0 -and
+                $cwIn.session_id -is [string]) {
+                $cwCurrent = [string]$cwIn.session_id
+            }
+        } catch {
+            $cwCurrent = ''
+        }
+    }
+    if (-not $cwCurrent) { $cwCurrent = [string]$env:CLAUDE_SESSION_ID }
+
+    $cwModeSid = ''
+    try {
+        $cwModeRaw = (Get-Content -LiteralPath $ContinuousModeFile -Raw -ErrorAction Stop)
+        if ($cwModeRaw -and $cwModeRaw.TrimStart() -clike '{*') {
+            $cwMode = $cwModeRaw | ConvertFrom-Json
+            if ($null -ne $cwMode -and $cwMode -is [PSCustomObject] -and
+                $cwMode.PSObject.Properties.Match('session_id').Count -gt 0 -and
+                $cwMode.session_id -is [string] -and
+                ([string]$cwMode.session_id -cmatch '\A[A-Za-z0-9_-]+\z')) {
+                $cwModeSid = [string]$cwMode.session_id
+            }
+        }
+    } catch {
+        $cwModeSid = ''
+    }
+    $cwModeOurs = $false
+    if ($cwModeSid -ceq 'unknown') {
+        $cwModeOurs = $true
+    } elseif ($cwModeSid -and ($cwModeSid -ceq $cwCurrent)) {
+        $cwModeOurs = $true
+    }
+
+    if ($cwModeOurs) {
+        $cwHeld = $false
+        if (-not (Test-Path -LiteralPath $LoopStateFile) -and (Test-Path -LiteralPath $EnvCacheFile)) {
+            foreach ($cwLine in (Get-Content -LiteralPath $EnvCacheFile -ErrorAction SilentlyContinue)) {
+                if ($cwLine -cmatch "\ATASK_STATUS='in_progress'\z") { $cwHeld = $true }
+            }
+        }
+
+        # Validate the whole shape; identifier is required for 'review' and
+        # optional (absent or null) for 'ready'. It is validated, never printed.
+        $cwSid = ''
+        $cwEpoch = $null
+        try {
+            $cwRaw = (Get-Content -LiteralPath $ContinuousWaitingFile -Raw -ErrorAction Stop)
+            $cwRec = $null
+            if ($cwRaw -and $cwRaw.TrimStart() -clike '{*') { $cwRec = $cwRaw | ConvertFrom-Json }
+            if ($null -ne $cwRec -and $cwRec -is [PSCustomObject]) {
+                $cwProps = $cwRec.PSObject.Properties
+                $cwModeVal = ''
+                if ($cwProps.Match('mode').Count -gt 0 -and $cwRec.mode -is [string]) { $cwModeVal = [string]$cwRec.mode }
+                $cwIdentOk = $false
+                $cwHasIdent = ($cwProps.Match('identifier').Count -gt 0 -and $null -ne $cwRec.identifier)
+                if ($cwHasIdent) {
+                    $cwIdentOk = ($cwRec.identifier -is [string] -and
+                                  ([string]$cwRec.identifier -cmatch '\A[A-Za-z0-9_-]{1,64}\z'))
+                } else {
+                    $cwIdentOk = ($cwModeVal -ceq 'ready')
+                }
+                # recorded_at_epoch: a whole JSON number, not a string, in range.
+                $cwEpochOk = $false
+                if ($cwProps.Match('recorded_at_epoch').Count -gt 0 -and
+                    $null -ne $cwRec.recorded_at_epoch -and
+                    $cwRec.recorded_at_epoch -isnot [string] -and
+                    $cwRec.recorded_at_epoch -isnot [bool]) {
+                    # Any JSON number type (ConvertFrom-Json yields Int32, Int64,
+                    # Double or Decimal depending on host and spelling), held to
+                    # the bash twin's rule: a whole number in [0, 1e11).
+                    $cwEpochNum = $cwRec.recorded_at_epoch
+                    if (($cwEpochNum -is [int] -or $cwEpochNum -is [int64] -or
+                         $cwEpochNum -is [double] -or $cwEpochNum -is [decimal]) -and
+                        [double]$cwEpochNum -ge 0 -and [double]$cwEpochNum -lt 100000000000 -and
+                        [double]$cwEpochNum -eq [math]::Floor([double]$cwEpochNum)) {
+                        $cwEpochOk = $true
+                        $cwEpoch = [int64][double]$cwEpochNum
+                    }
+                }
+                if ($cwProps.Match('session_id').Count -gt 0 -and $cwRec.session_id -is [string] -and
+                    ([string]$cwRec.session_id -cmatch '\A[A-Za-z0-9_-]+\z') -and
+                    (($cwModeVal -ceq 'ready') -or ($cwModeVal -ceq 'review')) -and
+                    $cwIdentOk -and $cwEpochOk) {
+                    $cwSid = [string]$cwRec.session_id
+                }
+            }
+        } catch {
+            $cwSid = ''
+        }
+
+        if (-not $cwSid) {
+            if (-not $cwHeld) {
+                Exit-PermitUndetermined -Why 'the continuous-waiting record could not be parsed'
+            }
+        } else {
+            $cwOk = $false
+            if ($cwSid -ceq $cwModeSid) {
+                if ($cwModeSid -ceq 'unknown') {
+                    $cwAge = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $cwEpoch
+                    if ($cwAge -ge 0 -and $cwAge -le 900) { $cwOk = $true }
+                } else {
+                    $cwOk = $true
+                }
+            }
+            if ($cwOk -and -not $cwHeld) {
+                Exit-PermitState -State '5 (continuous mode is waiting for work)'
             }
         }
     }
@@ -623,7 +749,7 @@ if (-not (Test-Path -LiteralPath $LoopStateFile)) {
 # Only the literal JSON boolean false proceeds.
 # A file that does not parse records no completion and no review requirement,
 # so it cannot establish state 2 — and on this half these paths used to exit 0
-# in total SILENCE, which is the invisible stop the four states exist to
+# in total SILENCE, which is the invisible stop the terminal states exist to
 # eliminate. Parse, type, and value are three separate questions.
 $loop = $null
 try {

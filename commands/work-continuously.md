@@ -39,4 +39,4 @@ The orchestrator's Step 0 item 6 then runs `hooks/stride-continuous.sh on comman
 
 ## Terminal state
 
-The loop ends only in one of the orchestrator's four terminal states. When you stop it — by interrupting, saying stop, or creating `.stride/.continuous-stop` — the orchestrator runs `hooks/stride-continuous.sh stop`. That deletes `.stride/.continuous-mode` and writes the halt record, so the session ends in "The user explicitly halted the loop".
+The loop ends only in one of the orchestrator's terminal states 1–4. While it waits for work, the turn ends under terminal state 5 (continuous mode is waiting for work), which the Stop gate permits without suggesting a claim; the loop has not stopped. When you stop it — by interrupting, saying stop, or creating `.stride/.continuous-stop` — the orchestrator runs `hooks/stride-continuous.sh stop`. That deletes `.stride/.continuous-mode` and writes the halt record, so the session ends in "The user explicitly halted the loop".

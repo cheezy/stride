@@ -74,6 +74,7 @@ an entry before the release.
    pwsh -File hooks/test-stride-wait.ps1
    bash hooks/test-stride-continuous.sh
    pwsh -File hooks/test-stride-continuous.ps1
+   bash hooks/test-stride-stop-gate.sh
    bash scripts/check-skill-budgets.sh
    bash scripts/check-ps1-compat.sh
    bash scripts/check-port-canon.sh

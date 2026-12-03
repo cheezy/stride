@@ -699,23 +699,24 @@ An empty result means local `main` is level with the remote — the push landed.
 
 ### Terminal States
 
-A session may end in exactly four states. Each has a representation the Stop gate reads, so which one applies is a check rather than a judgement, and a stop fitting none of them is reported as unsanctioned rather than passing unnoticed. The contract — the record's shape and lifetime, what counts as an explicit halt, and what the gate does with a stale one — is in [terminal-states.md](terminal-states.md).
+A turn may end in exactly five states. Each has a representation the Stop gate reads, so which one applies is a check rather than a judgement, and a stop fitting none of them is reported as unsanctioned rather than passing unnoticed. Each state's contract, its records included, is in [terminal-states.md](terminal-states.md).
 
 | Terminal state | Representation the gate reads | Disposition |
 |---|---|---|
 | No claimable task remains | `GET /api/tasks/next` answers 404, or 200 with no `.data.identifier` | Permit, naming state 1 |
 | The completed task needs human review | `.stride/.loop-state.json` parses and its `needs_review` is the literal boolean `true` | Permit, naming state 2 |
-| The user explicitly halted the loop | `.stride/.terminal-state.json` with `kind: "halt"` — that a halt occurred and when, never the user's words | Permit, naming state 3 |
+| The user explicitly halted the loop | `.stride/.terminal-state.json` with `kind: "halt"` — when, never the user's words | Permit, naming state 3 |
 | An unrecoverable error occurred | `.stride/.terminal-state.json` with `kind: "error"`, a non-zero exit code and a step name | Permit, naming state 4 |
+| Continuous mode is waiting | This session's `.stride/.continuous-waiting` and `.continuous-mode`, no claim held | Permit, naming state 5 |
 | Anything else — including a loop-state file that does not parse | none | Permit, reported as an unsanctioned stop |
 
 States 1 and 2 need nothing written. States 3 and 4 are recorded by you, in this step, and nowhere else — clear the record on any resume, and note a claim clears it for you.
 
-**Writing a status summary for the user is not a terminal state. Reporting is not stopping** — after an inter-task summary the next action is Step 1, not the end of the turn. It is named here because it is the stop that reads most like a conclusion while fitting none of the four.
+**Writing a status summary for the user is not a terminal state. Reporting is not stopping** — after an inter-task summary the next action is Step 1, not the end of the turn. It is the stop that reads most like a conclusion while fitting none of the five.
 
 ### Clearing the Orchestrator Activation Marker
 
-When the workflow finally stops -- in one of the four states above -- clear the marker:
+When the workflow finally stops -- in one of states 1–4 above, never state 5 -- clear the marker:
 
 ```bash
 rm -f "$CLAUDE_PROJECT_DIR/.stride/.orchestrator_active"

@@ -225,7 +225,7 @@ If any condition is false, **skip this step entirely and run Steps 2–8 yoursel
 
 **When all three conditions hold, read [optional-dispatcher-mode.md](optional-dispatcher-mode.md) before you do anything else in this step, and follow it.** That sibling file holds the entire body of Step 1.5 — why the step exists, what stays in the main loop, the dispatch prompt and its prompt-injection framing, how to read the returned record, the loop-or-stop disposition for each of the seven status values, who owns the `after_goal` PATCH, and why the activation marker matters more here, not less. **Do not run this step out of the Decision Summary below.** The table resolves the gate and names the disposition for each outcome — that is what it is for, and it is deliberately answerable without opening the file — but it is a lookup, not the procedure. If the gate does not fire, do not read the file at all.
 
-**Steps 2–8 do not move, and nothing below is deleted.** Dispatcher mode changes only **who** executes them: `stride:task-runner` invokes this same skill in its own context and follows it from Step 2 onward, so every gate, decision matrix, Decision Summary and self-check in Steps 2–7 runs unchanged — including Step 7's six-entry `workflow_steps` array, which the runner submits because it is the one calling `/complete`. What stays yours is Step 0's activation marker — the runner's own Step 7 dispatch of `stride:stride-completing-tasks` is gated against the marker **you** wrote — plus Step 1's discovery and enrichment, this dispatch, the record, and Step 8's loop-back and marker clear. Two things a runner structurally cannot do stay yours as well, and each has a consequence worth stating. **Step 8's loop to the next task** is yours because a runner owns exactly one task and never claims a second. **Step 3 Branch A's decompose-then-claim-the-first-child** is yours for the same reason — but Branch A sits *downstream* of the claim, where you never go, so you cannot reach it by dispatching. **So do not dispatch a Branch A task at all**: a goal, a large-complexity task with no children, or a 25+ hour estimate is recognisable at Step 1 from what discovery already returned. Skip Step 1.5 and run Steps 2–8 inline, where Step 3 Branch A handles it. A runner handed one has no defined disposition — no `failure.kind` covers "needs decomposition" — and would claim a task it cannot finish. **A runner never evaluates this gate** (it enters at Step 2, after it) and **must never dispatch another runner.**
+**Steps 2–8 do not move, and nothing below is deleted.** Dispatcher mode changes only **who** executes them: `stride:task-runner` invokes this same skill in its own context and follows it from Step 2 onward, so every gate, decision matrix, Decision Summary and self-check in Steps 2–7 runs unchanged — including Step 7's six-entry `workflow_steps` array, which the runner submits because it is the one calling `/complete`. What stays yours is Step 0's activation marker — the runner's own Step 7 dispatch of `stride:stride-completing-tasks` is gated against the marker **you** wrote — plus Step 1's discovery and enrichment, this dispatch, the record, and Step 8's loop-back and marker clear. Two things a runner structurally cannot do stay yours as well, and each has a consequence worth stating. **Step 8's loop to the next task** is yours because a runner owns exactly one task and never claims a second. **Step 3 Branch A's decompose-then-claim-the-first-child** is yours for the same reason — but Branch A sits *downstream* of the claim, where you never go, so you cannot reach it by dispatching. **So do not dispatch a Branch A task at all**: a goal, a large-complexity task with no children, or a 25+ hour estimate is recognisable at Step 1 from what discovery already returned. Skip Step 1.5 and run Steps 2–8 inline, where Step 3 Branch A handles it. **A runner never evaluates this gate** (it enters at Step 2, after it) and **must never dispatch another runner.**
 
 ### Decision Summary
 
@@ -237,7 +237,7 @@ If any condition is false, **skip this step entirely and run Steps 2–8 yoursel
 | The discovered task matches **Step 3 Branch A** (goal type, large complexity with no children, or a 25+ hour estimate) | Do **not** dispatch → Skip Step 1.5, run Steps 2–8 inline; Step 3 Branch A handles it |
 | The **Isolate** column of the Step 3 decision matrix says `NO — inline` (today: **small with 0-1 `key_files`**) | Do **not** dispatch → Skip Step 1.5, run Steps 2–8 inline. A dispatch re-pays a fixed ~92,000-token base that a task this size does not accumulate enough to repay; the matrix carries the arithmetic |
 | All three hold, Branch A does not apply, and the matrix says isolate | Dispatch **one** `stride:task-runner` for the discovered identifier, then act only on the record it returns |
-| Any record comes back | `completed` is the **only** value that continues the loop; `hook_blocked` may be re-dispatched **once**; every other value **stops and reports**. The per-status dispositions and their prohibitions are in the sibling file, which you have already read by this point |
+| Any record comes back | `completed` is the **only** value that continues the loop; `hook_blocked` may be re-dispatched **once**; every other value **stops and reports** (continuous mode: `completed_needs_review` waits for the review). The per-status dispositions and their prohibitions are in the sibling file, which you have already read by this point |
 | Any stop | Clear the activation marker per Step 8 before ending the turn |
 
 ---
@@ -666,6 +666,8 @@ The dispatcher's own reading of this step is narrower: it does not read `needs_r
 
 **Repeat every `HANDED BACK:` line this completion wrote to the user**, in the next status summary and in the report that ends the session: a handed-back check has no owner until a human reads it. Dispatcher mode: the runner names each in one clause of its record's `summary`.
 
+**Continuous mode never ends at state 1 or 2:** an empty queue or a pending review waits instead, per [optional-continuous-mode.md](optional-continuous-mode.md) § The Wait Loop.
+
 ### If `needs_review=true`:
 1. Task moves to Review column
 2. **STOP.** Wait for human reviewer to approve/reject.
@@ -676,7 +678,7 @@ The dispatcher's own reading of this step is narrower: it does not read `needs_r
 
 ### If `needs_review=false`:
 1. Task moves to Done immediately
-2. Execute `after_review` hook (automatic in Claude Code, manual in other environments)
+2. Execute `after_review` hook
 3. **Loop back to Step 1** -- claim the next task and repeat the full workflow
 
 **Do not ask the user whether to continue. Do not ask "Should I claim the next task?" Just proceed.**
@@ -712,7 +714,7 @@ A turn may end in exactly five states. Each has a representation the Stop gate r
 
 States 1 and 2 need nothing written. States 3 and 4 are recorded by you, in this step, and nowhere else — clear the record on any resume, and note a claim clears it for you.
 
-**Writing a status summary for the user is not a terminal state. Reporting is not stopping** — after an inter-task summary the next action is Step 1, not the end of the turn. It is the stop that reads most like a conclusion while fitting none of the five.
+**Writing a status summary for the user is not a terminal state. Reporting is not stopping** — after an inter-task summary the next action is Step 1, not the end of the turn.
 
 ### Clearing the Orchestrator Activation Marker
 

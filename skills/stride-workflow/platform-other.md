@@ -62,6 +62,10 @@ Walk through your changes against:
    - Capture `exit_code`, `output`, `duration_ms`
    - If fails: fix issues, re-run until success. Do NOT proceed while failing.
 
+## Step 8: Continuous Mode
+
+Continuous mode ([optional-continuous-mode.md](optional-continuous-mode.md) § The Wait Loop) waits instead of stopping at an empty queue or a pending review. Without background wake-up, **run `stride-wait.sh` in the foreground** (`stride-wait.ps1` on PowerShell) and re-run it after each `no task yet` or `no decision yet`; it never prints more than one line, so a long wait costs no model turns. No waiting record is needed: there is no Stop gate here to read it. Everything else in that section applies unchanged. One difference on approval: when the task is still in Review, run `## after_review` yourself before calling `mark_reviewed`, as you do for every hook here; when it is already in Done, run it once and skip `mark_reviewed`.
+
 ## Quick Reference Card — the Other Environments half
 
 **Never call `GET /api/tasks` (index) or `GET /api/tasks/:id/tree` without `response_view=slim`** — the bare index measured 2.4 MB (~840,000 tokens) against production; the slim view serves the same rows at roughly 1% of the size. (Slim on index and tree is G408-era server behaviour: a server predating it **ignores the parameter and serves the 2.4 MB anyway** — on such a server avoid the index and tree endpoints outright. If you are unsure which era the server is: no version header or onboarding field tells you, but one probe half-answers — `GET /api/tasks/<id>?fields=column_id` 422s only on a current server, so a 422 proves slim is safe; a 200 leaves the era unresolved (pre-projection servers span both index/tree eras). On a 200, or to skip the probe, take the branch safe on both eras: avoid index/tree and use `next`/show, which degrade safely.) On tree, slim slims the **children** only — the root task always renders full (deliberately, so the caller keeps the detail it asked for), so a childless task's tree shrinks not at all. The claim curl stays full — its response feeds the env-cache identity refresh. The complete curl carries `?response_view=slim` (W2087); its ack plus `hooks[]` covers everything the hook reads — and it degrades safely: an older server ignores the param and echoes the full task, which is read identically, at token cost only. No step below instructs an index or tree call — this rule is defence in depth for the agent that reaches for one anyway.
@@ -85,4 +89,5 @@ OTHER ENVIRONMENTS (Cursor, Windsurf, Continue):
 ├─ 6. Hooks: Execute after_doing (600s) + before_review (600s) manually
 ├─ 7. Complete: PATCH /api/tasks/:id/complete with ALL fields + hook results
 └─ 8. Loop: needs_review=false → Step 1 | needs_review=true → STOP
+      (continuous mode: never stop — run `stride-wait.sh` in the foreground, see Step 8 above)
 ```

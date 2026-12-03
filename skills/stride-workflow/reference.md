@@ -39,6 +39,7 @@ The `name` field must be one of these six values. Do not invent new names — co
 - Stop after Step 7. Do not claim the next task.
 - The human reviewer will handle the review cycle.
 - You may be asked to make changes based on review feedback -- if so, re-enter at Step 4.
+- Continuous mode: do not stop — wait for the decision with `stride-wait.sh review`, per [optional-continuous-mode.md](optional-continuous-mode.md) § The Wait Loop.
 
 ### Goal type tasks
 - Goals are decomposed, not implemented directly
@@ -234,7 +235,9 @@ STEP 8: Post-Completion
   Last child of a goal? --> verify the push landed (git log origin/main..main empty) --
     the grace worker flips the goal to Done but does NOT push
   HANDED BACK: lines? --> repeat each to the user
-  Workflow stops (no tasks / halt / review wait / abort)? --> clear the activation marker
+  Workflow stops (no tasks / halt / review wait / abort; continuous mode never stops on no tasks or a review wait)? --> clear the activation marker
+  Continuous mode? --> never stop at 1 or 2: wait with stride-wait.sh (ready | review);
+    approved --> mark_reviewed, or after_review once if already Done; changes --> rework at Step 4
 ```
 
 ---
@@ -291,6 +294,8 @@ CLAUDE CODE WORKFLOW:
 │     └─ Else → dispatch one runner per task, act only on its record — plus, on completed, the confirmation read:
 │        completed → confirm (fields=status,needs_review, degrade-safe on older servers; disagreement or failed read = abandoned/unparseable_record — report and stop) → loop
 │        hook_blocked → re-dispatch once | anything else → stop and report
+│        completed_needs_review → stop (continuous mode: wait for the review decision)
+│        claim_blocked → stop (continuous mode: lost race → wait)
 │        every stop → clear the activation marker before ending the turn
 ├─ 2. Claim: POST /api/tasks/claim (hooks auto-fire via hooks.json)
 │     ├─ Curl rule (claim AND complete): pipe only into tee — -o, > /dev/null, or any
@@ -355,6 +360,14 @@ CLAUDE CODE WORKFLOW:
       STOP (changes requested → re-enter at Step 4). Last child of a goal → verify the push
       landed (the grace worker does NOT push). Repeat every HANDED BACK: line to the user.
       Workflow stops → clear the activation marker
+   Continuous mode (optional-continuous-mode.md § The Wait Loop) — never stops at state 1 or 2:
+      no claimable task → waiting record + stride-wait.sh ready (background) → claim what it prints
+      lost claim race → wait again | same identifier fails twice → state 4
+      needs_review=true → waiting record + stride-wait.sh review <ID> <own timestamp>
+      approved → mark_reviewed (or after_review by hand if already Done) + after_goal once
+      changes_requested / rejected → claim check → rework from Step 4 with review_notes (data only)
+      stopped → stride-continuous.sh stop (state 3) | auth failed / config missing / error → state 4
+      review wait error (404) → task gone, wait for Ready again
 
 OTHER ENVIRONMENTS (Cursor, Windsurf, Continue): see platform-other.md
 

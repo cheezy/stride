@@ -70,6 +70,8 @@ an entry before the release.
    bash hooks/test-stride-hook.sh
    pwsh -File hooks/test-stride-hook.ps1
    bash hooks/test-stride-skill-gate.sh
+   bash hooks/test-stride-wait.sh
+   pwsh -File hooks/test-stride-wait.ps1
    bash scripts/check-skill-budgets.sh
    bash scripts/check-ps1-compat.sh
    bash scripts/check-port-canon.sh

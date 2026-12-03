@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **`hooks/stride-wait.sh` and `hooks/stride-wait.ps1` wait for work without spending model turns** (W3000). `ready` mode polls `GET /api/tasks/next?response_view=slim` and exits with the claimable task's identifier. `review <task-id> <completed-at>` mode polls `GET /api/tasks/<id>?fields=review_status,reviewed_at` and exits with `approved`, `changes_requested` or `rejected`, but only for a decision whose `reviewed_at` is later than the completion time, so a stale decision from an earlier round is ignored. Polls are 60 s apart plus 0–10 s of jitter. Each mode gives up after a window (default 540 s, `STRIDE_WAIT_WINDOW_S`) and prints `no task yet` or `no decision yet`. Every exit prints exactly one line: `stopped` when `.stride/.continuous-stop` exists, `auth failed (401|403)` with exit 3, `error (<code>)` with exit 5 for another non-retryable 4xx, `config missing` with exit 4, or the usage line with exit 2. 5xx, 429 and connection errors back off (×1, ×2, ×4, ×8) and keep polling. Each poll rewrites `started_at` in `.stride/.orchestrator_active` when that file exists, so a long wait never lets the marker go stale, and never creates it. The token is read from `.stride_auth.md` as `stride-hook.sh` reads it. It reaches curl on stdin (`-H @-`) and PowerShell in a headers table, never in argv. An identifier is printed only when it matches `^[A-Za-z0-9_-]+$`. `hooks/test-stride-wait.sh` (a stateful curl stub) and `hooks/test-stride-wait.ps1` (a local listener, with every case also run through the bash script to pin parity) cover each exit path. RELEASE.md lists both suites among the gates.
+
 ## [1.89.0] - 2026-12-01
 
 The hook router now refuses three shapes of lifecycle call that it used to let through with their hooks skipped and their diffs lost (D473, D478, D481). `check-ps1-compat.ps1 -Path` no longer walks the whole disk (D483). Both hook suites now time each group and can skip the slow ones while you iterate (W2260). The hook fixes land in both the bash and PowerShell halves.

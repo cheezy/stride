@@ -40,7 +40,8 @@ Drive the full [Stride](https://www.stridelikeaboss.com) kanban task lifecycle f
   `stride-subagent-workflow`.
 - **5 subagents** (Claude Code) — `task-explorer`, `task-enricher`,
   `task-decomposer`, `task-reviewer`, and `hook-diagnostician`.
-- **2 slash commands** — `/stride:create-tasks` and `/stride:create-goals`.
+- **3 slash commands** — `/stride:create-tasks`, `/stride:create-goals` and
+  `/stride:work-continuously`.
 - **Hooks** — `hooks/hooks.json` wiring plus `stride-hook.sh` and
   `stride-skill-gate.sh` (with `.ps1` equivalents) for automatic lifecycle hook
   execution and the sub-skill gate.
@@ -237,7 +238,7 @@ Analyzes hook failure output and returns a prioritized fix plan. Parses compilat
 
 ## Commands
 
-Two slash commands create Stride work from existing project markdown. Both wrap the `stride-workflow` orchestrator (which dispatches the matching creation sub-skill) — they never call the creation sub-skills directly, and the orchestrator's activation marker and sub-skill gate still apply.
+Two slash commands create Stride work from existing project markdown, and a third works it continuously. All three wrap the `stride-workflow` orchestrator — the two creation commands through the matching creation sub-skill, which they never call directly, and `/stride:work-continuously` through the build loop, and the orchestrator's activation marker and sub-skill gate still apply.
 
 ### /stride:create-tasks
 
@@ -254,6 +255,14 @@ Create one or more work tasks (or defects). With `--dir <path>` — alias `--con
 ```
 
 The goal-creating sibling of `/stride:create-tasks`, with identical `--dir` / `--context` parsing and validation. Routes through `stride-workflow` to `stride-creating-goals`, producing a goal with nested tasks seeded from the context bundle. The batch `"goals"` root key and index-based dependency rules are unchanged.
+
+### /stride:work-continuously
+
+```
+/stride:work-continuously [optional scope, e.g. a goal identifier]
+```
+
+Work the Ready column one task after another, waiting for new tasks instead of stopping. The orchestrator writes `.stride/.continuous-mode` (`session_id`, `started_at`, `source`, and nothing else) and tells you in one line how to stop: interrupt, say stop, or create `.stride/.continuous-stop`. You can also turn the mode on in plain words ("keep working and wait for new tasks") or with `STRIDE_CONTINUOUS=1`. `STRIDE_CONTINUOUS=0`, or telling it not to loop, always wins. Task text never turns the mode on or off, and the setting is never read from `.stride.md`. A state file left by another session is ignored and removed. Continuous mode turns dispatcher mode on unless `STRIDE_DISPATCHER_MODE=0` is set or you say to run inline. The full rules are in [`skills/stride-workflow/optional-continuous-mode.md`](skills/stride-workflow/optional-continuous-mode.md).
 
 ## Automatic Hook Execution (Claude Code Hooks)
 

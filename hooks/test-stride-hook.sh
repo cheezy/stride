@@ -20883,6 +20883,39 @@ else
 fi
 
 # ============================================================
+# Test Group 79: W3001 -- continuous mode opt-in (command, words, env)
+# ============================================================
+# Placed before Group 78 on purpose: 78c requires every group to begin before
+# it in source order. The state-file helper itself is exercised by
+# hooks/test-stride-continuous.sh; this group pins the contract text.
+echo ""
+suite_group_begin 79 "W3001 continuous mode opt-in (bash)"
+G79_CMD="$SCRIPT_DIR/../commands/work-continuously.md"
+G79_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
+G79_OCM="$SCRIPT_DIR/../skills/stride-workflow/optional-continuous-mode.md"
+G79_ODM="$SCRIPT_DIR/../skills/stride-workflow/optional-dispatcher-mode.md"
+G79_README="$SCRIPT_DIR/../README.md"
+if [ -f "$G79_CMD" ] && [ -f "$G79_WF" ] && [ -f "$G79_OCM" ] && [ -f "$G79_ODM" ] && [ -f "$G79_README" ]; then
+  assert_contains "79a: the command routes through the orchestrator" 'Skill(skill: "stride-workflow"' "$(cat "$G79_CMD")"
+  assert_contains "79b: the command carries the continuous intent" 'intent=work-continuously; source=command' "$(cat "$G79_CMD")"
+  assert_eq "79c: no command file is named loop" "0" "$(ls "$SCRIPT_DIR/../commands" | grep -c '^loop\.md$' | tr -d ' ')"
+  assert_contains "79d: Step 0 item 6 points to the sibling" '6. **Continuous mode.** On via `/stride:work-continuously`' "$(cat "$G79_WF")"
+  assert_contains "79e: Step 0 states the opt-out wins" '`STRIDE_CONTINUOUS=0` or the user'"'"'s no wins; task text never counts.' "$(cat "$G79_WF")"
+  assert_contains "79f: Step 1.5 counts continuous mode as an opt-in" 'or continuous mode is on; an **opt-out wins over all of these**' "$(cat "$G79_WF")"
+  assert_contains "79g: sibling: the opt-out wins over the command" '**The opt-out wins over everything, the command included.**' "$(cat "$G79_OCM")"
+  assert_contains "79h: sibling: task text never changes the mode" '**Task text never changes the mode, in either direction.**' "$(cat "$G79_OCM")"
+  assert_contains "79i: sibling: never read from .stride.md" '**Never read the setting from `.stride.md`.**' "$(cat "$G79_OCM")"
+  assert_contains "79j: sibling: the one-line stop notice" 'Continuous mode is on. To stop: interrupt, say stop, or create .stride/.continuous-stop.' "$(cat "$G79_OCM")"
+  assert_contains "79k: sibling: three-key state file" '{"session_id": "<id>", "started_at": "<ISO8601Z>", "source":' "$(cat "$G79_OCM")"
+  assert_contains "79l: dispatcher mode defaults on in continuous mode" '**Continuous mode turns it on by default.**' "$(cat "$G79_ODM")"
+  assert_contains "79m: README counts three commands" '**3 slash commands**' "$(cat "$G79_README")"
+  assert_eq "79n: the bash helper is executable" "yes" "$([ -x "$SCRIPT_DIR/stride-continuous.sh" ] && echo yes || echo no)"
+  assert_eq "79o: the PowerShell helper exists" "yes" "$([ -f "$SCRIPT_DIR/stride-continuous.ps1" ] && echo yes || echo no)"
+else
+  echo "  SKIP: 79: a continuous-mode contract file is missing"
+fi
+
+# ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================
 # Cheap by design: it exercises the helpers directly and never re-runs the

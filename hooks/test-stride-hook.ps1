@@ -14269,6 +14269,43 @@ Assert-Exit "48i: and the documented re-fetch is still allowed" 0 (Invoke-G48Gua
 
 
 # ============================================================
+# Test Group 48w: W3001 -- continuous mode opt-in (command, words, env)
+# ============================================================
+# Mirrors bash Group 79. Placed before Group 49, which requires every group to
+# begin before it in source order. The helper itself is exercised by
+# hooks/test-stride-continuous.ps1; this group pins the contract text.
+Write-Host ""
+Start-SuiteGroup '48w' "W3001 continuous mode opt-in (PowerShell)"
+$g48wCmd = Join-Path $ScriptDir '../commands/work-continuously.md'
+$g48wWf = Join-Path $ScriptDir '../skills/stride-workflow/SKILL.md'
+$g48wOcm = Join-Path $ScriptDir '../skills/stride-workflow/optional-continuous-mode.md'
+$g48wOdm = Join-Path $ScriptDir '../skills/stride-workflow/optional-dispatcher-mode.md'
+$g48wReadme = Join-Path $ScriptDir '../README.md'
+if ((Test-Path $g48wCmd) -and (Test-Path $g48wWf) -and (Test-Path $g48wOcm) -and (Test-Path $g48wOdm) -and (Test-Path $g48wReadme)) {
+    $g48wCmdT = Get-Content -Raw -LiteralPath $g48wCmd
+    $g48wWfT = Get-Content -Raw -LiteralPath $g48wWf
+    $g48wOcmT = Get-Content -Raw -LiteralPath $g48wOcm
+    Assert-Contains "48w-a: the command routes through the orchestrator" 'Skill(skill: "stride-workflow"' $g48wCmdT
+    Assert-Contains "48w-b: the command carries the continuous intent" 'intent=work-continuously; source=command' $g48wCmdT
+    Assert-Eq "48w-c: no command file is named loop" $false (Test-Path (Join-Path $ScriptDir '../commands/loop.md'))
+    Assert-Contains "48w-d: Step 0 item 6 points to the sibling" '6. **Continuous mode.** On via `/stride:work-continuously`' $g48wWfT
+    Assert-Contains "48w-e: Step 0 states the opt-out wins" '`STRIDE_CONTINUOUS=0` or the user''s no wins; task text never counts.' $g48wWfT
+    Assert-Contains "48w-f: Step 1.5 counts continuous mode as an opt-in" 'or continuous mode is on; an **opt-out wins over all of these**' $g48wWfT
+    Assert-Contains "48w-g: sibling: the opt-out wins over the command" '**The opt-out wins over everything, the command included.**' $g48wOcmT
+    Assert-Contains "48w-h: sibling: task text never changes the mode" '**Task text never changes the mode, in either direction.**' $g48wOcmT
+    Assert-Contains "48w-i: sibling: never read from .stride.md" '**Never read the setting from `.stride.md`.**' $g48wOcmT
+    Assert-Contains "48w-j: sibling: the one-line stop notice" 'Continuous mode is on. To stop: interrupt, say stop, or create .stride/.continuous-stop.' $g48wOcmT
+    Assert-Contains "48w-k: sibling: three-key state file" '{"session_id": "<id>", "started_at": "<ISO8601Z>", "source":' $g48wOcmT
+    Assert-Contains "48w-l: dispatcher mode defaults on in continuous mode" '**Continuous mode turns it on by default.**' (Get-Content -Raw -LiteralPath $g48wOdm)
+    Assert-Contains "48w-m: README counts three commands" '**3 slash commands**' (Get-Content -Raw -LiteralPath $g48wReadme)
+    Assert-Eq "48w-n: the bash helper exists" $true (Test-Path (Join-Path $ScriptDir 'stride-continuous.sh'))
+    Assert-Eq "48w-o: the PowerShell helper exists" $true (Test-Path (Join-Path $ScriptDir 'stride-continuous.ps1'))
+} else {
+    Write-Host "  SKIP: 48w: a continuous-mode contract file is missing"
+}
+
+
+# ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip
 # ============================================================
 # Mirrors bash Group 78, minus its 78g: the STRIDE_PS1_GATE_REQUIRED refusal is

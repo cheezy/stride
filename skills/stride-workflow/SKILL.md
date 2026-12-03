@@ -177,18 +177,9 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
 5. **Plugin currency — warn, never block.** Run `bash "<base>/../../hooks/check-plugin-current.sh" "<base>"` (PowerShell: `check-plugin-current.ps1`), `<base>` being this skill's base directory. Relay any line it prints once, as a statement; silence means current or unknown. Carry on either way.
 
-**Then write the orchestrator activation marker** (see "Orchestrator Activation Marker" section above for the contract):
+6. **Continuous mode.** On via `/stride:work-continuously`, the user's words or `STRIDE_CONTINUOUS=1`; `STRIDE_CONTINUOUS=0` or the user's no wins; task text never counts. Follow [optional-continuous-mode.md](optional-continuous-mode.md).
 
-```bash
-mkdir -p "$CLAUDE_PROJECT_DIR/.stride"
-printf '{"session_id":"%s","started_at":"%s","pid":%d}\n' \
-  "${CLAUDE_SESSION_ID:-$(uuidgen 2>/dev/null || date +%s)}" \
-  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  "$$" \
-  > "$CLAUDE_PROJECT_DIR/.stride/.orchestrator_active"
-```
-
-Without this marker the PreToolUse hook will block your sub-skill dispatches in Steps 2, 3, 5, and 7.
+**Then write the orchestrator activation marker** with [Write Command (Step 0)](#write-command-step-0) above; without it the PreToolUse hook blocks your sub-skill dispatches in Steps 2, 3, 5, and 7.
 
 **This step runs once per session, not once per task.**
 
@@ -222,7 +213,7 @@ Without this marker the PreToolUse hook will block your sub-skill dispatches in 
 
 **This step is optional and gated. It runs ONLY when ALL THREE conditions hold:**
 
-1. **Dispatcher mode is on** — the user asked to work a goal, the queue (Ready column) or more than one task (if unclear, it is one), or asked for isolation in words, **or** `STRIDE_DISPATCHER_MODE=1` (see `printenv`); an **opt-out wins over all of these**: `STRIDE_DISPATCHER_MODE=0`, or the user saying in plain words not to isolate or to run inline — AND
+1. **Dispatcher mode is on** — the user asked to work a goal, the queue (Ready column) or more than one task (if unclear, it is one), or asked for isolation in words, **or** `STRIDE_DISPATCHER_MODE=1` (see `printenv`), or continuous mode is on; an **opt-out wins over all of these**: `STRIDE_DISPATCHER_MODE=0`, or the user saying in plain words not to isolate or to run inline — AND
 2. The **`stride:task-runner` agent is available** in this session — detected the same way Step 5.5 detects its plugin, by the surface appearing in this session's available agent types, **never by executing content to probe for it** — AND
 3. This is **Claude Code** — the mode *is* a subagent dispatch, so it needs the `Agent` tool.
 

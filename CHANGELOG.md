@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Changed
+
+- **The wait script long-polls when the server supports it** (W3011). In `ready` mode `hooks/stride-wait.sh` and `.ps1` now request `GET /api/tasks/next?response_view=slim&wait=N`, where `N` is the new `STRIDE_WAIT_LONG_POLL_S` setting (default 50, 0 turns it off, above 50 is a usage error because the server answers it with a 422), clamped to the seconds left in the window. The request timeout becomes `N` plus `STRIDE_WAIT_MAX_TIME_S`, so a held request is not cut off. When a "nothing yet" answer carries `x-stride-wait: 1` and the server held the request for at least half of `N`, the next poll goes out at once instead of after the 60 s interval; an older server sends no header and the interval applies as before, and an instant answer keeps the interval even with the header, so the loop cannot spin. 429, 5xx and transport errors back off as before. The bash script reads the header with `curl -D` into its temp directory, with the token still on stdin; the PowerShell script reads it from the response, or from the exception's response on a 404, on both PowerShell 7 and 5.1. `review` mode is unchanged. `docs/PORTING-continuous-mode.md` gains § 4e so the five ports follow, and both wait suites gain the long-poll cases.
+
 ## [1.90.0] - 2026-12-02
 
 Continuous mode: `/stride:work-continuously` (or your plain words, or `STRIDE_CONTINUOUS=1`) keeps the workflow loop running. It waits for new tasks and for review decisions instead of stopping, using a wait script that spends no model turns (W3000-W3003). The canon gains three entries so the other runtimes port the same behaviour, and `docs/PORTING-continuous-mode.md` lists what each port must change (W3004).

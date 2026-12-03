@@ -122,7 +122,8 @@ stride-wait ready
 stride-wait review <task-id> <completed-at>
 ```
 
-`ready` polls `GET /api/tasks/next?response_view=slim`. `review` polls
+`ready` polls `GET /api/tasks/next?response_view=slim&wait=50` (the long poll,
+Section 4e). `review` polls
 `GET /api/tasks/<task-id>?fields=review_status,reviewed_at`, and counts a
 decision only when its `reviewed_at` is later than `<completed-at>`. The first
 poll runs at once.
@@ -163,7 +164,8 @@ but keeping them avoids a second set of documentation.
 | `STRIDE_WAIT_WINDOW_S` | 540 (1 to 3600) | Total wait before giving up |
 | `STRIDE_WAIT_INTERVAL_S` | 60 (at least 1) | Seconds between polls |
 | `STRIDE_WAIT_JITTER_S` | 10 | Extra random 0 to N seconds per poll |
-| `STRIDE_WAIT_MAX_TIME_S` | 15 | Per-request timeout |
+| `STRIDE_WAIT_MAX_TIME_S` | 15 | Per-request timeout, added to the long-poll wait |
+| `STRIDE_WAIT_LONG_POLL_S` | 50 (0 to 50) | Ready mode's `wait=` (Section 4e); 0 turns the long poll off |
 
 ### 4d. The token and the marker
 
@@ -177,6 +179,43 @@ but keeping them avoids a second set of documentation.
   rewrite its `started_at` on every poll, but only when the marker already
   exists. The wait script never creates it. Without this, a long wait lets the
   marker go stale.
+
+### 4e. The long poll
+
+A Stride server that supports it holds `GET /api/tasks/next?wait=N` open for up
+to `N` seconds (1 to 50) and answers as soon as a task becomes claimable. It
+marks every answer of its own (200, 404, 422 and 429) with the response header
+`x-stride-wait: 1`. An older server ignores the parameter and sends no header.
+`docs/api/get_tasks_next.md` in the Stride server repository is the server
+side of this contract. `stride` (W3011) uses it like this, and a port should
+match:
+
+- **Ask in `ready` mode only.** Append `&wait=N`, where `N` is the setting
+  (50 by default) clamped to the seconds left in the window and never below 1.
+  `review` mode sends no `wait`. A value above 50 is a 422 on the server, so
+  the script treats it as a bad setting and exits 2.
+- **The request timeout must outlast the wait.** Use `N` plus the ordinary
+  request timeout (`stride`: 50 + 15 = 65 s), or every held request is cut off
+  as a transport error.
+- **Skip the sleep only when the server really held the request.** After a
+  "nothing yet" answer (404, or a 200 with no identifier) that carried
+  `x-stride-wait: 1`, poll again at once, with no interval and no jitter, but
+  only when the request lasted at least half of `N`. A faster answer keeps the
+  interval, so a server or proxy that answers at once every time cannot make
+  the loop spin.
+- **Without the header, nothing changes.** An older server answers at once
+  with no header, and the script sleeps the interval (60 s plus jitter) as it
+  always did.
+- **The header never overrides an error.** 429 (the token already holds ten
+  waiting requests), 5xx and transport errors back off exactly as before. A
+  deploy drops held connections, and a proxy that times out under 50 s cuts
+  them off. Both look like transport errors and back off.
+- **Read the header without exposing the token.** `stride`'s bash script adds
+  `curl -D <file>` and keeps the token on stdin. On PowerShell the usual
+  "nothing yet" answer is a 404, which `Invoke-WebRequest` throws on, so read
+  the header from the exception's response too: PowerShell 7 hands back an
+  `HttpResponseMessage` (`Headers.TryGetValues`), and Windows PowerShell 5.1 a
+  `WebResponse` (`Headers['x-stride-wait']`).
 
 ---
 
@@ -290,6 +329,11 @@ requires. The anchor and the statement land in the same change.
    must not count, an identifier outside the allowed characters that must not
    print, a 5xx that backs off and keeps polling, and a token that never
    appears in argv or on stderr.
+   For the long poll (Section 4e): with the header, the script polls again
+   without sleeping; without it, it sleeps the interval as before; a header on
+   an instant answer still sleeps the interval; a 429 with the header still
+   backs off; the request timeout is longer than the wait; `review` mode and a
+   zero setting send no `wait`; and the wait is clamped to the window.
 2. **Helper:** `STRIDE_CONTINUOUS=0` makes `on` print `off` and write nothing.
    A foreign or malformed state file reads as `off` and is removed. `on` clears
    a stale stop file. `stop` writes the halt record.
@@ -307,6 +351,8 @@ requires. The anchor and the statement land in the same change.
 
 There is no server change to wait for. The endpoints the wait script polls,
 `GET /api/tasks/next?response_view=slim` and `GET /api/tasks/<id>?fields=...`,
-are already served, and every port can release on its own schedule. Until a
+are already served, and every port can release on its own schedule. The long
+poll (Section 4e) needs no ordering either: a server without it ignores `wait`
+and sends no header, so a port that adds it keeps its 60 s interval there. Until a
 port carries its anchors, the canon drift check reports its cells MISSING. That
 is the work list this guide exists to clear, not a fault in the check.

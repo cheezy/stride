@@ -380,6 +380,14 @@ try {
     $r = Test-Case -Label "$c (429 with the header still backs off)" -WaitArgs 'ready' -ExpectOut 'W7' -ExpectCode 0 -ExpectCalls 2 `
         -Env @{ STRIDE_WAIT_INTERVAL_S = '2'; STRIDE_WAIT_WINDOW_S = '20' } -Responses '!429 {}', '200 {"data":{"identifier":"W7"}}'
     Assert-Eq "$c (429 with the header logs the backoff)" 1 ([regex]::Matches($r['ps1'].Err, 'backing off')).Count
+    # With no hold requested (a zero knob, or review mode) the header alone never
+    # skips the interval: the server sends it on every /next answer.
+    $null = Test-Case -Label "$c (a zero knob with the header keeps the interval)" -WaitArgs 'ready' -ExpectOut 'no task yet' `
+        -ExpectCode 0 -ExpectCalls 2 -Env @{ STRIDE_WAIT_LONG_POLL_S = '0'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } `
+        -Responses '!404 {}'
+    $null = Test-Case -Label "$c (review mode with the header keeps the interval)" -WaitArgs 'review', 'W5', '2026-12-03T00:02:55' `
+        -ExpectOut 'no decision yet' -ExpectCode 0 -ExpectCalls 2 -Env @{ STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } `
+        -Responses '!200 {"data":{"identifier":"W5"}}'
 
     $c = 'review mode and a zero knob never long-poll'
     $r = Test-Case -Label $c -WaitArgs 'review', 'W5', '2026-12-03T00:02:55' -ExpectOut 'approved' -ExpectCode 0 `

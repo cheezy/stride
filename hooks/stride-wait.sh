@@ -293,7 +293,10 @@ while :; do
     # The server held the request and found nothing: ask again at once. An
     # answer faster than half the wait keeps the interval, so a server or a
     # proxy that answers at once every time can never make this loop spin.
-    if [ "$LONG_POLLED" = 1 ] && [ $((SECONDS - POLL_START)) -ge $(((WAIT_S + 1) / 2)) ]; then
+    # Only a poll that asked for a hold counts: the server sends the header on
+    # every /next answer, so with no wait= (review mode, or a zero knob) the
+    # header alone never skips the interval.
+    if [ "$WAIT_S" -gt 0 ] && [ "$LONG_POLLED" = 1 ] && [ $((SECONDS - POLL_START)) -ge $(((WAIT_S + 1) / 2)) ]; then
       DELAY=0
     fi
   else

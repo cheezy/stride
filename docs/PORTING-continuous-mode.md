@@ -202,7 +202,11 @@ match:
   `x-stride-wait: 1`, poll again at once, with no interval and no jitter, but
   only when the request lasted at least half of `N`. A faster answer keeps the
   interval, so a server or proxy that answers at once every time cannot make
-  the loop spin.
+  the loop spin. Skip it only when a hold was requested, that is when the
+  request carried `wait=N` with `N` above 0. The server sends the header on
+  every `/next` answer, so in `review` mode, or with the setting at 0, the
+  header alone never skips the interval; without this check `N` is 0, half of
+  it is 0, every answer counts as held and the loop spins.
 - **Without the header, nothing changes.** An older server answers at once
   with no header, and the script sleeps the interval (60 s plus jitter) as it
   always did.

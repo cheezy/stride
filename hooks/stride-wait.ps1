@@ -275,7 +275,10 @@ while ($true) {
         # answer faster than half the wait keeps the interval, so a server or a
         # proxy that answers at once every time can never make this loop spin.
         $held = $clock.Elapsed.TotalSeconds - $pollStart
-        if ($script:LongPolled -and $held -ge [Math]::Floor(($script:WaitS + 1) / 2)) { $delay = 0 }
+        # Only a poll that asked for a hold counts: the server sends the header
+        # on every /next answer, so with no wait= (review mode, or a zero knob)
+        # the header alone never skips the interval.
+        if ($script:WaitS -gt 0 -and $script:LongPolled -and $held -ge [Math]::Floor(($script:WaitS + 1) / 2)) { $delay = 0 }
     } else {
         $fails++
         $step = $fails - 1

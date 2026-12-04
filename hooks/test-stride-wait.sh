@@ -384,6 +384,15 @@ test_long_poll() {
   assert_true "$label: 429 with the header still backs off" [ "$ELAPSED" -ge 2 ]
   assert_eq "$label: 429 with the header logs the backoff" 1 "$(grep -c 'backing off' "$STUB/stderr")"
 
+  # With no hold requested (a zero knob, or review mode) the header alone never
+  # skips the interval: the server sends it on every /next answer.
+  new_project; respond '!404 {}'
+  T_LONG_POLL=0 T_INTERVAL=30 T_WINDOW=3 run_wait ready
+  assert_eq "$label: a zero knob with the header keeps the interval" "no task yet|2" "$OUT|$CALLS"
+  new_project; respond '!200 {"data":{"identifier":"W5"}}'
+  T_INTERVAL=30 T_WINDOW=3 run_wait review W5 2026-12-03T00:02:55
+  assert_eq "$label: review mode with the header keeps the interval" "no decision yet|2" "$OUT|$CALLS"
+
   label="curl's timeout is longer than the wait so the request is not cut off"
   new_project; respond '200 {"data":{"identifier":"W1"}}'
   T_WINDOW=600 run_wait ready

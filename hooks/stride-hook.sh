@@ -1347,6 +1347,35 @@ resolve_stride_api_token() {
   printf '%s' "$_tok"
 }
 
+# (W2993) Should this completion send no diff at all? True only when the
+# server said the task needs no review: TASK_NEEDS_REVIEW is "false" (or "0",
+# in any case) in the env cache the claim response wrote, or in the server's
+# hook env for this phase, which overrides the cache. An ABSENT or empty flag
+# is NOT false: an older server never sends it, and treating that as "skip"
+# would guess, so it uploads and the server's own discard rule decides. The
+# flag is read only from that environment, never from task text. Bash 3.2:
+# a case list, no ${v,,}.
+#
+# $1 is the task being completed (the /complete URL's id). The cache holds ONE
+# last-write-wins TASK_NEEDS_REVIEW, written beside TASK_ID by the same claim,
+# so after a nested claim or a stale one (D127) the flag may be another
+# task's. The skip is honoured only when the cache's TASK_ID is that task;
+# otherwise this returns "upload", the safe default.
+task_skips_diff_upload() {
+  local _target="${1:-}" _v="${TASK_NEEDS_REVIEW:-}"
+  [ -n "$_v" ] || return 1
+  [ -n "$_target" ] && [ "${TASK_ID:-}" = "$_target" ] || return 1
+  # Same normalisation as the ps1 twin: case-insensitive, and blanks and
+  # single quotes stripped from both ends only (never from the middle).
+  while :; do case "$_v" in [[:space:]\']*) _v=${_v#?} ;; *) break ;; esac; done
+  while :; do case "$_v" in *[[:space:]\']) _v=${_v%?} ;; *) break ;; esac; done
+  _v=$(printf '%s' "$_v" | tr '[:upper:]' '[:lower:]')
+  case "$_v" in
+    false | 0) return 0 ;;
+  esac
+  return 1
+}
+
 # Helper: PUT the on-disk snapshot ($PROJECT_DIR/.stride-changed-files.json)
 # to /api/tasks/<id>/changed_files. We send the transport-encoded envelope
 # {"changed_files":{"encoding":"base64","data":"<b64>"}} rather than the raw
@@ -1357,6 +1386,7 @@ resolve_stride_api_token() {
 # raw {"changed_files":[...]} shape — a bare top-level array would land at
 # params['_json'] and persist as NULL. Prints the HTTP code on stdout ('000'
 # on transport failure), warns on stderr for non-2xx, always returns 0.
+# (W2993) Deletes the snapshot file after a 2xx and keeps it otherwise.
 # Shared by finalize_after_doing and the before_review self-heal (W1094) —
 # callers MUST capture stdout or the code would leak into the hook's
 # structured-JSON stdout contract.
@@ -1383,8 +1413,11 @@ upload_changed_files_snapshot() {
 
   # Surface a failed upload instead of dropping it silently. The diff is
   # non-fatal to completion, so we warn rather than abort.
+  # (W2993) A 2xx means the server holds the diff, so the local copy in the
+  # working tree has done its job and is removed. Any other outcome ('000', a
+  # non-2xx) keeps it for the before_review retry.
   case "$_http_code" in
-    2*) : ;;
+    2*) rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true ;;
     *)
       printf 'stride-hook: changed_files upload failed (HTTP %s) for task %s\n' \
         "$_http_code" "$_task_id" >&2
@@ -4222,6 +4255,16 @@ finalize_after_doing() {
     _tid=$(task_id_from_command "${COMMAND:-}")
     [ -n "$_tid" ] || _tid="${TASK_ID:-}"
 
+    # (W2993) A task that needs no review sends no diff: no base resolution,
+    # no capture, no snapshot file, no PUT and no upload-state record. The
+    # attribution records below (owned set, head ref) still run, because an
+    # outer task completing later subtracts this window using them and they
+    # carry no diff.
+    local _skip_diff=false
+    if task_skips_diff_upload "$_tid"; then
+      _skip_diff=true
+    fi
+
     # (D142) Run the base through the trust guard ONCE per process and
     # memoize the judgment. The refresh call runs AFTER the section's
     # commands — an ## after_doing that pushes the default branch moves
@@ -4234,7 +4277,7 @@ finalize_after_doing() {
     # run_stride_section's cd); the guard's recompute notice stays on stderr
     # so it reaches the hook output instead of being swallowed by the
     # capture call's 2>/dev/null.
-    if [ "${SNAP_BASE_RESOLVED_DONE:-false}" != "true" ]; then
+    if [ "$_skip_diff" != "true" ] && [ "${SNAP_BASE_RESOLVED_DONE:-false}" != "true" ]; then
       # (D226) Pick the anchor for THIS task first. A refusal (the shared base
       # demonstrably belongs to another task) short-circuits capture entirely:
       # an empty snapshot is a valid shape, another task's diff is not.
@@ -4264,6 +4307,13 @@ finalize_after_doing() {
       SNAP_OWNED_SET=$(compute_owned_set "${SNAP_OWNED_H0:-}" "${SNAP_OWNED_H1:-}")
       record_task_owned "$_tid" "$SNAP_OWNED_SET"
       SNAP_OWNED_RECORDED=true
+    fi
+    # (W2993) The no-review exit. A snapshot left by an earlier attempt is
+    # removed too, so nothing in the working tree still holds this diff.
+    if [ "$_skip_diff" = "true" ]; then
+      rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+      record_task_head_ref "$_tid"
+      return 0
     fi
     # (D273) The narrowing verdict this capture reaches, persisted below so the
     # before_review self-heal REPLAYS it instead of re-deriving it against
@@ -4600,6 +4650,9 @@ finalize_before_doing() {
 # for degraded environments and legacy consumers).
 self_heal_changed_files_upload() {
   [ "${HOOK_NAME:-}" = "before_review" ] || return 0
+  # (W2993) A no-review task never uploads, so there is nothing to heal — and
+  # without the gate below the missing state file (after_doing skipped the PUT
+  # on purpose) would read as a failed upload and send the diff here instead.
   [ "${HAS_JQ:-false}" = "true" ] || return 0
   command -v curl > /dev/null 2>&1 || return 0
 
@@ -4610,6 +4663,9 @@ self_heal_changed_files_upload() {
   _tid=$(task_id_from_command "${COMMAND:-}")
   [ -n "$_tid" ] || _tid="${TASK_ID:-}"
   [ -n "$_tid" ] || return 0
+  # (W2993) Checked once the target task is known, so a flag that belongs to
+  # another task never suppresses this one's heal.
+  task_skips_diff_upload "$_tid" && return 0
 
   # Healthy 2xx recorded for THIS task → do not re-upload (snapshot
   # semantics anchor at after_doing time; avoid pointless API load).

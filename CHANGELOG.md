@@ -23,6 +23,13 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [1.93.0] - 2026-12-06
+
+### Changed
+
+- **A task that needs no review sends no diff** (W2993). When `TASK_NEEDS_REVIEW` is `false` (or `0`, in any case) in `.stride-env-cache` or the server's hook env, `hooks/stride-hook.sh` and `.ps1` capture nothing, write no `.stride-changed-files.json` (and remove one an earlier attempt left), make no `PUT /changed_files` and write no upload-state record, in `after_doing` and in the `before_review` self-heal alike. The flag counts only when the cached `TASK_ID` is the task being completed, so a flag a nested or stale claim left for another task still uploads; surrounding blanks and single quotes are stripped from the ends only, the same in both twins. An absent or empty flag is not `false`: an older server never sends it, so the hook uploads as before and the server's discard rule decides. The owned-set and head-ref attribution records are still written, because an outer task subtracts this window with them and they carry no diff.
+- **The snapshot file is deleted after a successful upload** (W2993). After a 2xx `PUT` both upload helpers remove `.stride-changed-files.json`, so no copy of the diff stays in the working tree; after a failure (`000`, a refused upload or any non-2xx) the file is kept for the `before_review` retry. Bash test 13c now reads the re-captured snapshot from the recorded `PUT` body. Bash Group 83 and PowerShell Group 51 cover the gate and the cleanup, ahead of the timing groups that must stay last. `skills/stride-completing-tasks/diff-capture.md` states when a diff is sent, and `docs/PORTING-changed-files-upload-fix.md` § 3b gives the other runtimes the change.
+
 ## [1.92.0] - 2026-12-05
 
 ### Changed

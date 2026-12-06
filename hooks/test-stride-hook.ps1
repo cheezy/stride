@@ -6414,8 +6414,11 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 #                              uploads '[]', which is narrowed by nothing, so it
 #                              records 'no' rather than leaving the replayed
 #                              value on the record untouched.
-#   Set-TaskHeadRefRecord  1 - Invoke-FinalizeAfterDoing, no -Head argument, so
-#                              the value is git rev-parse HEAD.
+#   Set-TaskHeadRefRecord  2 - both in Invoke-FinalizeAfterDoing, neither with a
+#                              -Head argument, so the value is git rev-parse
+#                              HEAD: the post-capture stamp, and (W2993) the
+#                              no-review exit, which skips the capture but
+#                              still stamps the window an outer task subtracts.
 #   Set-TaskBaseAtRecord   0 - the claim stamp is written INLINE into
 #                              Invoke-FinalizeBeforeDoing's line array, as bash
 #                              also does. Calling the writer there would re-read
@@ -6431,7 +6434,7 @@ $g22CodeLines = @(Get-Content -Path $HookScript | Where-Object { $_.TrimStart() 
 foreach ($w in @(
     @{ Name = 'Set-TaskOwnedRecord';    Expect = 1 },
     @{ Name = 'Set-TaskNarrowedRecord'; Expect = 3 },
-    @{ Name = 'Set-TaskHeadRefRecord';  Expect = 1 },
+    @{ Name = 'Set-TaskHeadRefRecord';  Expect = 2 },
     @{ Name = 'Set-TaskBaseAtRecord';   Expect = 0 }
 )) {
     $hits = @($g22CodeLines | Where-Object { $_ -match [regex]::Escape($w.Name) }).Count
@@ -14487,6 +14490,190 @@ $g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @
 Assert-Exit "50: a payload file that is not there is not refused here" 0 $g50Run.ExitCode
 $g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50BadPath | tee x" $g50Dir 'post'
 Assert-NotContains "50: the payload check runs only before the call" 'would refuse this completion' ($g50Run.Stdout + $g50Run.Stderr)
+
+# ============================================================
+# Test Group 51: W2993 -- no diff for a no-review task; snapshot cleanup
+# ============================================================
+# Mirrors test-stride-hook.sh Group 83, except its head-ref row (83c: these
+# fixtures are not git repos) and its HTTP-500 row. A task that needs no review
+# (TASK_NEEDS_REVIEW false in the env cache) sends no diff: no capture, no
+# snapshot, no PUT, in after_doing or in the before_review self-heal. An
+# ABSENT flag still uploads (older server). After a 2xx PUT the snapshot file
+# is deleted; after a failure it is kept for the retry. Unreachable-URL cases
+# use 127.0.0.1:1, so an attempted PUT would warn on stderr. Sits before
+# Group 49, which must stay last.
+Write-Host ""
+Start-SuiteGroup '51' "W2993 needs_review gate and snapshot cleanup"
+
+function New-G51Project {
+    param([string]$Name, [string]$Flag, [string]$CacheTaskId = '99')
+    $dir = New-SelfHealProject -Name $Name -StrideMd @'
+## after_doing
+```bash
+echo "ran"
+```
+
+## before_review
+```bash
+echo "br_ran"
+```
+'@
+    $cache = "TASK_ID=$CacheTaskId`nTASK_BASE_REF=abc"
+    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW=$Flag" }
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value $cache -Encoding UTF8
+    return $dir
+}
+
+function Assert-G51Absent {
+    param([string]$Name, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Write-Host "  FAIL: $Name" -ForegroundColor Red; $script:FAIL++
+    } else {
+        Write-Host "  PASS: $Name" -ForegroundColor Green; $script:PASS++
+    }
+}
+
+function Assert-G51Present {
+    param([string]$Name, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Write-Host "  PASS: $Name" -ForegroundColor Green; $script:PASS++
+    } else {
+        Write-Host "  FAIL: $Name" -ForegroundColor Red; $script:FAIL++
+    }
+}
+
+# 51a: false in any spelling -> no PUT attempted, no snapshot (the seeded one
+# is removed too), no upload-state record.
+foreach ($g51v in @('false', 'False', '0')) {
+    $g51p = New-G51Project -Name "g51-skip-$g51v" -Flag $g51v
+    $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g51p
+    Assert-Exit "51a: after_doing with TASK_NEEDS_REVIEW=$g51v exits 0" 0 $r.ExitCode
+    Assert-NotContains "51a: no PUT attempted when TASK_NEEDS_REVIEW=$g51v" "changed_files upload failed" $r.Stderr
+    Assert-G51Absent "51a: no snapshot file when TASK_NEEDS_REVIEW=$g51v" (Join-Path $g51p '.stride-changed-files.json')
+    Assert-G51Absent "51a: no upload-state record when TASK_NEEDS_REVIEW=$g51v" (Join-Path $g51p '.stride-diff-upload-state')
+}
+
+# 51b: true and absent both PUT (early + refresh) and the snapshot is gone
+# after the 2xx.
+$g51Port = 18991
+foreach ($g51v in @('true', 'ABSENT')) {
+    $g51p = New-G51Project -Name "g51-upload-$g51v" -Flag $g51v
+    $g51Fix = Join-Path $TmpDir "g51-fixture-$g51v.jsonl"
+    if (Test-Path $g51Fix) { Remove-Item -Force $g51Fix }
+    $g51Job = Start-PutListener -Port $g51Port -Fixture $g51Fix -Count 2
+    try {
+        $null = Wait-ForListener -Port $g51Port
+        $g51Json = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$g51Port/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
+        $r = Invoke-HookScript -InputJson $g51Json -Phase 'pre' -ProjectDir $g51p
+        Assert-Exit "51b: after_doing with TASK_NEEDS_REVIEW=$g51v exits 0" 0 $r.ExitCode
+        Wait-Job $g51Job -Timeout 8 | Out-Null
+        Remove-Job $g51Job -Force -ErrorAction SilentlyContinue
+        $g51Count = 0
+        if (Test-Path $g51Fix) { $g51Count = @(Get-Content $g51Fix).Count }
+        Assert-Eq "51b: TASK_NEEDS_REVIEW=$g51v still PUTs the diff (early + refresh)" "2" "$g51Count"
+        if ($g51Count -gt 0) {
+            $g51Rec = @(Get-Content $g51Fix)[-1] | ConvertFrom-Json
+            $g51Body = $g51Rec.Body | ConvertFrom-Json
+            Assert-Eq "51b: TASK_NEEDS_REVIEW=$g51v payload keeps the base64 envelope" "base64" $g51Body.changed_files.encoding
+        }
+        Assert-G51Absent "51b: TASK_NEEDS_REVIEW=$g51v snapshot deleted after the 2xx" (Join-Path $g51p '.stride-changed-files.json')
+        $g51State = Get-Content -Raw -Path (Join-Path $g51p '.stride-diff-upload-state') -ErrorAction SilentlyContinue
+        Assert-Contains "51b: TASK_NEEDS_REVIEW=$g51v 2xx still recorded" "http_code=200" $g51State
+    } finally {
+        if ($g51Job -and $g51Job.State -eq 'Running') {
+            Stop-Job $g51Job -ErrorAction SilentlyContinue
+            Remove-Job $g51Job -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $g51Port++
+}
+
+# 51c: a failed PUT (transport failure) keeps the snapshot for the retry.
+$g51p = New-G51Project -Name 'g51-fail' -Flag 'ABSENT'
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g51p
+Assert-Contains "51c: absent flag attempts the PUT (warning emitted)" "changed_files upload failed" $r.Stderr
+Assert-G51Present "51c: snapshot kept after a failed PUT" (Join-Path $g51p '.stride-changed-files.json')
+
+# 51d: the before_review self-heal attempts nothing for a no-review task,
+# even with no state file on record. The seeded snapshot is left in place on
+# purpose: the ps1 self-heal re-PUTs an existing file, so without the gate
+# this case would attempt the PUT and warn.
+$g51p = New-G51Project -Name 'g51-heal-skip' -Flag 'false'
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'post' -ProjectDir $g51p
+Assert-Exit "51d: before_review self-heal with TASK_NEEDS_REVIEW=false exits 0" 0 $r.ExitCode
+Assert-NotContains "51d: the self-heal attempts no PUT for a no-review task" "changed_files upload failed" $r.Stderr
+Assert-G51Absent "51d: the self-heal writes no upload-state record" (Join-Path $g51p '.stride-diff-upload-state')
+
+# 51e: the self-heal for an absent flag still retries, then deletes the
+# snapshot after its 2xx.
+$g51p = New-G51Project -Name 'g51-heal-upload' -Flag 'ABSENT'
+$g51Fix = Join-Path $TmpDir 'g51-fixture-heal.jsonl'
+if (Test-Path $g51Fix) { Remove-Item -Force $g51Fix }
+$g51Job = Start-PutListener -Port $g51Port -Fixture $g51Fix -Count 1
+try {
+    $null = Wait-ForListener -Port $g51Port
+    $g51Json = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$g51Port/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
+    $r = Invoke-HookScript -InputJson $g51Json -Phase 'post' -ProjectDir $g51p
+    Wait-Job $g51Job -Timeout 8 | Out-Null
+    Remove-Job $g51Job -Force -ErrorAction SilentlyContinue
+    $g51Count = 0
+    if (Test-Path $g51Fix) { $g51Count = @(Get-Content $g51Fix).Count }
+    Assert-Eq "51e: absent flag: the self-heal makes its one retry PUT" "1" "$g51Count"
+    Assert-G51Absent "51e: absent flag: the self-heal deletes the snapshot after its 2xx" (Join-Path $g51p '.stride-changed-files.json')
+} finally {
+    if ($g51Job -and $g51Job.State -eq 'Running') {
+        Stop-Job $g51Job -ErrorAction SilentlyContinue
+        Remove-Job $g51Job -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 51f: a false flag cached for ANOTHER task (TASK_ID 41) does not suppress the
+# upload for task 99 - in after_doing or in the self-heal. The unreachable URL
+# makes an attempted PUT visible as the failure warning.
+$g51p = New-G51Project -Name 'g51-other-pre' -Flag 'false' -CacheTaskId '41'
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g51p
+Assert-Contains "51f: a no-review flag cached for another task still attempts task 99's PUT" "changed_files upload failed" $r.Stderr
+$g51p = New-G51Project -Name 'g51-other-post' -Flag 'false' -CacheTaskId '41'
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'post' -ProjectDir $g51p
+Assert-Contains "51f: and the self-heal still retries task 99's upload" "changed_files upload failed" $r.Stderr
+
+# 51g: the gate's own truth table. The function is lifted out of the hook by
+# its AST and defined here, so no hook code runs.
+$g51Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
+$g51Fn = $g51Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskSkipsDiffUpload' }, $true)
+if ($g51Fn) {
+    . ([scriptblock]::Create($g51Fn.Extent.Text))
+    function Get-G51Gate {
+        param([string]$Flag, [string]$CacheTask = '99', [string]$Target = '99')
+        $savedFlag = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+        $savedTask = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+        try {
+            if ($Flag -eq 'UNSET') { $Flag = $null }
+            [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $Flag, 'Process')
+            [System.Environment]::SetEnvironmentVariable('TASK_ID', $CacheTask, 'Process')
+            if (Test-TaskSkipsDiffUpload -TaskId $Target) { return 'skip' } else { return 'upload' }
+        } finally {
+            [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $savedFlag, 'Process')
+            [System.Environment]::SetEnvironmentVariable('TASK_ID', $savedTask, 'Process')
+        }
+    }
+    Assert-Eq "51g: false skips" 'skip' (Get-G51Gate 'false')
+    Assert-Eq "51g: FALSE skips" 'skip' (Get-G51Gate 'FALSE')
+    Assert-Eq "51g: 0 skips" 'skip' (Get-G51Gate '0')
+    Assert-Eq "51g: a quoted 'false' skips" 'skip' (Get-G51Gate "'false'")
+    Assert-Eq "51g: true uploads" 'upload' (Get-G51Gate 'true')
+    Assert-Eq "51g: 1 uploads" 'upload' (Get-G51Gate '1')
+    Assert-Eq "51g: unset uploads" 'upload' (Get-G51Gate 'UNSET')
+    Assert-Eq "51g: garbage uploads" 'upload' (Get-G51Gate 'nope')
+    Assert-Eq "51g: blanks and quotes at both ends are stripped" 'skip' (Get-G51Gate " 'False' ")
+    Assert-Eq "51g: a blank inside the value is not stripped" 'upload' (Get-G51Gate 'fa lse')
+    Assert-Eq "51g: a quote inside the value is not stripped" 'upload' (Get-G51Gate "f'alse")
+    Assert-Eq "51g: a flag cached for another task uploads" 'upload' (Get-G51Gate 'false' '41' '99')
+    Assert-Eq "51g: no cached TASK_ID uploads" 'upload' (Get-G51Gate 'false' '' '99')
+    Assert-Eq "51g: no target task uploads" 'upload' (Get-G51Gate 'false' '99' '')
+} else {
+    Write-Host "  FAIL: 51g: Test-TaskSkipsDiffUpload not found in the hook" -ForegroundColor Red; $script:FAIL++
+}
 
 # ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip

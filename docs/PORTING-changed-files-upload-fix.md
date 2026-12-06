@@ -4,10 +4,10 @@
 Codex, Copilot, OpenCode, Pi, and any future runtime).
 **Status of the reference implementation:** DONE in the Claude Code plugin
 (`stride/hooks/stride-hook.sh` + `stride/hooks/stride-hook.ps1`).
-**Source tasks:** D126 (root cause), **D127** (the fix), **W1658** (fail loud).
+**Source tasks:** D126 (root cause), **D127** (the fix), **W1658** (fail loud), **W2993** (no diff for a no-review task; snapshot removed after a 2xx).
 Full root-cause detail is in [`root-cause-changed-files-empty.md`](./root-cause-changed-files-empty.md).
 
-This document describes **two hook changes** that every Stride plugin runtime
+This document describes **three hook changes** that every Stride plugin runtime
 should replicate. It is written logic-first so it ports to any language; the
 Claude Code bash/PowerShell code is included as the concrete reference.
 
@@ -183,6 +183,98 @@ if ($httpCode -notmatch '^2') {
 
 ---
 
+## 3b. Change #3 — send no diff for a no-review task; delete the snapshot after a 2xx (W2993)
+
+**Why:** the best protection for a diff is never sending it. A task that needs
+no review has no reviewer to read its diff, so the hook should not capture or
+upload one at all. And once an upload has succeeded, the local copy of the diff
+in the working tree has done its job.
+
+**The gate.** Read `TASK_NEEDS_REVIEW` from the same environment the hook
+already reads `TASK_ID` and `TASK_BASE_REF` from: the env cache written from the
+server's **claim response**, overridden by the server's hook env for the phase.
+Never read it from task text. Normalise it (strip blanks and single quotes
+from **both ends only**, never from the middle, then lower-case) and skip
+**only** when it is `false` or `0` **and** the cached `TASK_ID` is the task
+being completed (the `/complete` URL's id). The cache holds one
+last-write-wins flag, written beside `TASK_ID` by the same claim, so after a
+nested or stale claim it can be another task's; a flag that is not this
+task's means *upload*. An **absent** or empty
+value means *upload*: an older server never sends the flag, and the server's own
+discard rule still applies to what it receives. Treating absent as false would
+be a guess.
+
+**Where it goes:**
+
+1. **`after_doing` finalize** — right after the task id is resolved, decide
+   `skip`. When skipping, do not resolve the snapshot base, do not capture, do
+   not write the snapshot file (remove one an earlier attempt left), do not PUT
+   and do not write the upload-state record. **Do still write the attribution
+   records** (the owned set and the head ref): an outer task completing later
+   subtracts this window using them, and they carry no diff.
+2. **`before_review` self-heal** — return immediately when skipping, right after
+   the target task id is resolved (the gate needs it). This is not optional: the skipped finalize wrote no state
+   file, and a missing state file otherwise reads as a failed upload, so the
+   self-heal would capture and send the diff anyway.
+3. **The upload helper** — after a **2xx**, delete the snapshot file. Keep it on
+   every other outcome (`000`, a refused upload, any non-2xx) so the retry still
+   has it. Doing it inside the helper covers both callers at once.
+
+**bash (reference):**
+
+```bash
+task_skips_diff_upload() {   # $1 = the task being completed
+  local _target="${1:-}" _v="${TASK_NEEDS_REVIEW:-}"
+  [ -n "$_v" ] || return 1
+  [ -n "$_target" ] && [ "${TASK_ID:-}" = "$_target" ] || return 1
+  while :; do case "$_v" in [[:space:]\']*) _v=${_v#?} ;; *) break ;; esac; done
+  while :; do case "$_v" in *[[:space:]\']) _v=${_v%?} ;; *) break ;; esac; done
+  _v=$(printf '%s' "$_v" | tr '[:upper:]' '[:lower:]')
+  case "$_v" in
+    false | 0) return 0 ;;
+  esac
+  return 1
+}
+# in upload_changed_files_snapshot:
+case "$_http_code" in
+  2*) rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true ;;
+  *)  printf 'stride-hook: changed_files upload failed ...' >&2 ;;
+esac
+```
+
+**PowerShell (reference):**
+
+```powershell
+function Test-TaskSkipsDiffUpload {
+    param([string]$TaskId)   # the task being completed
+    $v = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+    if (-not $v) { return $false }
+    $cacheTask = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+    if (-not $TaskId -or $cacheTask -ne $TaskId) { return $false }
+    $v = $v.Trim([char[]]@(' ', "`t", "`n", "`r", "`v", "`f", "'"))
+    return ($v -eq 'false' -or $v -eq '0')
+}
+# in Invoke-ChangedFilesUpload, on a 2xx:
+Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction SilentlyContinue
+```
+
+**Gotchas:**
+
+- Existing tests that read the snapshot file after a successful PUT now find it
+  gone. Assert on the recorded PUT body instead (bash test 13c was changed for
+  exactly this).
+- The hook env for `before_review` overrides the cache, so a cached `false` with
+  a server `true` still lets the self-heal upload. That is the server deciding,
+  which is the point.
+- Keep the shell flavour honest: bash 3.2 has no `${v,,}`, hence `tr`; and
+  strip the ends with `case` loops, not `tr -d`, which would also delete a
+  blank or quote in the middle and split the twins.
+- Pass the gate the `/complete` task id. Without the `TASK_ID` check, a flag
+  cached by a nested claim for a no-review child would silence the upload of
+  an outer task that needs review.
+
+---
+
 ## 4. Per-runtime porting checklist
 
 For each plugin repo, regardless of language:
@@ -196,8 +288,10 @@ For each plugin repo, regardless of language:
    to the env-cache id only when the URL has no id (Section 2b).
 3. **Add the terminal fail-loud + `unresolved=yes` marker** to the self-heal
    (Section 3).
-4. **Add tests** (Section 5).
-5. Bump the plugin version + CHANGELOG and cut the release per that repo's
+4. **Add the no-review gate** to the finalize and the self-heal, and delete the
+   snapshot after a 2xx in the upload helper (Section 3b).
+5. **Add tests** (Section 5).
+6. Bump the plugin version + CHANGELOG and cut the release per that repo's
    process. (Release order across the fleet is your call, but the server-side
    D128 detector is already independent — see the release-ordering note below.)
 
@@ -228,6 +322,14 @@ Mirror the Claude Code coverage:
 - **Fail-loud test:** force the self-heal's final PUT to return non-2xx and assert
   (a) the distinct `CHANGED_FILES UPLOAD UNRESOLVED` message on stderr and
   (b) `unresolved=yes` in the state file. *(bash: test 13k; ps1: test 7i.)*
+
+- **No-review gate tests (W2993):** with `TASK_NEEDS_REVIEW` `false` (and `0`,
+  and another case) assert no PUT, no snapshot file and no upload-state record,
+  and that a `false` cached for **another** task still uploads,
+  in `after_doing` and in the `before_review` self-heal with no state file on
+  record; with it `true` **and absent** assert the PUT still happens with the
+  unchanged envelope; assert the snapshot is deleted after a 2xx and kept after
+  a failure. *(bash: Group 83; ps1: Group 51.)*
 
 Also update any existing test that asserted "missing env `TASK_ID` → no PUT":
 with the URL now providing the id, a `/complete` command **should** still PUT

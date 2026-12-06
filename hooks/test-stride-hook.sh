@@ -5101,13 +5101,22 @@ else
     echo -e "  ${RED}FAIL${RESET}: 13c: no retry PUT was made for missing state"
     FAIL=$((FAIL + 1))
   fi
-  if jq -e 'type == "array" and length == 1 and .[0].path == "tracked.txt"' \
-    "$SH_DIR_C/.stride-changed-files.json" > /dev/null 2>&1; then
+  # (W2993) A 2xx retry now deletes the snapshot file, so the re-capture is
+  # read from the PUT body the stub recorded rather than from disk.
+  if extract_body "$SH_FIXTURE_C" 2>/dev/null | jq -e '.changed_files.data | @base64d | fromjson
+      | type == "array" and length == 1 and .[0].path == "tracked.txt"' > /dev/null 2>&1; then
     echo -e "  ${GREEN}PASS${RESET}: 13c: retry re-captured the snapshot against TASK_BASE_REF"
     PASS=$((PASS + 1))
   else
     echo -e "  ${RED}FAIL${RESET}: 13c: retry did not re-capture the snapshot"
     FAIL=$((FAIL + 1))
+  fi
+  if [ -e "$SH_DIR_C/.stride-changed-files.json" ]; then
+    echo -e "  ${RED}FAIL${RESET}: 13c: snapshot file left behind after a 2xx retry (W2993)"
+    FAIL=$((FAIL + 1))
+  else
+    echo -e "  ${GREEN}PASS${RESET}: 13c: snapshot file removed after a 2xx retry (W2993)"
+    PASS=$((PASS + 1))
   fi
   SH_STATE_C=$(cat "$SH_DIR_C/.stride-diff-upload-state" 2>/dev/null)
   assert_contains "13c: retry outcome recorded for the current task" "task_id=42" "$SH_STATE_C"
@@ -8816,7 +8825,17 @@ d255_complete() { # $1 = dir, $2 = task id, $3 = stub dir
       | CLAUDE_PROJECT_DIR="$PWD" PATH="$3:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
 }
-d255_paths() { jq -r '[.[].path] | sort | join(",")' "$1/.stride-changed-files.json" 2>/dev/null; }
+# (W2993) A 2xx PUT deletes the snapshot file, so when it is gone the paths
+# are read from the last PUT body the curl stub recorded — what the server
+# actually received.
+d255_paths() {
+  if [ -f "$1/.stride-changed-files.json" ]; then
+    jq -r '[.[].path] | sort | join(",")' "$1/.stride-changed-files.json" 2>/dev/null
+  else
+    extract_body "$1/curl-call.txt" 2>/dev/null \
+      | jq -r '.changed_files.data | @base64d | fromjson | [.[].path] | sort | join(",")' 2>/dev/null
+  fi
+}
 
 # 23e2 (D268): the cap must never evict a still-open OUTER task's own anchor.
 # 20 nested claim+commit+complete cycles inside the outer's window used to push
@@ -21158,6 +21177,179 @@ if printf '%s' "$G82_POST" | grep -q 'would refuse this completion'; then
 else
   echo -e "  ${GREEN}PASS${RESET}: 79: the payload check runs only before the call"
   PASS=$((PASS + 1))
+fi
+
+# ============================================================
+# Test Group 83: W2993 -- no diff for a no-review task; snapshot cleanup
+# ============================================================
+# A task that needs no review (TASK_NEEDS_REVIEW false in the env cache, or in
+# the server's hook env) sends no diff: no capture, no snapshot file, no PUT,
+# in after_doing or in the before_review self-heal. An ABSENT flag still
+# uploads (older server). After a 2xx PUT the snapshot file is deleted; after
+# a failure it is kept for the retry. A flag cached for ANOTHER task (nested
+# or stale claim) never suppresses this task's upload. stride-hook.ps1's
+# Group 51 mirrors 83a, 83b, 83d, 83e, 83g, 83h, 83i and 83j, and 83f's
+# transport-failure row; it has no head-ref row (83c, its fixtures are not git
+# repos) and no HTTP-500 row. It sits before Group 78, which must stay last.
+echo ""
+suite_group_begin 83 "W2993 needs_review gate and snapshot cleanup"
+
+if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
+  echo "  SKIP: jq or git missing — Group 83 requires both (reuses Group 8 helpers)"
+else
+  g83_ok() { echo -e "  ${GREEN}PASS${RESET}: $1"; PASS=$((PASS + 1)); }
+  g83_no() { echo -e "  ${RED}FAIL${RESET}: $1"; FAIL=$((FAIL + 1)); }
+  g83_absent() { if [ -e "$2" ]; then g83_no "$1"; else g83_ok "$1"; fi; }
+  g83_present() { if [ -e "$2" ]; then g83_ok "$1"; else g83_no "$1"; fi; }
+  # The PUT body the stub recorded last decodes to the one tracked change.
+  g83_body_ok() {
+    extract_body "$1" 2>/dev/null | jq -e '.changed_files.encoding == "base64"
+      and (.changed_files.data | @base64d | fromjson
+      | type == "array" and length == 1 and .[0].path == "tracked.txt")' > /dev/null 2>&1
+  }
+
+  # g83_run <phase> <flag|ABSENT> <stub-exit> <http-code> [stale|other]
+  # Sets G83_DIR, G83_FIX and G83_RC. "stale" seeds an old snapshot first;
+  # "other" re-stamps the cache's TASK_ID (last write wins) to task 41, so the
+  # flag belongs to a different task than the one /complete names (42).
+  g83_run() {
+    G83_DIR=$(mktemp -d)
+    G83_STUB=$(mktemp -d)
+    G83_FIX="$G83_DIR/curl-call.txt"
+    make_curl_stub "$G83_STUB" "$G83_FIX" "$3" "$4"
+    (
+      setup_put_repo "$G83_DIR" || exit 1
+      printf "TASK_BASE_REF_42='%s'\n" "$PUT_BASE" >> .stride-env-cache
+      if [ "$2" != "ABSENT" ]; then
+        printf "TASK_NEEDS_REVIEW='%s'\n" "$2" >> .stride-env-cache
+      fi
+      if [ "${5:-}" = "stale" ]; then
+        printf '[{"path":"stale.txt","diff":"marker"}]\n' > .stride-changed-files.json
+      fi
+      if [ "${5:-}" = "other" ]; then
+        printf "TASK_ID='41'\n" >> .stride-env-cache
+      fi
+      echo "$W1094_COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$G83_STUB:$PATH" bash "$HOOK_SCRIPT" "$1" > /dev/null 2>&1
+    )
+    G83_RC=$?
+  }
+  g83_done() { rm -rf "$G83_DIR" "$G83_STUB"; }
+
+  # 83a: false in any spelling the server or an older cache could carry ->
+  # no capture, no snapshot, no PUT, no upload-state record.
+  for g83_v in false False 0; do
+    g83_run pre "$g83_v" 0 200
+    assert_exit "83a: after_doing with TASK_NEEDS_REVIEW=$g83_v exits 0" 0 "$G83_RC"
+    g83_absent "83a: no PUT when TASK_NEEDS_REVIEW=$g83_v" "$G83_FIX"
+    g83_absent "83a: no snapshot file when TASK_NEEDS_REVIEW=$g83_v" "$G83_DIR/.stride-changed-files.json"
+    g83_absent "83a: no upload-state record when TASK_NEEDS_REVIEW=$g83_v" "$G83_DIR/.stride-diff-upload-state"
+    g83_done
+  done
+
+  # 83b: a snapshot left by an earlier attempt is removed on the no-review exit.
+  g83_run pre false 0 200 stale
+  g83_absent "83b: a stale snapshot is removed when the task needs no review" "$G83_DIR/.stride-changed-files.json"
+  g83_absent "83b: and nothing is sent" "$G83_FIX"
+  g83_done
+
+  # 83c: the attribution record still lands — an outer task subtracts this
+  # window with it, and it carries no diff.
+  g83_run pre false 0 200
+  if grep -q "^TASK_HEAD_REF_42=" "$G83_DIR/.stride-env-cache" 2>/dev/null; then
+    g83_ok "83c: the head-ref attribution record is still stamped on the no-review exit"
+  else
+    g83_no "83c: the head-ref attribution record is still stamped on the no-review exit"
+  fi
+  g83_done
+
+  # 83d/83e: true, and absent (older server), both upload the unchanged
+  # payload and delete the snapshot after the 2xx.
+  for g83_v in true ABSENT; do
+    g83_run pre "$g83_v" 0 200
+    if [ -f "$G83_FIX" ] && grep -q 'https://stride.example.com/api/tasks/42/changed_files' "$G83_FIX"; then
+      g83_ok "83d: TASK_NEEDS_REVIEW=$g83_v still PUTs the diff"
+    else
+      g83_no "83d: TASK_NEEDS_REVIEW=$g83_v still PUTs the diff"
+    fi
+    if g83_body_ok "$G83_FIX"; then
+      g83_ok "83d: TASK_NEEDS_REVIEW=$g83_v sends the unchanged base64 payload"
+    else
+      g83_no "83d: TASK_NEEDS_REVIEW=$g83_v sends the unchanged base64 payload"
+    fi
+    g83_absent "83e: TASK_NEEDS_REVIEW=$g83_v snapshot deleted after the 2xx" "$G83_DIR/.stride-changed-files.json"
+    assert_contains "83e: TASK_NEEDS_REVIEW=$g83_v 2xx still recorded" "http_code=200" \
+      "$(cat "$G83_DIR/.stride-diff-upload-state" 2>/dev/null)"
+    g83_done
+  done
+
+  # 83f: a failed PUT keeps the snapshot for the before_review retry — a 500,
+  # and a transport failure.
+  g83_run pre ABSENT 0 500
+  g83_present "83f: snapshot kept after an HTTP 500" "$G83_DIR/.stride-changed-files.json"
+  g83_done
+  g83_run pre ABSENT 7 ""
+  g83_present "83f: snapshot kept after a transport failure" "$G83_DIR/.stride-changed-files.json"
+  g83_done
+
+  # 83g: the before_review self-heal sends nothing for a no-review task, even
+  # with no state file on record (which otherwise reads as a failed upload).
+  g83_run post false 0 200
+  assert_exit "83g: before_review self-heal with TASK_NEEDS_REVIEW=false exits 0" 0 "$G83_RC"
+  g83_absent "83g: the self-heal makes no PUT for a no-review task" "$G83_FIX"
+  g83_absent "83g: the self-heal writes no snapshot for a no-review task" "$G83_DIR/.stride-changed-files.json"
+  g83_done
+
+  # 83h: the self-heal for an absent flag still retries, then deletes the
+  # snapshot after its 2xx.
+  g83_run post ABSENT 0 200
+  if [ -f "$G83_FIX" ] && [ "$(grep -c '^ARGS:' "$G83_FIX")" = "1" ]; then
+    g83_ok "83h: absent flag: the self-heal makes its one retry PUT"
+  else
+    g83_no "83h: absent flag: the self-heal makes its one retry PUT"
+  fi
+  g83_absent "83h: absent flag: the self-heal deletes the snapshot after its 2xx" "$G83_DIR/.stride-changed-files.json"
+  g83_done
+
+  # 83j: a false flag cached for ANOTHER task (task 41) does not suppress the
+  # upload for task 42 — in after_doing or in the self-heal.
+  g83_run pre false 0 200 other
+  if [ -f "$G83_FIX" ] && grep -q 'https://stride.example.com/api/tasks/42/changed_files' "$G83_FIX"; then
+    g83_ok "83j: a no-review flag cached for another task still PUTs task 42's diff"
+  else
+    g83_no "83j: a no-review flag cached for another task still PUTs task 42's diff"
+  fi
+  g83_done
+  g83_run post false 0 200 other
+  if [ -f "$G83_FIX" ] && [ "$(grep -c '^ARGS:' "$G83_FIX")" = "1" ]; then
+    g83_ok "83j: and the self-heal still retries task 42's upload"
+  else
+    g83_no "83j: and the self-heal still retries task 42's upload"
+  fi
+  g83_done
+
+  # 83i: the gate's own truth table, sourced. Absent and empty are NOT false.
+  # g83_gate <flag|UNSET> [cache TASK_ID] [target task]; both ids default 42.
+  g83_gate() {
+    ( source "$HOOK_SCRIPT" 2>/dev/null || true
+      if [ "$1" = "UNSET" ]; then unset TASK_NEEDS_REVIEW; else TASK_NEEDS_REVIEW="$1"; fi
+      TASK_ID="${2-42}"
+      task_skips_diff_upload "${3-42}" && echo skip || echo upload )
+  }
+  assert_eq "83i: false skips" skip "$(g83_gate false)"
+  assert_eq "83i: FALSE skips" skip "$(g83_gate FALSE)"
+  assert_eq "83i: 0 skips" skip "$(g83_gate 0)"
+  assert_eq "83i: a quoted 'false' skips" skip "$(g83_gate "'false'")"
+  assert_eq "83i: true uploads" upload "$(g83_gate true)"
+  assert_eq "83i: 1 uploads" upload "$(g83_gate 1)"
+  assert_eq "83i: empty uploads" upload "$(g83_gate "")"
+  assert_eq "83i: unset uploads" upload "$(g83_gate UNSET)"
+  assert_eq "83i: garbage uploads" upload "$(g83_gate nope)"
+  assert_eq "83i: blanks and quotes at both ends are stripped" skip "$(g83_gate " 'False' ")"
+  assert_eq "83i: a blank inside the value is not stripped" upload "$(g83_gate "fa lse")"
+  assert_eq "83i: a quote inside the value is not stripped" upload "$(g83_gate "f'alse")"
+  assert_eq "83i: a flag cached for another task uploads" upload "$(g83_gate false 41 42)"
+  assert_eq "83i: no cached TASK_ID uploads" upload "$(g83_gate false "" 42)"
+  assert_eq "83i: no target task uploads" upload "$(g83_gate false 42 "")"
 fi
 
 # ============================================================

@@ -6352,13 +6352,41 @@ function Get-WebExceptionStatus {
     }
 }
 
+# (W2993) Should this completion send no diff at all? True only when the
+# server said the task needs no review: TASK_NEEDS_REVIEW is "false" (or "0",
+# in any case) in the env cache the claim response wrote, or in the server's
+# hook env for this phase, which overrides the cache. An ABSENT or empty flag
+# is NOT false: an older server never sends it, and treating that as "skip"
+# would guess, so it uploads and the server's own discard rule decides. The
+# flag is read only from that environment, never from task text. Mirror of
+# stride-hook.sh's task_skips_diff_upload.
+#
+# -TaskId is the task being completed (the /complete URL's id). The cache holds
+# ONE last-write-wins TASK_NEEDS_REVIEW, written beside TASK_ID by the same
+# claim, so after a nested claim or a stale one (D127) the flag may be another
+# task's. The skip is honoured only when the cache's TASK_ID is that task;
+# otherwise this returns $false ("upload"), the safe default.
+function Test-TaskSkipsDiffUpload {
+    param([string]$TaskId)
+    $v = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+    if (-not $v) { return $false }
+    $cacheTask = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+    if (-not $TaskId -or $cacheTask -ne $TaskId) { return $false }
+    # Blanks and single quotes are stripped from both ends only, never from the
+    # middle - the same set the bash twin strips ([[:space:]] plus '). A cache
+    # written before D280 may still carry the value in single quotes.
+    $v = $v.Trim([char[]]@(' ', "`t", "`n", "`r", "`v", "`f", "'"))
+    return ($v -eq 'false' -or $v -eq '0')
+}
+
 # PUT the on-disk snapshot to /api/tasks/<id>/changed_files as the
 # transport-encoded envelope {"changed_files":{"encoding":"base64",
 # "data":"<b64>"}} so an edge request filter does not misread a unified code
 # diff as an attack and drop the upload (D61). The raw file bytes are
 # encoded directly so the wire body carries no recognizable source text.
 # Returns the HTTP status code as a string ('000' on transport failure),
-# warns on stderr for non-2xx, and never throws. Mirror of stride-hook.sh's
+# warns on stderr for non-2xx, and never throws. (W2993) Deletes the snapshot
+# file after a 2xx and keeps it otherwise. Mirror of stride-hook.sh's
 # upload_changed_files_snapshot (W1094) — shared by Invoke-FinalizeAfterDoing
 # and the before_review self-heal. (D290) The mirror is partial by design, and
 # saying so here stops the next reader inferring cover that does not exist: the
@@ -6571,6 +6599,11 @@ function Invoke-ChangedFilesUpload {
     if ($httpCode -notmatch '^2') {
         [Console]::Error.WriteLine(
             "stride-hook: changed_files upload failed (HTTP $httpCode) for task $TaskId")
+    } else {
+        # (W2993) A 2xx means the server holds the diff, so the local copy in
+        # the working tree has done its job and is removed. Any other outcome
+        # ('000', a refused upload, a non-2xx) keeps it for the retry.
+        Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction SilentlyContinue
     }
     return $httpCode
 }
@@ -6667,11 +6700,18 @@ function Invoke-FinalizeAfterDoing {
     $taskId = Get-TaskIdFromCommand -CommandText $Command
     if (-not $taskId) { $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process') }
 
+    # (W2993) A task that needs no review sends no diff: no base resolution,
+    # no capture, no snapshot file, no PUT and no upload-state record. The
+    # attribution records below (owned set, head ref) still run, because an
+    # outer task completing later subtracts this window using them and they
+    # carry no diff.
+    $skipDiff = Test-TaskSkipsDiffUpload -TaskId $taskId
+
     # (W2100) BUILD the snapshot. Previously this function returned early when
     # the file was absent, which on native Windows was always — nothing else was
     # ever going to write it. The build runs BEFORE the URL/token preconditions
     # so a snapshot lands on disk even when no upload is possible.
-    if (-not $script:SnapBaseResolvedDone) {
+    if (-not $skipDiff -and -not $script:SnapBaseResolvedDone) {
         $sel = Resolve-TaskSnapshotBase -TaskId $taskId
         if ($sel.Refused) {
             $script:SnapBaseRefused = $true
@@ -6729,6 +6769,13 @@ function Invoke-FinalizeAfterDoing {
         $script:SnapOwnedSet = Get-OwnedCommitSet -H0 $script:SnapOwnedH0 -H1 $script:SnapOwnedH1
         $null = Set-TaskOwnedRecord -TaskId $taskId -Value $script:SnapOwnedSet
         $script:SnapOwnedRecorded = $true
+    }
+    # (W2993) The no-review exit. A snapshot left by an earlier attempt is
+    # removed too, so nothing in the working tree still holds this diff.
+    if ($skipDiff) {
+        Remove-Item -LiteralPath (Join-Path $ProjectDir '.stride-changed-files.json') -Force -ErrorAction SilentlyContinue
+        if ($taskId) { $null = Set-TaskHeadRefRecord -TaskId $taskId }
+        return
     }
     # (W2102/D273) Stamp the SAFE default BEFORE the capture runs, not just the
     # real verdict after it - the same write-before-capture guarantee the owned
@@ -7184,12 +7231,18 @@ function Invoke-FinalizeBeforeDoing {
 # Build-if-absent stays the honest subset.
 function Invoke-SelfHealChangedFilesUpload {
     if ($HookName -ne 'before_review') { return }
+    # (W2993) A no-review task never uploads, so there is nothing to heal - and
+    # without this gate the missing state file (after_doing skipped the PUT on
+    # purpose) would read as a failed upload and send the diff here instead.
     $snapshotPath = Join-Path $ProjectDir '.stride-changed-files.json'
     # (D127) Prefer the task id from the /complete URL over the env-cache TASK_ID
     # so the self-heal re-PUTs to the CORRECT task even after a stale claim.
     $taskId = Get-TaskIdFromCommand -CommandText $Command
     if (-not $taskId) { $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process') }
     if (-not $taskId) { return }
+    # (W2993) Checked once the target task is known, so a flag that belongs to
+    # another task never suppresses this one's heal.
+    if (Test-TaskSkipsDiffUpload -TaskId $taskId) { return }
 
     # Healthy 2xx recorded for THIS task → do not re-upload (snapshot
     # semantics anchor at after_doing time; avoid pointless API load).

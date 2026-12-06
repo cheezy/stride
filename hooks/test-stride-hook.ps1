@@ -14488,6 +14488,20 @@ $g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d {
 Assert-Exit "50: an inline payload is not checked" 0 $g50Run.ExitCode
 $g50Run = Invoke-G50Run 'curl -sS -X PATCH "https://h/api/tasks/7/complete" -d @/nowhere/p.json | tee x' $g50Dir
 Assert-Exit "50: a payload file that is not there is not refused here" 0 $g50Run.ExitCode
+$g50EmptyPath = Join-Path $g50Dir 'empty.json'
+[System.IO.File]::WriteAllText($g50EmptyPath, '')
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50EmptyPath | tee x" $g50Dir
+Assert-Exit "50: an empty payload file is left for the server (W3028)" 0 $g50Run.ExitCode
+Assert-Eq "50: an empty payload file still runs after_doing once" '1' ([string]$g50Run.Runs)
+$g50BlankPath = Join-Path $g50Dir 'blank.json'
+[System.IO.File]::WriteAllText($g50BlankPath, " `n`t`n")
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50BlankPath | tee x" $g50Dir
+Assert-Exit "50: a payload file of blanks only is left for the server (W3028)" 0 $g50Run.ExitCode
+$g50ArrayPath = Join-Path $g50Dir 'array.json'
+[System.IO.File]::WriteAllText($g50ArrayPath, '[]')
+$g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50ArrayPath | tee x" $g50Dir
+Assert-Exit "50: a non-empty payload that is not an object is still refused" 2 $g50Run.ExitCode
+Assert-Contains "50: the non-object refusal names the payload" 'Fix: the payload (not a JSON object).' $g50Run.Stderr
 $g50Run = Invoke-G50Run "curl -sS -X PATCH `"https://h/api/tasks/7/complete`" -d @$g50BadPath | tee x" $g50Dir 'post'
 Assert-NotContains "50: the payload check runs only before the call" 'would refuse this completion' ($g50Run.Stdout + $g50Run.Stderr)
 

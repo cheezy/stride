@@ -6894,11 +6894,13 @@ fi
 # (D484) A completion whose payload file the server would refuse with a 422 is
 # refused here, before after_doing runs: a refused completion has still run its
 # after_doing, whose section often commits, so each retry lands on a new commit.
-# The message names only field paths, never a payload value.
+# The message names only field paths, never a payload value. (W3028) A payload
+# file that is missing, or empty (no character but blanks), is left for the
+# server to judge, as it was before this guard: neither is a field to name.
 if [ "$PHASE" = "pre" ] && [ "$STRIDE_ROUTE_HOOK" = "after_doing" ] && [ "$HAS_JQ" = "true" ]; then
   _cp_cwd=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
   _cp_file=$(stride_completion_payload_file "$COMMAND" "${_cp_cwd:-$PROJECT_DIR}")
-  if [ -n "$_cp_file" ] && [ -f "$_cp_file" ]; then
+  if [ -n "$_cp_file" ] && [ -f "$_cp_file" ] && grep -q '[^[:space:]]' "$_cp_file" 2>/dev/null; then
     _cp_bad=$(stride_completion_payload_problems "$_cp_file")
     if [ -n "$_cp_bad" ]; then
       stride_guard_refuse "Refused: the Stride server would refuse this completion's payload with a 422, and a refused completion still runs after_doing, which often commits. Nothing was sent and no hook ran. Fix: $_cp_bad. An explorer_result or reviewer_result with dispatched false takes a reason from: no_subagent_support, small_task_0_1_key_files, trivial_change_docs_only, self_reported_exploration, self_reported_review. A workflow_steps entry needs a name; dispatched true needs an integer duration_ms, dispatched false a reason; a reason_code is one of: decision_matrix_skip, ran_inline, hook_body_empty, subsumed_by_task_spec, folded_into_prior_step, matrix_deviation."

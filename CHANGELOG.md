@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Fixed
+
+- **An empty completion payload file is left for the server, as a missing one is** (W3028). The D484 completion-payload guard in `hooks/stride-hook.sh` and `.ps1` refused a `-d @file` payload whose file was empty, or held nothing but blanks, as `the payload (not a JSON object)`, though the D484 behaviour matrix said a missing or empty payload file is handled as before the guard. Both twins now skip the check for an empty or blank-only file, exactly as for a file that is not there, so `after_doing` runs and the server judges it; a non-empty file that is not a JSON object is still refused. Bash Group 82 and PowerShell Group 50 gain the empty, blank-only and non-object cases, and four Group 82 result lines that labelled themselves `79:` now say `82:`.
+
 ## [1.93.0] - 2026-12-06
 
 ### Changed

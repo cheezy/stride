@@ -21150,10 +21150,10 @@ assert_contains "82: the refusal carries a block decision" '"decision":"block"' 
 assert_contains "82: the refusal names the field" "Fix: workflow_steps[0].reason_code." "$G82_ERR"
 assert_contains "82: the refusal lists the allowed reason codes" "decision_matrix_skip, ran_inline" "$G82_ERR"
 if printf '%s%s' "$G82_OUT" "$G82_ERR" | grep -q 'G82SECRETCODE'; then
-  echo -e "  ${RED}FAIL${RESET}: 79: the refusal echoed a payload value"
+  echo -e "  ${RED}FAIL${RESET}: 82: the refusal echoed a payload value"
   FAIL=$((FAIL + 1))
 else
-  echo -e "  ${GREEN}PASS${RESET}: 79: the refusal never echoes a payload value"
+  echo -e "  ${GREEN}PASS${RESET}: 82: the refusal never echoes a payload value"
   PASS=$((PASS + 1))
 fi
 
@@ -21168,14 +21168,25 @@ g82_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d {} | tee x' "$G
 assert_exit "82: an inline payload is not checked" 0 "$G82_RC"
 g82_run 'curl -sS -X PATCH \"https://h/api/tasks/7/complete\" -d @/nowhere/p.json | tee x' "$G82_DIR"
 assert_exit "82: a payload file that is not there is not refused here" 0 "$G82_RC"
+: > "$G82_DIR/empty.json"
+g82_run "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/empty.json | tee x" "$G82_DIR"
+assert_exit "82: an empty payload file is left for the server (W3028)" 0 "$G82_RC"
+assert_eq "82: an empty payload file still runs after_doing once" "1" "$G82_RUNS"
+printf ' \n\t\n' > "$G82_DIR/blank.json"
+g82_run "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/blank.json | tee x" "$G82_DIR"
+assert_exit "82: a payload file of blanks only is left for the server (W3028)" 0 "$G82_RC"
+printf '[]' > "$G82_DIR/array.json"
+g82_run "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/array.json | tee x" "$G82_DIR"
+assert_exit "82: a non-empty payload that is not an object is still refused" 2 "$G82_RC"
+assert_contains "82: the non-object refusal names the payload" "Fix: the payload (not a JSON object)." "$G82_ERR"
 G82_POST=$(printf '{"cwd":"%s","tool_input":{"command":"%s"}}' "$G82_DIR" \
   "curl -sS -X PATCH \\\"https://h/api/tasks/7/complete\\\" -d @$G82_DIR/bad.json | tee x" \
   | CLAUDE_PROJECT_DIR="$G82_DIR" bash "$HOOK_SCRIPT" post 2>&1)
 if printf '%s' "$G82_POST" | grep -q 'would refuse this completion'; then
-  echo -e "  ${RED}FAIL${RESET}: 79: the payload check ran in the post phase"
+  echo -e "  ${RED}FAIL${RESET}: 82: the payload check ran in the post phase"
   FAIL=$((FAIL + 1))
 else
-  echo -e "  ${GREEN}PASS${RESET}: 79: the payload check runs only before the call"
+  echo -e "  ${GREEN}PASS${RESET}: 82: the payload check runs only before the call"
   PASS=$((PASS + 1))
 fi
 

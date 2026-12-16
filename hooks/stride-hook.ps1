@@ -3579,8 +3579,9 @@ function Get-StrideCompletionPayloadProblems {
 
 # --- (W3188) Heartbeat-only path ---------------------------------------------
 # Mirror of the block of the same name in stride-hook.sh, which carries the
-# full rationale. hooks.json runs `stride-hook.sh heartbeat` on every tool call;
-# on native Windows that execs this script with the same phase.
+# full rationale. hooks.json runs `stride-hook.sh heartbeat` before every tool
+# call and `stride-hook.sh heartbeat-post` after it (W3189); on native Windows
+# that execs this script with the same phase.
 #
 # THIS PATH NEVER READS STDIN: it is dispatched here, above the StreamReader
 # that reads the hook input, and nothing below opens standard input. The tool
@@ -3594,6 +3595,9 @@ function Get-StrideCompletionPayloadProblems {
 
 $script:StrideHeartbeatInterval = 60
 $script:StrideHeartbeatUa = 'curl/8.0 (stride-heartbeat)'
+# (W3189) The fixed stop text, ASCII on purpose (no BOM here, so Windows
+# PowerShell 5.1 would misread an em dash); byte-identical to the bash twin.
+$script:StrideStopNotice = 'this task is no longer yours - stop and run the next-task step'
 
 # True when STRIDE_LIVE_REPORTING is 0, false, off or no, in any case.
 function Test-StrideLiveReportingEnvOff {
@@ -3729,6 +3733,57 @@ function Write-HeartbeatLog {
     } catch { }
 }
 
+# (W3189) True for the 409 codes that mean this agent no longer holds the
+# claim. Any other 409 still stops the heartbeat, with no notice.
+function Test-HeartbeatStopCode {
+    param([string]$Code)
+    return ($Code -cin @('claim_released', 'claim_expired', 'not_claim_holder'))
+}
+
+# (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
+# temp file and moved so a reader never sees half a line.
+function Write-HeartbeatNotice {
+    param([string]$TaskId, [string]$ClaimId, [string]$Code)
+    $dir = Join-Path $ProjectDir '.stride'
+    $tmp = Join-Path $dir ('.heartbeat-notice.' + [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($tmp, "${TaskId}:${ClaimId} $Code`n")
+        Move-Item -Force -LiteralPath $tmp -Destination (Join-Path $dir '.heartbeat-notice')
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+# (W3189) The one line the PostToolUse heartbeat prints for a stop notice: exit
+# 0 with additionalContext for the model and systemMessage for the user. No
+# decision or continue key, so the tool call is never blocked.
+function Get-HeartbeatStopJson {
+    return ('{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"' + $script:StrideStopNotice +
+        '"},"systemMessage":"' + $script:StrideStopNotice + '"}')
+}
+
+# (W3189) Hands a pending stop notice to the agent exactly once. Claimed by a
+# rename, so of two racing heartbeats only one prints; printed only while the
+# env cache still names the same task:claim pair, else dropped. Runs before the
+# due check and whatever STRIDE_LIVE_REPORTING says.
+function Invoke-HeartbeatNoticeDelivery {
+    $dir = Join-Path $ProjectDir '.stride'
+    $notice = Join-Path $dir '.heartbeat-notice'
+    if (-not (Test-Path -LiteralPath $notice -PathType Leaf)) { return }
+    $taken = Join-Path $dir ('.heartbeat-notice-taken.' + $PID)
+    try { [IO.File]::Move($notice, $taken) } catch { return }
+    $line = ''
+    try { $line = ([IO.File]::ReadAllText($taken) -split "`n")[0] } catch { }
+    Remove-Item -Force -LiteralPath $taken -ErrorAction SilentlyContinue
+    if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+    $pair = ($line -split ' ', 2)[0]
+    $c = Read-HeartbeatCache
+    if (-not $c.TaskId -or -not $c.ClaimId) { return }
+    if ($pair -cne ($c.TaskId + ':' + $c.ClaimId)) { return }
+    [Console]::Out.Write((Get-HeartbeatStopJson) + "`n")
+    [Console]::Out.Flush()
+}
+
 # The post, run in the `heartbeat-send` child. Always returns; never throws.
 function Send-StrideHeartbeat {
     param([string]$TaskId, [string]$ClaimId)
@@ -3786,6 +3841,8 @@ function Send-StrideHeartbeat {
             Write-HeartbeatLog "task=$TaskId http=404 error=$e404 (logged once)"
         }
     } elseif ($code -eq '409') {
+        # (W3189) The three claim-gone codes also leave a stop notice.
+        if (Test-HeartbeatStopCode -Code $err) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
         try { [IO.File]::WriteAllText((Join-Path $dir '.heartbeat-stopped'), "${TaskId}:${ClaimId}`n") } catch { }
         $e409 = if ($err) { $err } else { 'conflict' }
         Write-HeartbeatLog "task=$TaskId http=409 error=$e409 stopped"
@@ -3838,6 +3895,13 @@ function Invoke-StrideHeartbeat {
     Start-Process @sp | Out-Null
 }
 
+# (W3189) PostToolUse runs `heartbeat-post`, the only phase that delivers a
+# stop notice; PreToolUse runs `heartbeat`.
+if ($Phase -eq 'heartbeat-post') {
+    try { Invoke-HeartbeatNoticeDelivery } catch { }
+    try { Invoke-StrideHeartbeat } catch { }
+    exit 0
+}
 if ($Phase -eq 'heartbeat') {
     try { Invoke-StrideHeartbeat } catch { }
     exit 0
@@ -7903,6 +7967,10 @@ function Invoke-StrideSection {
     $secBudget = Resolve-SectionBudget -Section $Section
 
     foreach ($execTrimmed in $secCmdList) {
+        # (W3189) A heartbeat between commands, never before the first; it
+        # posts only when the last post is over 60 s old, in a child process,
+        # and never touches this hook's output or exit code.
+        if ($secCmdIndex -gt 0) { try { $null = Invoke-StrideHeartbeat } catch { } }
         $secStdoutFile = [System.IO.Path]::GetTempFileName()
         $secStderrFile = [System.IO.Path]::GetTempFileName()
 

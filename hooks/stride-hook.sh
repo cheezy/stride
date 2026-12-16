@@ -814,7 +814,8 @@ if [ "$_delegate_to_ps1" = "true" ]; then
 fi
 
 # --- (W3188) Heartbeat-only path ---------------------------------------------
-# hooks.json runs `stride-hook.sh heartbeat` on every tool call, a subagent's
+# hooks.json runs `stride-hook.sh heartbeat` before every tool call and
+# `stride-hook.sh heartbeat-post` after it (W3189), a subagent's
 # included, so a working agent keeps its task's signal fresh with no background
 # process and no instruction it could skip. This block sits ABOVE every other
 # definition on purpose: bash parses a script as it runs it, so the heartbeat
@@ -843,6 +844,11 @@ fi
 
 STRIDE_HEARTBEAT_INTERVAL=60
 STRIDE_HEARTBEAT_UA='curl/8.0 (stride-heartbeat)'
+# (W3189) The fixed text an agent receives once its claim is gone. ASCII on
+# purpose: stride-hook.ps1 has no BOM, so Windows PowerShell 5.1 would misread
+# an em dash, and both twins must print the same bytes. Nothing from the
+# server's response is ever added to it.
+STRIDE_STOP_NOTICE='this task is no longer yours - stop and run the next-task step'
 
 # True when STRIDE_LIVE_REPORTING turns reporting off: 0, false, off or no, in
 # any case. Unset or anything else leaves it on (decision 20: no feature flag).
@@ -1006,6 +1012,63 @@ stride_heartbeat_log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" >> "$_log" 2>/dev/null || :
 }
 
+# (W3189) True for the 409 codes that mean this agent no longer holds the
+# claim. Any other 409 still stops the heartbeat, with no notice.
+stride_heartbeat_stop_code_notifies() {
+  case "$1" in
+    claim_released | claim_expired | not_claim_holder) return 0 ;;
+  esac
+  return 1
+}
+
+# (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
+# temp file and moved so a reader never sees half a line.
+stride_heartbeat_record_notice() {
+  local _dir="$PROJECT_DIR/.stride" _tmp
+  _tmp=$(mktemp "$_dir/.heartbeat-notice.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s:%s %s\n' "$1" "$2" "$3" > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$_dir/.heartbeat-notice" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+# (W3189) The one line the PostToolUse heartbeat prints for a stop notice:
+# exit 0 with additionalContext for the model and systemMessage for the user.
+# No decision or continue key, so the tool call is never blocked.
+stride_heartbeat_stop_json() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"},"systemMessage":"%s"}\n' \
+    "$STRIDE_STOP_NOTICE" "$STRIDE_STOP_NOTICE"
+}
+
+# (W3189) Hands a pending stop notice to the agent exactly once. The notice is
+# claimed by renaming it, so of two heartbeats racing only one prints. It is
+# printed only while the env cache still names the same task:claim pair; a
+# notice for an older claim (the task was claimed again since) is dropped.
+# Runs before the due check and whatever STRIDE_LIVE_REPORTING says: a notice
+# exists only because a heartbeat went out, and the agent must still stop.
+stride_heartbeat_deliver_notice() {
+  local _dir="$PROJECT_DIR/.stride" _notice _taken _line="" _pair _out _tid _rest _cid
+  _notice="$_dir/.heartbeat-notice"
+  [ -f "$_notice" ] || return 0
+  _taken="$_dir/.heartbeat-notice-taken.$$"
+  mv "$_notice" "$_taken" 2>/dev/null || return 0
+  { IFS= read -r _line < "$_taken"; } 2>/dev/null || :
+  rm -f "$_taken" 2>/dev/null
+  _line=${_line%$'\r'}
+  _pair=${_line%% *}
+  [ -f "$ENV_CACHE" ] || return 0
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  [ -n "$_tid" ] && [ -n "$_cid" ] || return 0
+  [ "$_pair" = "$_tid:$_cid" ] || return 0
+  stride_heartbeat_stop_json
+  return 0
+}
+
 # The post itself, run in the background by stride_heartbeat_main. The token
 # reaches curl on stdin (-H @-), never in its argv, the stride-wait.sh pattern.
 stride_heartbeat_send() {
@@ -1040,6 +1103,10 @@ stride_heartbeat_send() {
     409)
       # The claim is gone (released, expired or another holder's): stop for
       # this task:claim pair, so a completed task is not posted every minute.
+      # (W3189) The three claim-gone codes also leave a notice the next
+      # PostToolUse heartbeat hands to the agent as its stop message.
+      stride_heartbeat_stop_code_notifies "$_err" \
+        && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
       printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
       stride_heartbeat_log "task=$_tid http=409 error=${_err:-conflict} stopped"
       ;;
@@ -1100,6 +1167,14 @@ stride_heartbeat_main() {
   return 0
 }
 
+# (W3189) hooks.json runs `heartbeat-post` on PostToolUse and `heartbeat` on
+# PreToolUse: the phase never reads stdin, so its argument is the only way it
+# can know which event fired, and only PostToolUse delivers a stop notice.
+if [ "$PHASE" = "heartbeat-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_heartbeat_deliver_notice
+  stride_heartbeat_main
+  exit 0
+fi
 if [ "$PHASE" = "heartbeat" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_heartbeat_main
   exit 0
@@ -5445,6 +5520,14 @@ run_stride_section() {
   _section_budget=$(resolve_section_budget "$_section")
 
   for _trimmed in "${_cmd_list[@]}"; do
+    # (W3189) A heartbeat between commands, never before the first: no tool
+    # call happens while a section runs, so a long after_doing would otherwise
+    # look silent. stride_heartbeat_main posts only when the last post is over
+    # 60 s old, in the background, and nothing it does reaches this hook's
+    # output or exit code.
+    if [ "$_cmd_index" -gt 0 ]; then
+      stride_heartbeat_main < /dev/null > /dev/null 2>&1 || :
+    fi
     _cmd_stdout_file=$(mktemp)
     _cmd_stderr_file=$(mktemp)
 

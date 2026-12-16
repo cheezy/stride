@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh heartbeat",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh heartbeat-post",
             "timeout": 5
           }
         ]

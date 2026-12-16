@@ -41,7 +41,7 @@ triggers):
 | `PostToolUse` | `Bash` | `stride-hook.sh post` | 900s |
 | `PreToolUse` | `Skill` | `stride-skill-gate.sh` | 10s |
 | `PreToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
-| `PostToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
+| `PostToolUse` | `*` | `stride-hook.sh heartbeat-post` | 5s |
 
 **The heartbeat entries (W3188)** run on every tool call but do almost nothing:
 the `heartbeat` phase never reads the tool input on stdin, and it returns at
@@ -57,6 +57,17 @@ are logged as fixed fields (task id, status, error code) to
 `.stride/heartbeat.log`. A `409` stops heartbeats for that claim. Turn it off
 with `STRIDE_LIVE_REPORTING=0` (or `false`, `off`, `no`) or a
 `live_reporting: off` line in `.stride.md`.
+
+**The stop notice (W3189).** A `409` with the error code `claim_released`,
+`claim_expired` or `not_claim_holder` also leaves `.stride/.heartbeat-notice`
+(the task and claim ids and that code). The PostToolUse entry runs the
+`heartbeat-post` phase, which prints it to the agent once as fixed text,
+`this task is no longer yours - stop and run the next-task step`, through
+`additionalContext` and `systemMessage` with exit 0, so the tool call is never
+blocked. Nothing from the server's response is echoed, and a notice for an
+older claim of the task is dropped. While a hook section runs its commands,
+the same heartbeat is posted between commands once the last is over 60 seconds
+old; it never sends what a command printed.
 
 ### Lifecycle dispatch
 

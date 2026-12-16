@@ -21,6 +21,16 @@
             "timeout": 900
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh heartbeat",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -41,6 +51,16 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-skill-gate.sh",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh heartbeat",
+            "timeout": 5
           }
         ]
       }

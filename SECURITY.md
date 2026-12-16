@@ -32,7 +32,7 @@ only executable surface is those hook scripts.
 
 ## What runs at runtime
 
-`hooks.json` registers three hooks, all matching tool **events** (not arbitrary
+`hooks.json` registers these tool hooks, all matching tool **events** (not arbitrary
 triggers):
 
 | Event | Matcher | Script | Timeout |
@@ -40,6 +40,23 @@ triggers):
 | `PreToolUse` | `Bash` | `stride-hook.sh pre` | 900s |
 | `PostToolUse` | `Bash` | `stride-hook.sh post` | 900s |
 | `PreToolUse` | `Skill` | `stride-skill-gate.sh` | 10s |
+| `PreToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
+| `PostToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
+
+**The heartbeat entries (W3188)** run on every tool call but do almost nothing:
+the `heartbeat` phase never reads the tool input on stdin, and it returns at
+once unless a task is claimed (`TASK_ID` and `TASK_CLAIM_ID` in
+`.stride-env-cache`) and 60 seconds have passed since the last heartbeat
+(`.stride/.heartbeat-last`). Then it posts one fixed body,
+`{"claim_id":…,"agent_name":…,"events":[{"step":"heartbeat"}],"client":{…}}`,
+to `/api/tasks/<id>/activity` at the **API URL** in `.stride_auth.md` (https,
+or plain http to `localhost` or `127.0.0.1` only) with that file's token, from a background process capped at 2 seconds, and exits 0
+whatever happens. The token reaches curl on stdin, never in argv. Nothing from
+the tool call, the task text or the response is ever sent or executed; failures
+are logged as fixed fields (task id, status, error code) to
+`.stride/heartbeat.log`. A `409` stops heartbeats for that claim. Turn it off
+with `STRIDE_LIVE_REPORTING=0` (or `false`, `off`, `no`) or a
+`live_reporting: off` line in `.stride.md`.
 
 ### Lifecycle dispatch
 

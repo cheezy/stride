@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **A heartbeat while a task is claimed** (W3188). `hooks/hooks.json` gains a `stride-hook.sh heartbeat` entry with matcher `*` and a 5-second timeout on PreToolUse and PostToolUse. On any tool call, once 60 seconds have passed since the last one (parallel tool calls can each send one) (`.stride/.heartbeat-last`), it posts `{"claim_id":…,"agent_name":…,"events":[{"step":"heartbeat"}],"client":{"plugin":"stride","version":…}}` to `POST /api/tasks/:id/activity`, which extends the claim. The claim hook now writes `TASK_CLAIM_ID` to `.stride-env-cache` from the claim response's `claim_id` (a positive whole number only; an older server's claim writes no key and gets no heartbeat). The `heartbeat` phase is dispatched before the hook reads stdin, so it never reads the tool input; it uses only the API URL and token in `.stride_auth.md` (https, or plain http to `localhost` or `127.0.0.1` only; the token goes to curl on stdin), posts from a background process with a 2-second limit and always exits 0. Failures go to `.stride/heartbeat.log` as fixed fields: a `404` once, a `409` once and then nothing more for that claim until a new one, any other status or a timeout each time. A response `directive` is logged and ignored. `STRIDE_LIVE_REPORTING=0` (or `false`, `off`, `no`) or a `live_reporting: off` line in `.stride.md` outside a code fence turns it off. `stride-hook.ps1` sends the same method, path, Content-Type, User-Agent, Authorization and body bytes from a `heartbeat-send` child with `Invoke-WebRequest`. Bash Group 84 and PowerShell Group 52 cover it, and 84j compares both twins' requests against one server. **Known limitation:** `.stride-env-cache` is per project, so two sessions in one project heartbeat only the most recent claim (84l and 52l pin it).
+
 ## [1.94.0] - 2026-12-06
 
 ### Fixed

@@ -69,6 +69,19 @@ older claim of the task is dropped. While a hook section runs its commands,
 the same heartbeat is posted between commands once the last is over 60 seconds
 old; it never sends what a command printed.
 
+**The session signal (W3261).** While no task is claimed (no claim in
+`.stride-env-cache`, or one a `409` stopped or a successful completion recorded
+in `.stride/.heartbeat-completed`), the same entries post
+`{"session_key":…,"agent_name":…,"activity":…,"client":{…}}` to
+`/api/agent_sessions/signal` instead, at most once a minute, under the same
+`.stride_auth.md`, https-or-loopback, token-on-stdin, 2-second, never-fatal
+and opt-out rules. Only the SHA-256 of the session id leaves the machine: the
+Bash hook reads `session_id` (and nothing else) from its input, hashes it and
+stores only the hash in `.stride/.session-key`, since the heartbeat phase never
+reads stdin. `activity` is only ever `after_review` or `after_goal`. Nothing
+from the server's response is printed to the agent or logged beyond a status
+and an error code.
+
 ### Lifecycle dispatch
 
 `stride-hook.sh` inspects the **intercepted Bash command** to decide whether it

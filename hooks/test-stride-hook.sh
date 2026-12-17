@@ -21376,6 +21376,9 @@ fi
 echo ""
 suite_group_begin 84 "W3188 heartbeat while a task is claimed (bash)"
 
+# (W3261) A runner started from inside Claude Code must not lend these cases a
+# session key: with one, a no-claim case would send a session signal.
+unset CLAUDE_SESSION_ID
 G84_DIR="$TMPDIR_TEST/w3188"
 G84_TOKEN="g84_fake_tok_5d1e"
 G84_SRV_PID=""
@@ -21935,6 +21938,347 @@ true
 
   kill "$G84_SRV_PID" 2>/dev/null
   wait "$G84_SRV_PID" 2>/dev/null
+fi
+
+# ============================================================
+# Test Group 85: W3261 -- the session signal between tasks (bash)
+# ============================================================
+# While no task is claimed, the heartbeat path posts
+# POST /api/agent_sessions/signal at most once a minute, carrying the SHA-256
+# of the runtime session id (never the id), the agent name, the hook section
+# (after_review or after_goal) when one is running, and the client. Driven
+# against Group 84's stand-in API.
+echo ""
+suite_group_begin 85 "W3261 session signal between tasks (bash)"
+
+unset CLAUDE_SESSION_ID
+G85_DIR="$TMPDIR_TEST/w3261"
+mkdir -p "$G85_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G84_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: 85a-85m: python3, curl, jq or Group 84's stand-in server missing"
+else
+  G84_SRV="$G85_DIR/srv"
+  G84_LOG="$G85_DIR/requests.log"
+  mkdir -p "$G84_SRV/api/tasks/4242" "$G84_SRV/api/agent_sessions"
+  rm -f "$G85_DIR/port"
+  python3 "$G84_DIR/srv.py" "$G84_SRV" "$G85_DIR/port" "$G84_LOG" > /dev/null 2>&1 &
+  G85_SRV_PID=$!
+  for _g85_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G85_DIR/port" ] && break
+    sleep 0.25
+  done
+  G84_API="http://127.0.0.1:$(cat "$G85_DIR/port" 2>/dev/null)"
+  G84_ACT="$G84_SRV/api/tasks/4242/activity"
+  G85_SIG="$G84_SRV/api/agent_sessions/signal"
+  G85_SID="sess-85-0b7c"
+  G85_KEY=$(printf '%s' "$G85_SID" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  G85_CLIENT='"client":{"plugin":"stride","version":"'"$G84_VER"'"}'
+  G85_BODY='{"session_key":"'"$G85_KEY"'",'"$G85_CLIENT"'}'
+  G85_BODY_AGENT='{"session_key":"'"$G85_KEY"'","agent_name":"Claude Opus 5.5",'"$G85_CLIENT"'}'
+
+  g85_reset() { g84_reset; rm -f "$G85_SIG".status "$G85_SIG".sleep "$G85_SIG".body; }
+  # g85_proj <name> -> a project with no claimed task and no session key yet.
+  g85_proj() {
+    local _d
+    _d=$(g84_proj "85-$1")
+    rm -f "$_d/.stride-env-cache"
+    printf '%s' "$_d"
+  }
+  # g85_bash_call <project> <phase> [session id] -- a Bash tool call's hook
+  # input, which is the only path that reads .session_id.
+  g85_bash_call() {
+    jq -nc --arg s "${3:-$G85_SID}" '{session_id:$s,tool_input:{command:"echo hi"}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" "$2" > /dev/null 2>&1
+  }
+  g85_sstamp() { printf '%s\n' "$(( $(date +%s) + $2 ))" > "$1/.stride/.session-signal-last"; }
+  g85_paths() { [ -f "$G84_LOG" ] && jq -r .path "$G84_LOG" | sort | uniq -c | awk '{print $2"="$1}' | tr '\n' ' '; }
+  g85_logwait() { # <file> <text>
+    local _i=0
+    while ! grep -qF "$2" "$1" 2>/dev/null && [ "$_i" -lt 40 ]; do sleep 0.1; _i=$((_i + 1)); done
+    cat "$1" 2>/dev/null
+  }
+
+  # --- 85a (matrix row 0): a signal once a minute with no claim ---
+  g85_reset
+  G85_D=$(g85_proj a)
+  g85_bash_call "$G85_D" pre
+  assert_eq "85a: the Bash path leaves the SHA-256 of the session id" "$G85_KEY" \
+    "$(cat "$G85_D/.stride/.session-key" 2>/dev/null)"
+  assert_eq "85a: and the Bash call itself sends nothing" "0" "$(g84_quiet)"
+  g84_run "$G85_D"
+  assert_eq "85a: the hook exits 0 and prints nothing" "0|" "$G84_RC|$G84_OUT"
+  assert_eq "85a: exactly one POST" "1" "$(g84_wait 1)"
+  assert_eq "85a: POST to /api/agent_sessions/signal" "POST /api/agent_sessions/signal" \
+    "$(g84_last '.method + " " + .path')"
+  assert_eq "85a: the exact body" "$G85_BODY" "$(g84_last .body)"
+  assert_eq "85a: the token, JSON and the curl-like agent" \
+    "Bearer $G84_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g84_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "85a: the session key is 64 lowercase hex" "yes" \
+    "$(g84_last '.body | fromjson | .session_key' | grep -qE '^[0-9a-f]{64}$' && echo yes || echo no)"
+  assert_eq "85a: no task heartbeat stamp is written" "no" \
+    "$([ -f "$G85_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
+  g84_run "$G85_D"; g84_run "$G85_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "85a: nothing more within 60 seconds" "1" "$(g84_quiet)"
+  g85_sstamp "$G85_D" -60; g84_run "$G85_D"
+  assert_eq "85a: exactly 60 seconds is not over 60" "1" "$(g84_quiet)"
+  g85_sstamp "$G85_D" -61; g84_run "$G85_D"
+  assert_eq "85a: over 60 seconds sends again" "2" "$(g84_wait 2)"
+  assert_eq "85a: the raw session id is never sent" "no" \
+    "$(grep -qF "$G85_SID" "$G84_LOG" && echo yes || echo no)"
+  assert_eq "85a: nor stored under .stride/" "no" \
+    "$(cat "$G85_D/.stride/"* "$G85_D/.stride/".* 2>/dev/null | grep -qF "$G85_SID" && echo yes || echo no)"
+  # The agent name comes from a cache that names no claim.
+  g85_reset; rm -f "$G85_D/.stride/.session-signal-last"
+  printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G85_D/.stride-env-cache"
+  g84_run "$G85_D"
+  assert_eq "85a: a cache with no claim still sends the signal, with its agent" "$G85_BODY_AGENT" \
+    "$(g84_wait 1 > /dev/null; g84_last .body)"
+
+  # --- 85b (matrix row 1): claim present means no signal ---
+  g85_reset
+  G85_D=$(g84_proj 85-b); g85_bash_call "$G85_D" pre; g84_stamp "$G85_D" -61
+  g84_run "$G85_D"
+  assert_eq "85b: a claimed task gets its heartbeat and no signal" "/api/tasks/4242/activity=1 " \
+    "$(g84_wait 1 > /dev/null; sleep 0.5; g85_paths)"
+  assert_eq "85b: with the body it always had" "$G84_BODY" "$(g84_last .body)"
+  g85_reset; g84_stamp "$G85_D" -30
+  g84_run "$G85_D"
+  assert_eq "85b: no heartbeat due and a claim held sends nothing" "0" "$(g84_quiet)"
+
+  # --- 85c: the activity names the hook section running now ---
+  g85_reset
+  G85_D=$(g85_proj c); g85_bash_call "$G85_D" pre
+  HOOK_NAME=after_goal g84_run "$G85_D"
+  assert_eq "85c: an inherited HOOK_NAME never names an activity" "false" \
+    "$(g84_wait 1 > /dev/null; g84_last '.body | fromjson | has("activity")')"
+  g85_reset
+  G85_D=$(g84_proj 85-c2)
+  cat > "$G85_D/.stride.md" <<'G85MD'
+## before_review
+
+```bash
+true
+```
+
+## after_review
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+
+## after_goal
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+G85MD
+  g85_sstamp "$G85_D" -10; g84_stamp "$G85_D" -61
+  # g85_post_api <project> <endpoint> <response json> -- the PostToolUse of a
+  # completion or mark_reviewed curl, as Claude Code delivers it.
+  g85_post_api() {
+    jq -nc --arg s "$G85_SID" --arg c "curl -sS -X PATCH $G84_API/api/tasks/4242/$2 -d @p.json | tee r.json" \
+      --arg r "$3" '{session_id:$s,tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  }
+  g85_post_api "$G85_D" complete \
+    "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false,parent_id:11},hooks:[{name:"after_doing"},{name:"before_review"},{name:"after_goal",env:{GOAL_ID:"11"}}]}')"
+  assert_eq "85c: the completion records its claim as completed" "4242:777" \
+    "$(cat "$G85_D/.stride/.heartbeat-completed" 2>/dev/null)"
+  g84_wait 1 > /dev/null; sleep 0.5
+  assert_eq "85c: after_goal sends a signal and no task heartbeat goes out" \
+    "/api/agent_sessions/signal=1 " "$(g85_paths)"
+  assert_eq "85c: with the exact after_goal body" \
+    '{"session_key":"'"$G85_KEY"'","agent_name":"Claude Opus 5.5","activity":"after_goal",'"$G85_CLIENT"'}' \
+    "$(g84_last .body)"
+  g85_reset; g84_stamp "$G85_D" -61
+  g85_post_api "$G85_D" mark_reviewed "$(jq -nc '{data:{id:4242,identifier:"W9001"},hooks:[{name:"after_review"}]}')"
+  assert_eq "85c: a mark_reviewed after_review section names after_review" \
+    "/api/agent_sessions/signal=1 after_review" "$(g84_wait 1 > /dev/null; sleep 0.5; g85_paths)$(g84_last '.body | fromjson | .activity')"
+
+  # --- 85d (matrix row 3): each opt-out sends nothing ---
+  g85_reset
+  G85_D=$(g85_proj d); g85_bash_call "$G85_D" pre
+  for _g85_v in 0 off FALSE no; do
+    STRIDE_LIVE_REPORTING="$_g85_v" g84_run "$G85_D"
+    assert_eq "85d: STRIDE_LIVE_REPORTING=$_g85_v sends no signal and stamps nothing" "0|no" \
+      "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-signal-last" ] && echo yes || echo no)"
+  done
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G85_D/.stride.md"
+  g84_run "$G85_D"
+  assert_eq "85d: a live_reporting: off line sends no signal" "0|no" \
+    "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-signal-last" ] && echo yes || echo no)"
+  G85_D=$(g85_proj d2); g85_bash_call "$G85_D" pre; rm -f "$G85_D/.stride_auth.md"
+  g84_run "$G85_D"
+  assert_eq "85d: no .stride_auth.md sends nothing" "0" "$(g84_quiet)"
+  G85_D=$(g85_proj d3); g85_bash_call "$G85_D" pre
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G84_TOKEN" > "$G85_D/.stride_auth.md"
+  g84_run "$G85_D"
+  assert_eq "85d: plain http off loopback sends nothing" "0|no" \
+    "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-signal-last" ] && echo yes || echo no)"
+
+  # --- 85e (matrix row 2): a hanging server never slows the tool call ---
+  g85_reset
+  G85_D=$(g85_proj e); g85_bash_call "$G85_D" pre; echo 5 > "$G85_SIG.sleep"
+  g84_run "$G85_D"
+  assert_eq "85e: exit 0 and under 1.5 s ($G84_MS ms)" "0|yes" "$G84_RC|$([ "$G84_MS" -lt 1500 ] && echo yes || echo no)"
+  assert_contains "85e: the timeout is logged" "signal http=000 curl_exit=28" \
+    "$(g85_logwait "$G85_D/.stride/heartbeat.log" curl_exit=28)"
+  rm -f "$G85_SIG.sleep"
+
+  # --- 85f: a 404 from an older server is logged once ---
+  g85_reset
+  G85_D=$(g85_proj f); g85_bash_call "$G85_D" pre
+  echo 404 > "$G85_SIG.status"; printf '{"error":"not_found"}' > "$G85_SIG.body"
+  g84_run "$G85_D"; g84_wait 1 > /dev/null; sleep 0.3
+  rm -f "$G85_D/.stride/.session-signal-last"
+  g84_run "$G85_D"; g84_wait 2 > /dev/null; sleep 0.3
+  assert_eq "85f: two signals, one 404 line" "2|1" \
+    "$(g84_count)|$(grep -c 'signal http=404' "$G85_D/.stride/heartbeat.log")"
+  rm -f "$G85_SIG.status" "$G85_SIG.body" "$G85_D/.stride/.session-signal-last"
+  g84_run "$G85_D"; g84_wait 3 > /dev/null; sleep 0.3
+  assert_eq "85f: a 202 clears the logged-once marker" "no" \
+    "$([ -f "$G85_D/.stride/.session-signal-404" ] && echo yes || echo no)"
+
+  # --- 85g: 429s are logged and never fatal ---
+  for _g85_c in too_many_sessions rate_limited; do
+    g85_reset
+    G85_D=$(g85_proj "g-$_g85_c"); g85_bash_call "$G85_D" pre
+    echo 429 > "$G85_SIG.status"; printf '{"error":"%s"}' "$_g85_c" > "$G85_SIG.body"
+    g84_run "$G85_D"
+    assert_eq "85g: a 429 $_g85_c exits 0 and prints nothing" "0|" "$G84_RC|$G84_OUT"
+    assert_contains "85g: and is logged with its code" "signal http=429 curl_exit=0 error=$_g85_c" \
+      "$(g85_logwait "$G85_D/.stride/heartbeat.log" "error=$_g85_c")"
+    g84_run "$G85_D" "$HOOK_SCRIPT" heartbeat-post
+    assert_eq "85g: no stop notice or stop message" "no|" \
+      "$([ -f "$G85_D/.stride/.heartbeat-notice" ] && echo yes || echo no)|$G84_OUT"
+  done
+
+  # --- 85h (matrix row 5): the heartbeat path still never reads stdin ---
+  g85_reset
+  G85_D=$(g85_proj h)
+  _g85_in='{"session_id":"stdin-only-id","tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_85\" x"}}'
+  G84_OUT=$(printf '%s' "$_g85_in" | CLAUDE_PROJECT_DIR="$G85_D" bash "$HOOK_SCRIPT" heartbeat 2>&1)
+  assert_eq "85h: a session id offered on the heartbeat's stdin is never read" "0|no" \
+    "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-key" ] && echo yes || echo no)"
+  mkfifo "$G85_DIR/fifo"
+  ( sleep 4; : ) > "$G85_DIR/fifo" &
+  _g85_w=$!
+  g85_bash_call "$G85_D" pre
+  _g85_t0=$(g84_now_ms)
+  CLAUDE_PROJECT_DIR="$G85_D" bash "$HOOK_SCRIPT" heartbeat < "$G85_DIR/fifo" > /dev/null 2>&1
+  _g85_ms=$(( $(g84_now_ms) - _g85_t0 ))
+  kill "$_g85_w" 2>/dev/null; wait "$_g85_w" 2>/dev/null; rm -f "$G85_DIR/fifo"
+  assert_eq "85h: a stdin that never closes does not hold the signal ($_g85_ms ms)" "yes|1" \
+    "$([ "$_g85_ms" -lt 1500 ] && echo yes || echo no)|$(g84_wait 1)"
+  assert_eq "85h: the session-signal functions sit inside the never-reads-stdin block" "yes" \
+    "$(sed -n '/^# --- (W3188) Heartbeat-only path/,/^if \[ "\$PHASE" = "heartbeat" \]/p' "$HOOK_SCRIPT" \
+      | grep -cE '^(stride_session_key|stride_session_signal_send|stride_session_signal_body)\(\)' | awk '{print ($1==3)?"yes":"no"}')"
+
+  # --- 85i (matrix row 4): a completed task kept for after_goal sends a signal, no stop message ---
+  g85_reset
+  G85_D=$(g84_proj 85-i); g85_bash_call "$G85_D" pre
+  echo 409 > "$G84_ACT.status"; printf '{"error":"claim_released"}' > "$G84_ACT.body"
+  printf '4242:777\n' > "$G85_D/.stride/.heartbeat-completed"
+  g84_stamp "$G85_D" -61
+  g84_run "$G85_D"
+  g84_run "$G85_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "85i: a completed claim gets a signal, not a heartbeat" "/api/agent_sessions/signal=1 " \
+    "$(g84_wait 1 > /dev/null; sleep 0.5; g85_paths)"
+  assert_eq "85i: no stop notice and no stop message" "no|" \
+    "$([ -f "$G85_D/.stride/.heartbeat-notice" ] && echo yes || echo no)|$G84_OUT"
+  # A failed completion records nothing.
+  G85_D2=$(g84_proj 85-i2)
+  jq -nc --arg c "curl -sS -X PATCH $G84_API/api/tasks/4242/complete -d @p.json | tee r.json" \
+    --arg r '{"error":"validation_failed","errors":{"reviewer_result":["is invalid"]}}' \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+    | CLAUDE_PROJECT_DIR="$G85_D2" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_eq "85i: a 422 completion leaves no completed marker" "no" \
+    "$([ -f "$G85_D2/.stride/.heartbeat-completed" ] && echo yes || echo no)"
+  # The next claim brings the task heartbeat back.
+  g85_reset
+  printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\nTASK_CLAIM_ID='778'\n" > "$G85_D/.stride-env-cache"
+  rm -f "$G85_D/.stride/.heartbeat-last"
+  g84_run "$G85_D"
+  assert_eq "85i: a new claim id heartbeats its task again" "/api/tasks/4242/activity=1 " \
+    "$(g84_wait 1 > /dev/null; sleep 0.5; g85_paths)"
+
+  # --- 85j (matrix row 6): sh and ps1 send the same session signal bytes ---
+  if command -v pwsh > /dev/null 2>&1; then
+    g85_reset
+    G85_D=$(g85_proj j); g85_bash_call "$G85_D" pre
+    g84_run "$G85_D"
+    g84_wait 1 > /dev/null
+    rm -f "$G85_D/.stride/.session-signal-last"
+    g84_run "$G85_D" "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "85j: the PowerShell twin exits 0" "0" "$G84_RC"
+    assert_eq "85j: both posted" "2" "$(g84_wait 2 80)"
+    _g85_req='[.method, .path, .ctype, .ua, .auth, .hex] | join("|")'
+    assert_eq "85j: method, path, Content-Type, User-Agent, Authorization and body bytes match" \
+      "$(sed -n 1p "$G84_LOG" | jq -r "$_g85_req")" "$(sed -n 2p "$G84_LOG" | jq -r "$_g85_req")"
+    assert_eq "85j: and the body is the expected one" "$G85_BODY" "$(sed -n 2p "$G84_LOG" | jq -r .body)"
+    G85_D2=$(g85_proj j2)
+    jq -nc --arg s "$G85_SID" '{session_id:$s,tool_input:{command:"echo hi"}}' \
+      | CLAUDE_PROJECT_DIR="$G85_D2" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" pre > /dev/null 2>&1
+    assert_eq "85j: the PowerShell Bash path writes the same key file" \
+      "$(od -An -tx1 "$G85_D/.stride/.session-key" | tr -d ' \n')" \
+      "$(od -An -tx1 "$G85_D2/.stride/.session-key" 2>/dev/null | tr -d ' \n')"
+  else
+    echo "  SKIP: 85j: pwsh missing -- the cross-script comparison needs it"
+  fi
+
+  # --- 85k: where the session key comes from ---
+  g85_reset
+  G85_D=$(g85_proj k)
+  CLAUDE_SESSION_ID="$G85_SID" g84_run "$G85_D"
+  assert_eq "85k: with no key file, CLAUDE_SESSION_ID is hashed" "$G85_KEY" \
+    "$(g84_wait 1 > /dev/null; g84_last '.body | fromjson | .session_key')"
+  g85_reset; rm -f "$G85_D/.stride/.session-signal-last"
+  g84_run "$G85_D"
+  assert_eq "85k: with neither, nothing is sent and nothing stamped" "0|no" \
+    "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-signal-last" ] && echo yes || echo no)"
+  for _g85_bad in 'has space' 'semi;colon' "$(printf 'x%.0s' $(seq 1 65))"; do
+    g85_bash_call "$G85_D" pre "$_g85_bad"
+    CLAUDE_SESSION_ID="$_g85_bad" g84_run "$G85_D"
+    assert_eq "85k: an unsafe or over-long id gives no key and no signal" "0|no" \
+      "$(g84_quiet)|$([ -f "$G85_D/.stride/.session-key" ] && echo yes || echo no)"
+  done
+  echo 'not-a-key' > "$G85_D/.stride/.session-key"
+  g84_run "$G85_D"
+  assert_eq "85k: a garbage key file sends nothing" "0" "$(g84_quiet)"
+  jq -nc --arg s "$G85_SID" '{session_id:$s,agent_id:"sub-agent-1",agent_type:"Explore",tool_input:{command:"echo hi"}}' \
+    | CLAUDE_PROJECT_DIR="$G85_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  assert_eq "85k: a subagent's tool call keeps its parent's key" "$G85_KEY" "$(cat "$G85_D/.stride/.session-key")"
+  CLAUDE_SESSION_ID="other-session-2" g84_run "$G85_D"
+  assert_eq "85k: a second session's own CLAUDE_SESSION_ID wins over the shared file" \
+    "$(printf '%s' other-session-2 | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" \
+    "$(g84_wait 1 > /dev/null; g84_last '.body | fromjson | .session_key')"
+
+  # --- 85l: Pull the Rug -- the token revoked between tasks ---
+  for _g85_s in 401 403; do
+    g85_reset
+    G85_D=$(g85_proj "l-$_g85_s"); g85_bash_call "$G85_D" pre
+    echo "$_g85_s" > "$G85_SIG.status"; printf '{"error":"unauthorized"}' > "$G85_SIG.body"
+    g84_run "$G85_D"
+    assert_contains "85l: a $_g85_s is logged and never fatal" "signal http=$_g85_s" \
+      "$(g85_logwait "$G85_D/.stride/heartbeat.log" "http=$_g85_s")"
+    assert_eq "85l: the hook still exits 0 quietly" "0|" "$G84_RC|$G84_OUT"
+  done
+  rm -f "$G85_SIG.status" "$G85_SIG.body"
+
+  # --- 85m: the porting guide matches the scripts ---
+  G85_DOC="$SCRIPT_DIR/../docs/porting-live-reporting.md"
+  assert_eq "85m: the guide shows the signal path, the key file, the completed marker and both groups" "5" \
+    "$(for _g85_t in '/api/agent_sessions/signal' '.stride/.session-key' '.stride/.heartbeat-completed' 'Group 85' 'Group 53'; do
+         grep -qF -- "$_g85_t" "$G85_DOC" && echo y; done | wc -l | tr -d ' ')"
+  assert_eq "85m: and the exact body the scripts send" "1" \
+    "$(grep -cF '{"session_key":"<64 hex>","agent_name":"<agent>","activity":"after_goal","client":{"plugin":"stride","version":"<version>"}}' "$G85_DOC" | awk '{print ($1>0)?1:0}')"
+
+  kill "$G85_SRV_PID" 2>/dev/null
+  wait "$G85_SRV_PID" 2>/dev/null
 fi
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip

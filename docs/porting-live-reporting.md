@@ -3,11 +3,12 @@
 **Audience:** whoever maintains the non-Claude-Code Stride plugin ports (Codex,
 Copilot, Gemini, OpenCode, Pi, and any future runtime).
 **Status of the reference implementation:** the heartbeat is DONE in the Claude
-Code plugin (`stride`), in bash and PowerShell. This guide covers the heartbeat
-only; later live-reporting parts add their own sections.
+Code plugin (`stride`), in bash and PowerShell, and so is the session signal
+between tasks (sections 13 to 20). Later live-reporting parts add their own
+sections.
 **Source tasks:** W3188 (the heartbeat on every tool call, the claim id, the
 opt-out), W3189 (the 409 stop message, heartbeats between hook commands, this
-guide).
+guide), W3261 (the session signal between tasks).
 **Canon entries:** none yet.
 
 This guide lists what a port must build and every file it must change so that
@@ -204,7 +205,8 @@ Against a stand-in HTTP server that records every request (`stride`: bash Group
 - A heartbeat goes out after 60 seconds, with the exact body and headers; none
   within 60 seconds.
 - No claimed task, no claim id, no `.stride_auth.md` or a non-loopback http URL
-  sends nothing.
+  sends no task heartbeat (with no claim, section 13's session signal may go
+  out instead; Group 84 runs with no session key, so it sends nothing).
 - Each opt-out sends nothing.
 - A hanging server never slows the tool call; the timeout is logged.
 - The tool input is never read and its token never sent.
@@ -224,3 +226,169 @@ Against a stand-in HTTP server that records every request (`stride`: bash Group
 The heartbeat needs a server with `POST /api/tasks/:id/activity` and a claim
 response carrying `claim_id`. Against an older server a plugin sends nothing (no
 claim id) or logs one 404, so a port can ship before or after the server.
+
+---
+
+## 13. The session signal between tasks
+
+Between tasks an agent holds no claim, so it sends no heartbeat, and the board
+could only show it as Idle while it runs `after_review` or `after_goal`, or
+looks for its next task. Only plugin code can say a session is still working
+then; an instruction the agent might skip cannot (design section 12). So while
+no task is claimed, the same heartbeat path posts a session signal instead, at
+most once a minute. The server shows the session as "between tasks", and counts
+it as working, while its last signal is within the board's Silent threshold;
+past it the session is forgotten (design sections 11.5 and 13.3).
+
+The session signal reuses every rule of sections 3 to 9 that is not about a
+claim: the hook registrations, `.stride_auth.md` only, the https-or-loopback
+rule, the token passed outside argv, the 2-second background post, never fatal,
+`.stride/heartbeat.log`, the opt-outs, the null directive and never reading
+stdin. Only what differs is written down below.
+
+## 14. The signal request
+
+```
+POST <API URL>/api/agent_sessions/signal
+Content-Type: application/json
+User-Agent: curl/8.0 (stride-heartbeat)
+Authorization: Bearer <token>
+
+{"session_key":"<64 hex>","agent_name":"<agent>","activity":"after_goal","client":{"plugin":"stride","version":"<version>"}}
+```
+
+- Compact JSON in exactly this key order, built by hand, as section 3 says.
+- `session_key` is always present: 64 lowercase hex characters (section 15).
+- `agent_name` follows section 3's rule. Its value is the cache's
+  `AGENT_NAME` when a cache exists (it is kept after a completion, section 16);
+  with no cache it is left out.
+- `activity` is present only while a hook section named `after_review` or
+  `after_goal` is running (section 17); otherwise it is left out.
+- `client` follows section 3's rule.
+- The server answers `202` with `{"directive":null}`.
+
+## 15. Where the session key comes from
+
+The key is the SHA-256, as lowercase hex, of the runtime's session id. The raw
+id never leaves the machine and is never written to disk.
+
+- The heartbeat path never reads stdin (section 3), and the session id arrives
+  only in the hook input. So the hook path that already reads stdin (the Bash
+  tool's `pre` and `post` phases) reads `session_id` and nothing else from it,
+  hashes it, and writes the hash to `.stride/.session-key` through a temp file
+  and a rename, only when it changed. `stride`: `write_session_key` /
+  `Write-StrideSessionKey`.
+- The heartbeat path takes the key from `CLAUDE_SESSION_ID` when the runtime
+  sets it (hashed the same way), else from `.stride/.session-key`, and accepts
+  only 64 lowercase hex. With neither, it sends nothing and stamps nothing.
+- An id is hashed only when it is 1 to 64 characters of
+  `A-Z a-z 0-9 _ . : -`; anything else gives no key.
+- **Subagents.** A subagent's hook input carries its parent's `session_id` (and
+  its own `agent_id`, which is never read), so its tool calls keep the parent's
+  key and never start a session of their own.
+- **Two sessions in one project directory** share `.stride/`, so the last Bash
+  call's key wins in the file. A runtime that sets its session id in the
+  environment avoids this, because the environment value wins.
+
+## 16. The no-claim rule
+
+A session holds a claim only while all three hold:
+
+1. `.stride-env-cache` names a numeric `TASK_ID` and `TASK_CLAIM_ID`
+   (section 4).
+2. `.stride/.heartbeat-stopped` does not hold that `<task id>:<claim id>`
+   (section 7).
+3. `.stride/.heartbeat-completed` does not hold that pair.
+
+Anything else is no claim. With a claim the task heartbeat runs exactly as
+before and no session signal is sent; with none the session signal runs and no
+task heartbeat is sent.
+
+`.stride/.heartbeat-completed` is new. The completion hook writes the cache's
+pair there once a completion has succeeded, the same success test the loop
+state uses (the response carries `data.identifier` and a boolean
+`data.needs_review`), and only when `data.id` equals the cache's `TASK_ID`. A
+422 or any other failed completion writes nothing. It is needed because the
+cache is kept after a goal's last task completes, so the follow-up `after_goal`
+result PATCH can read `GOAL_ID`: without the marker the next heartbeat would
+post for a task whose claim is already gone, get a 409 `claim_released`, and
+hand the agent the stop message during `after_goal`. The next claim writes a
+new claim id, so the marker stops matching on its own.
+
+## 17. The activity
+
+`activity` names the hook section running now, and only `after_review` or
+`after_goal` are ever sent. No tool call runs while a section runs, so the only
+place it can be known is the between-commands heartbeat of section 5: the
+section runner passes the name of the section it is running to the heartbeat
+in-process (`stride_heartbeat_main "$_section"` / `Invoke-StrideHeartbeat
+-Activity $Section`). The `heartbeat` and `heartbeat-post` phases pass none, so an
+inherited `HOOK_NAME` in the environment can never name one. In `stride`,
+`after_review` runs from the `mark_reviewed` response and `after_goal` from the
+response that completes a goal's last task.
+
+## 18. Timing, failures and the opt-outs
+
+- `.stride/.session-signal-last` holds the time of the last signal, with
+  section 5's due rule (more than 60 seconds; exactly 60 is not due) and its
+  write-before-send rule. It is separate from `.stride/.heartbeat-last`, so a
+  claim's heartbeat never delays the first signal after the task completes.
+- Post in the background with the 2-second limit of section 6; never fatal.
+- Log lines start with `signal` where the heartbeat writes `task=<id>`, for
+  example `signal http=429 curl_exit=0 error=too_many_sessions`. Never log the
+  key, the token, a header or a response body.
+
+| Response | What the plugin does |
+|---|---|
+| 2xx | Nothing, unless `directive` is not `null` (logged `directive_ignored`) |
+| 404 | Log once (`.stride/.session-signal-404`); an older server has no signal route |
+| 429 `rate_limited` or `too_many_sessions`, 401, 403, 422 | Log it, every time |
+| a timeout | Log it, every time |
+
+- A session signal never writes `.heartbeat-stopped` or `.heartbeat-notice`
+  and never prints anything: a session has no claim to lose.
+- The opt-outs of section 8 turn the session signal off too, and stamp nothing.
+
+## 19. Every file a port changes for the session signal
+
+| Concern | `stride` file |
+|---|---|
+| The session signal, the no-claim rule and the activity | `hooks/stride-hook.sh` (`stride_session_key`, `stride_session_signal_body`, `stride_session_signal_send`, `stride_heartbeat_main`), `hooks/stride-hook.ps1` (`Get-StrideSessionKey`, `New-SessionSignalBody`, `Send-StrideSessionSignal`, `Invoke-StrideHeartbeat`, the `session-signal-send` phase) |
+| Writing `.stride/.session-key` from the hook input | `write_session_key` / `Write-StrideSessionKey`, on the Bash path after the command is read |
+| Writing `.stride/.heartbeat-completed` after a successful completion | `record_completed_claim` / `Write-CompletedClaim`, called from the loop-state recorder |
+| Passing the running section's name | `run_stride_section` / `Invoke-StrideSection` |
+| Tests | `hooks/test-stride-hook.sh` Group 85, `hooks/test-stride-hook.ps1` Group 53 |
+| User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
+
+`hooks/hooks.json` does not change: the session signal rides the heartbeat's
+registrations.
+
+## 20. Session-signal tests to add in each runtime
+
+Against the same stand-in server (`stride`: bash Group 85, PowerShell
+Group 53):
+
+- With no claim, a tool call sends one signal with the exact body and headers;
+  none within 60 seconds; another once the last is over 60 seconds old.
+- The key is 64 lowercase hex, the SHA-256 of the session id, and the raw id is
+  never sent or stored.
+- With a claim, only the task heartbeat goes out, unchanged.
+- A completion's `after_goal` section, and a `mark_reviewed` response's
+  `after_review` section, each send a signal naming that activity; an inherited
+  `HOOK_NAME` names none.
+- A completed task whose cache is kept for `after_goal` sends a signal, no task
+  heartbeat and no stop message; a 422 completion writes no marker; a new claim
+  heartbeats its task again.
+- Each opt-out, no `.stride_auth.md` and a non-loopback http URL send nothing.
+- A hanging server never slows the tool call and the timeout is logged; a 404
+  is logged once; 429s, 401 and 403 are logged and never fatal.
+- The heartbeat path still never reads stdin: a session id offered there is
+  never used.
+- `CLAUDE_SESSION_ID` is used when set; an unsafe id gives no key; a
+  subagent's tool call keeps its parent's key.
+- Both runtimes of one port send the same signal bytes and write the same key
+  file.
+
+The session signal needs a server with `POST /api/agent_sessions/signal`.
+Against an older server it logs one 404, so a port can ship before or after the
+server.

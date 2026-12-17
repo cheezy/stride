@@ -14701,6 +14701,10 @@ if ($g51Fn) {
 Write-Host ""
 Start-SuiteGroup '52' "W3188 heartbeat while a task is claimed (PowerShell)"
 
+# (W3261) A runner started from inside Claude Code must not lend these cases a
+# session key: with one, a no-claim case would send a session signal.
+Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+
 $g52Dir = Join-Path $TmpDir 'w3188'
 New-Item -ItemType Directory -Force -Path $g52Dir | Out-Null
 $g52Log = Join-Path $g52Dir 'requests.log'
@@ -15035,6 +15039,9 @@ Assert-Eq "52q: a 409 during the hook never fails it" '0' ([string]$g52R.ExitCod
 $null = Wait-G52File (Join-Path $g52D '.stride/.heartbeat-notice')
 $g52R = Invoke-G52 $g52D -Phase 'heartbeat-post'
 Assert-Eq "52q: the next tool call gets the stop message" "$g52StopJson`n" $g52R.Stdout
+# (W3261) The claim above carried a session id and its claim is now stopped,
+# so that heartbeat-post also sent a session signal; let it land before 52r.
+Start-Sleep -Seconds 3
 
 # 52r (row 1): a short hook sends no extra heartbeat.
 Reset-G52
@@ -15057,6 +15064,281 @@ Reset-G52
 
 Stop-Job $g52Job -ErrorAction SilentlyContinue
 Remove-Job $g52Job -Force -ErrorAction SilentlyContinue
+
+# ============================================================
+# Test Group 53: W3261 -- the session signal between tasks (PowerShell)
+# ============================================================
+# Mirrors bash Group 85 against its own HttpListener stand-in, which logs any
+# path. The byte-for-byte comparison with the bash twin is bash 85j; 53a pins
+# the same expected body here.
+Write-Host ""
+Start-SuiteGroup '53' "W3261 session signal between tasks (PowerShell)"
+
+Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+$g53Dir = Join-Path $TmpDir 'w3261'
+New-Item -ItemType Directory -Force -Path $g53Dir | Out-Null
+$g53Log = Join-Path $g53Dir 'requests.log'
+$g53Ctl = Join-Path $g53Dir 'control.txt'
+$g53Token = 'g53_fake_tok_41aa'
+$g53Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g53Probe.Start(); $g53Port = $g53Probe.LocalEndpoint.Port; $g53Probe.Stop()
+$g53Api = "http://127.0.0.1:$g53Port"
+Set-Content -LiteralPath $g53Ctl -Value '202 0' -NoNewline
+
+$g53Job = Start-Job -ArgumentList $g53Port, $g53Log, $g53Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+            $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes); hex = $hex }
+            Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            # Control: "<status> <sleep seconds> [error code]".
+            $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
+            $out = if ($status -ge 200 -and $status -lt 300) { '{"directive":null}' }
+                   elseif ($spec.Count -gt 2) { '{"error":"' + $spec[2] + '"}' }
+                   else { '{"error":"not_found"}' }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g53Port
+
+$g53Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../.claude-plugin/plugin.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g53Ver = $Matches[1]; break }
+}
+$g53Sid = 'sess-85-0b7c'
+$g53Sha = [Security.Cryptography.SHA256]::Create()
+$g53Key = -join ($g53Sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($g53Sid)) | ForEach-Object { $_.ToString('x2') })
+$g53Client = '"client":{"plugin":"stride","version":"' + $g53Ver + '"}'
+$g53Body = '{"session_key":"' + $g53Key + '",' + $g53Client + '}'
+
+function New-G53Project {
+    param([string]$Name, [switch]$Claimed)
+    $d = Join-Path $g53Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n``````bash`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g53Api```n- **API Token:** ``$g53Token```n")
+    if ($Claimed) {
+        [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    }
+    return $d
+}
+# The Bash tool's hook input, the only path that reads session_id.
+function Invoke-G53BashCall {
+    param([string]$Dir, [string]$Sid = $g53Sid)
+    $in = @{ session_id = $Sid; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+    $null = Invoke-HookScript -InputJson $in -Phase 'pre' -ProjectDir $Dir
+}
+function Set-G53Stamp {
+    param([string]$Dir, [string]$Name, [long]$Offset)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [IO.File]::WriteAllText((Join-Path $Dir ".stride/$Name"), "$($now + $Offset)`n")
+}
+function Get-G53Count { if (Test-Path -LiteralPath $g53Log) { @(Get-Content -LiteralPath $g53Log).Count } else { 0 } }
+function Wait-G53 {
+    param([int]$N, [int]$Tenths = 60)
+    for ($i = 0; $i -lt $Tenths -and (Get-G53Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G53Count)
+}
+function Get-G53Quiet { Start-Sleep -Milliseconds 2500; return (Get-G53Count) }
+function Get-G53All { if (Test-Path -LiteralPath $g53Log) { @(Get-Content -LiteralPath $g53Log | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() } }
+# The last request, or an empty one when none arrived, so a broken hook fails
+# the assertions instead of aborting the group.
+function Get-G53Last {
+    $all = @(Get-G53All)
+    if ($all.Count -gt 0) { return $all[-1] }
+    return [pscustomobject]@{ method = ''; path = ''; ctype = ''; ua = ''; auth = ''; body = ''; hex = '' }
+}
+function Get-G53Paths { ((Get-G53All | Group-Object path | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ') }
+# A file's text, or nothing when it is missing, so a broken hook fails the
+# assertion instead of aborting the group.
+function Get-G53Text {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) { return [IO.File]::ReadAllText($Path) }
+    return ''
+}
+# The last body's activity, or nothing when it has none (strict mode refuses
+# a missing property, and a broken hook can post a body without one).
+function Get-G53Activity {
+    $b = [string](Get-G53Last).body
+    if (-not $b) { return '' }
+    $o = $b | ConvertFrom-Json
+    if ($o.PSObject.Properties.Name -contains 'activity') { return [string]$o.activity }
+    return ''
+}
+function Reset-G53 { param([string]$Ctl = '202 0') Remove-Item -Force $g53Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g53Ctl -Value $Ctl -NoNewline }
+function Wait-G53LogLine {
+    param([string]$Dir, [string]$Text)
+    $f = Join-Path $Dir '.stride/heartbeat.log'
+    for ($i = 0; $i -lt 80 -and -not ((Test-Path $f) -and ((Get-Content -Raw $f).Contains($Text))); $i++) { Start-Sleep -Milliseconds 100 }
+    return [string](Get-Content -Raw $f -ErrorAction SilentlyContinue)
+}
+
+# 53a (row 0): a signal once a minute with no claim.
+Reset-G53
+$g53D = New-G53Project 'a'
+Invoke-G53BashCall $g53D
+Assert-Eq "53a: the Bash path leaves the SHA-256 of the session id" "$g53Key`n" ([string](Get-G53Text (Join-Path $g53D '.stride/.session-key')))
+$g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53a: the hook exits 0 and prints nothing" '0|' "$($g53R.ExitCode)|$($g53R.Stdout)"
+Assert-Eq "53a: exactly one POST" '1' ([string](Wait-G53 1))
+$g53L = Get-G53Last
+Assert-Eq "53a: POST to /api/agent_sessions/signal" 'POST /api/agent_sessions/signal' "$($g53L.method) $($g53L.path)"
+Assert-Eq "53a: the body is the bash twin's, byte for byte" $g53Body $g53L.body
+Assert-Eq "53a: the token, JSON and the curl-like agent" "Bearer $g53Token|application/json|curl/8.0 (stride-heartbeat)" "$($g53L.auth)|$($g53L.ctype)|$($g53L.ua)"
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53a: nothing more within 60 seconds" '1' ([string](Get-G53Quiet))
+Set-G53Stamp $g53D '.session-signal-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53a: over 60 seconds sends again" '2' ([string](Wait-G53 2))
+Assert-Eq "53a: the raw session id is never sent" 'False' ([string]((Get-Content -Raw $g53Log).Contains($g53Sid)))
+
+# 53b (row 1): claim present means no signal.
+Reset-G53
+$g53D = New-G53Project 'b' -Claimed
+Invoke-G53BashCall $g53D
+Set-G53Stamp $g53D '.heartbeat-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+$null = Wait-G53 1; Start-Sleep -Seconds 2
+Assert-Eq "53b: a claimed task gets its heartbeat and no signal" '/api/tasks/4242/activity=1' (Get-G53Paths)
+
+# 53c: after_goal and after_review name the activity.
+Reset-G53
+$g53D = New-G53Project 'c' -Claimed
+$g53Back = 'printf ''%s\n'' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"'
+if ($IsWindows) { $g53Back = '[IO.File]::WriteAllText("$env:CLAUDE_PROJECT_DIR/.stride/.session-signal-last", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 61)`n")' }
+[IO.File]::WriteAllText((Join-Path $g53D '.stride.md'), "## before_review`n`n``````bash`ntrue`n```````n`n## after_review`n`n``````bash`n$g53Back`ntrue`n```````n`n## after_goal`n`n``````bash`n$g53Back`ntrue`n```````n")
+Set-G53Stamp $g53D '.session-signal-last' -10
+Set-G53Stamp $g53D '.heartbeat-last' -61
+$g53Done = '{"data":{"id":4242,"identifier":"W9001","needs_review":false,"parent_id":11},"hooks":[{"name":"after_doing"},{"name":"before_review"},{"name":"after_goal","env":{"GOAL_ID":"11"}}]}'
+$g53In = @{ session_id = $g53Sid; tool_input = @{ command = "curl -sS -X PATCH $g53Api/api/tasks/4242/complete -d @p.json | tee r.json" }; tool_response = @{ stdout = $g53Done } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g53In -Phase 'post' -ProjectDir $g53D
+Assert-Eq "53c: the completion records its claim as completed" '4242:777' ([string](Get-Content -Raw (Join-Path $g53D '.stride/.heartbeat-completed') -ErrorAction SilentlyContinue)).Trim()
+$null = Wait-G53 1; Start-Sleep -Seconds 2
+Assert-Eq "53c: after_goal sends a signal and no task heartbeat goes out" '/api/agent_sessions/signal=1' (Get-G53Paths)
+Assert-Eq "53c: with the exact after_goal body" ('{"session_key":"' + $g53Key + '","agent_name":"Claude Opus 5.5","activity":"after_goal",' + $g53Client + '}') ([string](Get-G53Last).body)
+Reset-G53
+Set-G53Stamp $g53D '.heartbeat-last' -61
+$g53In = @{ session_id = $g53Sid; tool_input = @{ command = "curl -sS -X PATCH $g53Api/api/tasks/4242/mark_reviewed | tee r.json" }; tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001"},"hooks":[{"name":"after_review"}]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g53In -Phase 'post' -ProjectDir $g53D
+$null = Wait-G53 1; Start-Sleep -Seconds 2
+Assert-Eq "53c: a mark_reviewed after_review section names after_review" '/api/agent_sessions/signal=1 after_review' "$(Get-G53Paths) $(Get-G53Activity)"
+
+# 53d (row 3): each opt-out sends nothing.
+Reset-G53
+$g53D = New-G53Project 'd'
+Invoke-G53BashCall $g53D
+$env:STRIDE_LIVE_REPORTING = 'off'
+try { $null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+[IO.File]::WriteAllText((Join-Path $g53D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53d: STRIDE_LIVE_REPORTING=off and a live_reporting: off line send no signal and stamp nothing" '0|False' "$(Get-G53Quiet)|$(Test-Path (Join-Path $g53D '.stride/.session-signal-last'))"
+
+# 53e (row 2): a hanging server never slows the tool call.
+Reset-G53 '202 5'
+$g53D = New-G53Project 'e'
+Invoke-G53BashCall $g53D
+$g53Sw = [Diagnostics.Stopwatch]::StartNew()
+$g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+$g53Sw.Stop()
+Assert-Eq "53e: exit 0 and returns before the server answers ($($g53Sw.ElapsedMilliseconds) ms)" '0|True' "$($g53R.ExitCode)|$($g53Sw.ElapsedMilliseconds -lt 5000)"
+Assert-Contains "53e: the timeout is logged" 'signal http=000 error=timeout' (Wait-G53LogLine $g53D 'error=timeout')
+Start-Sleep -Seconds 5
+
+# 53f: a 404 from an older server is logged once.
+Reset-G53 '404 0'
+$g53D = New-G53Project 'f'
+Invoke-G53BashCall $g53D
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D; $null = Wait-G53 1; Start-Sleep -Seconds 2
+Remove-Item -Force (Join-Path $g53D '.stride/.session-signal-last')
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D; $null = Wait-G53 2; Start-Sleep -Seconds 2
+Assert-Eq "53f: two signals, one 404 line" '2|1' "$(Get-G53Count)|$(@(Get-Content (Join-Path $g53D '.stride/heartbeat.log') | Where-Object { $_ -match 'signal http=404' }).Count)"
+
+# 53g: 429s are logged and never fatal.
+foreach ($g53C in @('too_many_sessions', 'rate_limited')) {
+    Reset-G53 "429 0 $g53C"
+    $g53D = New-G53Project "g-$g53C"
+    Invoke-G53BashCall $g53D
+    $g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+    Assert-Contains "53g: a 429 $g53C is logged with its code" "signal http=429 error=$g53C" (Wait-G53LogLine $g53D "error=$g53C")
+    $g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g53D
+    Assert-Eq "53g: exit 0, no stop notice and no stop message" '0|False|' "$($g53R.ExitCode)|$(Test-Path (Join-Path $g53D '.stride/.heartbeat-notice'))|$($g53R.Stdout)"
+}
+
+# 53h (row 5): the heartbeat path still never reads stdin.
+Reset-G53
+$g53D = New-G53Project 'h'
+$null = Invoke-HookScript -InputJson '{"session_id":"stdin-only-id","tool_input":{"command":"x"}}' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53h: a session id offered on the heartbeat's stdin is never read" '0|False' "$(Get-G53Quiet)|$(Test-Path (Join-Path $g53D '.stride/.session-key'))"
+$g53Src = Get-Content -LiteralPath $HookScript
+$g53Disp = ($g53Src | Select-String -SimpleMatch "if (`$Phase -eq 'session-signal-send') {" | Select-Object -First 1).LineNumber
+$g53Read = ($g53Src | Select-String -SimpleMatch '[Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
+Assert-Eq "53h: the session-signal dispatch sits above the only stdin read" 'True' ([string]($g53Disp -gt 0 -and $g53Disp -lt $g53Read))
+
+# 53i (row 4): a completed task kept for after_goal sends a signal, no stop message.
+Reset-G53 '409 0 claim_released'
+$g53D = New-G53Project 'i' -Claimed
+Invoke-G53BashCall $g53D
+[IO.File]::WriteAllText((Join-Path $g53D '.stride/.heartbeat-completed'), "4242:777`n")
+Set-G53Stamp $g53D '.heartbeat-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+$null = Wait-G53 1; Start-Sleep -Seconds 2
+$g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g53D
+Assert-Eq "53i: a completed claim gets a signal, not a heartbeat" '/api/agent_sessions/signal=1' (Get-G53Paths)
+Assert-Eq "53i: no stop notice and no stop message" 'False|' "$(Test-Path (Join-Path $g53D '.stride/.heartbeat-notice'))|$($g53R.Stdout)"
+$g53D2 = New-G53Project 'i2' -Claimed
+$g53In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X PATCH $g53Api/api/tasks/4242/complete -d @p.json | tee r.json" }; tool_response = @{ stdout = '{"error":"validation_failed"}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g53In -Phase 'post' -ProjectDir $g53D2
+Assert-Eq "53i: a 422 completion leaves no completed marker" 'False' ([string](Test-Path (Join-Path $g53D2 '.stride/.heartbeat-completed')))
+
+# 53k: where the session key comes from.
+Reset-G53
+$g53D = New-G53Project 'k'
+$env:CLAUDE_SESSION_ID = $g53Sid
+try { $null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D } finally { Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue }
+$null = Wait-G53 1
+Assert-Contains "53k: with no key file, CLAUDE_SESSION_ID is hashed" ('"session_key":"' + $g53Key + '"') ([string](Get-G53Last).body)
+Reset-G53
+Remove-Item -Force (Join-Path $g53D '.stride/.session-signal-last')
+Invoke-G53BashCall $g53D 'has space'
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Eq "53k: an unsafe id gives no key and no signal" '0|False' "$(Get-G53Quiet)|$(Test-Path (Join-Path $g53D '.stride/.session-key'))"
+$g53In = @{ session_id = $g53Sid; agent_id = 'sub-agent-1'; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+$null = Invoke-HookScript -InputJson $g53In -Phase 'pre' -ProjectDir $g53D
+Assert-Eq "53k: a subagent's tool call keeps its parent's key" "$g53Key`n" ([string](Get-G53Text (Join-Path $g53D '.stride/.session-key')))
+
+# 53l: Pull the Rug -- the token revoked between tasks.
+Reset-G53 '401 0 unauthorized'
+$g53D = New-G53Project 'l'
+Invoke-G53BashCall $g53D
+$g53R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g53D
+Assert-Contains "53l: a 401 is logged and never fatal" 'signal http=401 error=unauthorized' (Wait-G53LogLine $g53D 'http=401')
+Assert-Eq "53l: the hook still exits 0 quietly" '0|' "$($g53R.ExitCode)|$($g53R.Stdout)"
+Reset-G53
+
+Stop-Job $g53Job -ErrorAction SilentlyContinue
+Remove-Job $g53Job -Force -ErrorAction SilentlyContinue
 
 # ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip

@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [1.96.0] - 2026-12-17
+
+### Added
+
+- **A session signal between tasks** (W3261). While no task is claimed, the heartbeat entries in `hooks/hooks.json` now post `{"session_key":…,"agent_name":…,"activity":…,"client":{"plugin":"stride","version":…}}` to `POST /api/agent_sessions/signal` at most once a minute (`.stride/.session-signal-last`), so the board shows a session as Working, between tasks, while it runs `after_review` or `after_goal` or looks for its next task. `session_key` is the SHA-256, in lowercase hex, of the session id; the raw id is never sent or stored. The heartbeat phase still never reads stdin, so the Bash hook reads only `session_id` from its input and writes its hash to `.stride/.session-key`; `CLAUDE_SESSION_ID`, when set, wins. A subagent's tool calls keep their parent's key. `activity` is `after_review` or `after_goal` only while the hook runs that section, passed in-process by the between-commands heartbeat; an inherited `HOOK_NAME` never names one. A successful completion now writes the task and claim ids to `.stride/.heartbeat-completed`, and the heartbeat treats that pair as no claim, so the env cache kept for `after_goal` sends a session signal rather than a task heartbeat whose `409` would raise the stop message. With a claim, the task heartbeat is unchanged. It reuses the heartbeat's `.stride_auth.md` rules, the 2-second background post, `.stride/heartbeat.log` (a `404` from an older server once, any other failure each time, `429` `too_many_sessions` and `rate_limited` included) and both opt-outs, and never prints anything or stops anything. `stride-hook.ps1` sends the same bytes from a `session-signal-send` child. Bash Group 85 and PowerShell Group 53 cover it, and 85j compares both twins. `docs/porting-live-reporting.md` gains sections 13 to 20 for the other ports.
+
 ## [1.95.0] - 2026-12-16
 
 ### Added

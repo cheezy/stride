@@ -230,7 +230,9 @@ Seven values, exhaustive. A runner may not invent an eighth.
   outside the lifecycle. Promotion from Backlog to Ready remains a human action.
   **In continuous mode a lost claim race is the one exception:** the task was
   claimable a moment before, so the dispatcher returns to its ready wait rather
-  than stopping (§ The Wait Loop); it still never builds the task.
+  than stopping (§ The Wait Loop); it still never builds the task. A second
+  failed claim on the same identifier puts it on the session's skip list as
+  `claim_blocked` for 15 minutes, and the loop goes on (W3323, [`optional-continuous-mode.md`](../skills/stride-workflow/optional-continuous-mode.md) § A task the loop cannot finish).
 
 - **`hook_blocked`** — a blocking hook that fires **before the completion PATCH
   lands** (`before_doing`, `after_doing`) exited non-zero and the runner could not
@@ -302,7 +304,11 @@ Seven values, exhaustive. A runner may not invent an eighth.
   converging, rather than re-reviewing indefinitely. All three are a **stop
   without completing**, never a relaxation of the review gate: nothing ships with
   unfixed issues, the task stays claimed and uncompleted, and a human takes it.
-  **Not retryable by re-dispatch.**
+  **Not retryable by re-dispatch.** In continuous mode the dispatcher instead
+  skips it: the task goes on the session's skip list, its claim is released and
+  its edits stashed, so it waits in Ready for that human while the loop goes on
+  (W3323, [`optional-continuous-mode.md`](../skills/stride-workflow/optional-continuous-mode.md) § A task the loop cannot finish). The same skip applies to a `failed` record, apart from
+  `prerequisite_missing`, and to a second `hook_blocked`.
 
 - **`failed`** — any other failure the runner detected and can name: a missing
   `.stride_auth.md` or `.stride.md`, a `422` from the completion call, an
@@ -314,7 +320,9 @@ Seven values, exhaustive. A runner may not invent an eighth.
   parseable record, or exceeds the dispatcher's wall-clock budget. The
   consequence, stated plainly: the claim is probably still live (claims expire
   after 60 minutes) and the tree may be mid-edit, so **the dispatcher neither
-  re-dispatches nor cleans up — it reports and stops.**
+  re-dispatches nor cleans up — it reports and stops.** In continuous mode it
+  skips the task instead and goes on, still without re-dispatching, unclaiming
+  or touching the tree until the runner has ended (W3323, [`optional-continuous-mode.md`](../skills/stride-workflow/optional-continuous-mode.md) § A task the loop cannot finish).
 
 ---
 

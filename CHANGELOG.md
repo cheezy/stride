@@ -27,7 +27,7 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ### Added
 
-- **A session skip list for continuous mode** (W3323). `hooks/stride-skip-list.sh` and its PowerShell twin `stride-skip-list.ps1` keep `.stride/.session-skip`: one tab-separated line per skipped task holding the session id, the identifier (`^[A-Za-z]{1,10}[0-9]{1,10}$`, the server's own `exclude` rule), a reason from a fixed set of seven, a recheck time and the time added. `add` appends one line; `list`, `exclude` and `clear` read or remove it, and reads never rewrite it. An entry counts only for the session that wrote it, and a recheck time, at most a day ahead, puts a task back in play after it. `exclude` prints at most the 50 most recent identifiers, the server's cap. `hooks/test-continuous-skip.sh` covers every branch and runs against both twins.
+- **A session skip list for continuous mode** (W3323). `hooks/stride-skip-list.sh` and its PowerShell twin `stride-skip-list.ps1` keep `.stride/.session-skip`: one tab-separated line per skipped task holding the session id, the identifier (`^[A-Za-z]{1,10}[0-9]{1,10}$`, the server's own `exclude` rule), a reason from a fixed set of seven, a recheck time and the time added. `add` appends one line; `list`, `exclude` and `clear` read or remove it, and reads never rewrite it. An entry counts only for the session that wrote it, and a recheck time, at most a day ahead, puts a task back in play after it. `exclude` prints at most the 50 most recent identifiers, the server's cap. `hooks/test-continuous-skip.sh` covers every branch, the `not added` write failures included, runs against both twins, and checks that the README and both mode docs name the same five skip dispositions.
 
 ### Changed
 

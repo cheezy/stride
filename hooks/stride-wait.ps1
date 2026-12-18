@@ -271,8 +271,13 @@ function Invoke-Poll {
     if ($Mode -eq 'ready') {
         $id = Get-DataField -Body $r.Body -Key 'identifier'
         if ($id -cmatch '\A[A-Za-z0-9_-]+\z') {
-            # An older server ignores exclude=: a skipped task is not claimable.
-            if ((Test-Path -LiteralPath $SkipFile -PathType Leaf) -and ((',' + (Format-SkipExclude) + ',').Contains(',' + $id.ToUpperInvariant() + ','))) { return 'none' }
+            # An older server ignores exclude=, and exclude= carries only the 50
+            # most recent: check the whole live list, so a skipped task is never
+            # printed before its recheck time.
+            if (Test-Path -LiteralPath $SkipFile -PathType Leaf) {
+                $up = $id.ToUpperInvariant()
+                foreach ($e in @(Get-SkipLive)) { if ($e.Id -eq $up) { return 'none' } }
+            }
             Exit-WithLine -Line $id -Code 0
         }
         return 'none'

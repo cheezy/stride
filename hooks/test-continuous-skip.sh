@@ -122,6 +122,18 @@ run_suite() {
   done
   assert_eq "[$tag] refused calls leave the file unchanged" "$before" "$(cat "$SKIPF")"
 
+  # --- add reports a failed write as "not added", never as an error ---------
+  new_project
+  : > "$PROJ/.stride"
+  run_skip sess-A add W21 failed
+  assert_eq "[$tag] add cannot create .stride/: not added" "not added|0" "$OUT|$RC"
+  assert_true "[$tag] add cannot create .stride/: nothing written" test -f "$PROJ/.stride"
+  new_project
+  mkdir -p "$SKIPF"
+  run_skip sess-A add W21 failed
+  assert_eq "[$tag] add cannot append to the skip file: not added" "not added|0" "$OUT|$RC"
+  assert_true "[$tag] add cannot append: the path is left as it was" test -d "$SKIPF"
+
   # --- "an entry past its recheck time is dropped" -------------------------
   new_project
   mkdir -p "$PROJ/.stride"
@@ -225,6 +237,23 @@ run_suite() {
     assert_true "[$tag] the cap keeps the most recent entries" sh -c "printf '%s' '$OUT' | grep -q '^K6,K7,.*,K55\$'"
   fi
 }
+
+# --- the README and the mode docs name the same dispositions ---------------
+README_DOC="$SCRIPT_DIR/../README.md"
+DISP_DOC="$SCRIPT_DIR/../skills/stride-workflow/optional-dispatcher-mode.md"
+readme_para=$(grep '^\*\*When a task cannot be finished\.\*\*' "$README_DOC")
+cont_table=$(sed -n '/^#### A task the loop cannot finish/,/^### /p' "$CONT_DOC")
+for d in failed review_blocked abandoned hook_blocked not_implementable; do
+  assert_true "README names the skip disposition <$d>" sh -c 'printf "%s" "$1" | grep -q "\`$2\`"' _ "$readme_para" "$d"
+  assert_true "optional-continuous-mode.md skips <$d>" sh -c 'printf "%s" "$1" | grep -q "\`$2\`"' _ "$cont_table" "$d"
+done
+# not_implementable is a failure.kind, so it sits in the `failed` row.
+for d in failed review_blocked abandoned hook_blocked; do
+  assert_true "optional-dispatcher-mode.md skips <$d> in continuous mode" \
+    sh -c 'grep "^| \`$1\`" "$2" | grep -q "In continuous mode"' _ "$d" "$DISP_DOC"
+done
+assert_true "optional-dispatcher-mode.md skips <not_implementable> in its failed row" \
+  sh -c 'grep "^| \`failed\`" "$1" | grep -q "not_implementable"' _ "$DISP_DOC"
 
 IMPL=sh run_suite
 if command -v pwsh >/dev/null 2>&1; then

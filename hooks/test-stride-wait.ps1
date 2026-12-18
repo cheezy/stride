@@ -451,6 +451,15 @@ try {
     foreach ($k in $r.Keys) { Assert-True "$c`: no skip file sends no exclude= ($k)" ($r[$k].Log -notmatch 'exclude=') }
     $null = Test-Case -Label "$c (an older server offering a skipped task)" -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 `
         -Before $skip -Env @{ STRIDE_WAIT_WINDOW_S = '2' } -Responses '200 {"data":{"identifier":"W21"}}'
+    $many = {
+        param($proj)
+        $f = Join-Path $proj '.stride/.session-skip'
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($i in 1..51) { $null = $sb.Append("unknown`tK$i`tfailed`t0`t$now`n") }
+        [IO.File]::WriteAllText($f, $sb.ToString())
+    }
+    $null = Test-Case -Label "$c (a skipped task past the 50 cap)" -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 `
+        -Before $many -Env @{ STRIDE_WAIT_WINDOW_S = '2' } -Responses '200 {"data":{"identifier":"K1"}}'
     $r = Test-Case -Label "$c (a 422 drops exclude= and keeps waiting)" -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 `
         -Before $skip -Env @{ STRIDE_WAIT_WINDOW_S = '5' } -Responses '422 {"error":"bad"}', '200 {"data":{"identifier":"W42"}}'
     foreach ($k in $r.Keys) { Assert-Eq "$c`: only the first request carries exclude= ($k)" 1 ([regex]::Matches($r[$k].Log, 'exclude=')).Count }

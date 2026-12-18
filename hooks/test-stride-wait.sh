@@ -526,6 +526,15 @@ test_skip_list_exclude() {
   T_WINDOW=2 run_wait ready
   assert_eq "$label: an older server offering a skipped task reads as nothing yet" "no task yet" "$OUT"
 
+  # exclude= carries only the 50 most recent; the client check reads them all.
+  new_project
+  local i
+  for i in $(seq 1 51); do skip_entry "K$i" failed 0; done
+  respond '200 {"data":{"identifier":"K1"}}'
+  T_WINDOW=2 run_wait ready
+  assert_true "$label: the oldest of 51 skips is not in exclude=" sh -c "! grep -q 'exclude=K1,' '$STUB/args'"
+  assert_eq "$label: a skipped task past the 50 cap still reads as nothing yet" "no task yet" "$OUT"
+
   new_project
   skip_entry W21 failed 0
   respond '422 {"error":"bad exclude"}' '200 {"data":{"identifier":"W42"}}'

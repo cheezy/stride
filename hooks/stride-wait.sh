@@ -298,11 +298,17 @@ poll_once() {
     local _id
     _id=$(json_field "$BODY_FILE" identifier)
     if is_ident "$_id"; then
-      # An older server ignores exclude=: a skipped task is not claimable.
+      # An older server ignores exclude=, and exclude= carries only the 50
+      # most recent: check the whole live list, so a skipped task is never
+      # printed before its recheck time.
       if [ -f "$SKIP_FILE" ]; then
-        case ",$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null)," in
-          *",$(printf '%s' "$_id" | tr '[:lower:]' '[:upper:]'),"*) return 0 ;;
-        esac
+        local _up _sk _rest
+        _up=$(printf '%s' "$_id" | tr '[:lower:]' '[:upper:]')
+        while read -r _sk _rest; do
+          [ "$_sk" = "$_up" ] && return 0
+        done <<SKIPPED
+$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" list 2>/dev/null)
+SKIPPED
       fi
       finish "$_id" 0
     fi

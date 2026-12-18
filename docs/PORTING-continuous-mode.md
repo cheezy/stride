@@ -56,7 +56,7 @@ The canon entries `continuous-mode-opt-in`, `wait-script-contract` and
 `continuous-waiting-state` are at v2 for this; a port on v1 reports STALE until
 it adopts the list.
 
-The mode has four parts, and a port needs all four:
+The mode has five parts, and a port needs all five:
 
 | Part | `stride` reference | Canon entry |
 |---|---|---|

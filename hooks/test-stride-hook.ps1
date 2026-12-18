@@ -15545,6 +15545,14 @@ function New-G54Project {
     [IO.File]::WriteAllText((Join-Path $d 'p.json'), $g54Flow, $g54Utf8)
     return $d
 }
+# (W3280) New-G54Project with no after_doing commands, so a completion posts
+# complete started alone and no hook outcomes.
+function New-G54Bare {
+    param([string]$Name)
+    $d = New-G54Project $Name
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n`n``````bash`ntrue`n```````n")
+    return $d
+}
 function Get-G54Count { if (Test-Path -LiteralPath $g54Log) { @(Get-Content -LiteralPath $g54Log).Count } else { 0 } }
 function Wait-G54 {
     param([int]$N, [int]$Tenths = 80)
@@ -15617,29 +15625,33 @@ $g54D = New-G54Project 'f'
 $g54R = Invoke-G54Complete $g54D
 $g54DoneFastMs = $g54R.Ms
 Assert-Eq "54f: the completion hook exits 0" '0' ([string]$g54R.ExitCode)
-Assert-Eq "54f: the request is in before the hook returns" '1' ([string]$g54R.N)
+Assert-Eq "54f: the requests are in before the hook returns" '3' ([string]$g54R.N)
 Assert-Eq "54f: after after_doing ran" 'True' (Test-G54Path (Join-Path $g54D 'after-doing.log'))
+$g54FLines = @(Get-Content -LiteralPath $g54Log)
+Assert-Eq "54f: after_doing's own outcomes come first (W3280)" 'after_doing started|after_doing finished' (
+    (@(0, 1) | ForEach-Object { $ev = (($g54FLines[$_] | ConvertFrom-Json).body | ConvertFrom-Json).events[0]; "$($ev.step) $($ev.state)" }) -join '|')
 Assert-Eq "54f: complete started, then the skips in payload order" 'True' ([string]((Get-G54Last).body -ceq $g54DoneBody))
 Assert-Eq "54f: the sent marker is left" 'True' (Test-G54Path (Join-Path $g54D '.stride/.step-sent.4242.777.complete'))
 Reset-G54
 $g54D = New-G54Project 'f2'
 $g54R = Invoke-G54Complete $g54D -Data '@-'
-Assert-Eq "54f: a payload that is no file still sends complete started alone" "1|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
+Assert-Eq "54f: a payload that is no file still sends complete started alone" "3|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
 Reset-G54
 $g54D = New-G54Project 'f3'
 [IO.File]::WriteAllText((Join-Path $g54D 'p.json'), '{"workflow_steps":[]}')
 $g54R = Invoke-G54Complete $g54D
-Assert-Eq "54f: an empty workflow_steps sends complete started alone" "1|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
+Assert-Eq "54f: an empty workflow_steps sends complete started alone" "3|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
 Reset-G54
 $g54D = New-G54Project 'f4'
 [IO.File]::WriteAllText((Join-Path $g54D '.stride.md'), "## after_doing`n`n``````bash`nexit 1`n```````n")
 [IO.File]::WriteAllText((Join-Path $g54D 'p.json'), '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1}]}')
 $g54R = Invoke-G54Complete $g54D
-Assert-Eq "54f: a failed after_doing blocks the call and sends nothing" '2|0' "$($g54R.ExitCode)|$(Get-G54Quiet)"
+Assert-Eq "54f: a failed after_doing blocks the call and sends no complete step" '2|2|0' (
+    "$($g54R.ExitCode)|$(Get-G54Quiet)|" + @(Get-Content -LiteralPath $g54Log | Where-Object { $_.Contains('\"step\":\"complete') }).Count)
 
 # 54g (matrix: Hanging server; criterion 4).
 Reset-G54 '202 5'
-$g54D = New-G54Project 'g'
+$g54D = New-G54Bare 'g'
 $g54R = Invoke-G54Complete $g54D
 Assert-Eq "54g: a hanging server never fails the completion hook" '0' ([string]$g54R.ExitCode)
 # Measured against 54f's completion with a server that answers, because the
@@ -15709,7 +15721,7 @@ Assert-Eq "54i: the next tool call gets the heartbeat's stop message" "$g52StopJ
 $g54R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g54D
 Assert-Eq "54i: once" '' ([string]$g54R.Stdout)
 Reset-G54 '404 0'
-$g54D = New-G54Project 'i2'
+$g54D = New-G54Bare 'i2'
 $null = Invoke-G54Complete $g54D
 Remove-Item -Force (Join-Path $g54D '.stride/.step-sent.4242.777.complete')
 $null = Invoke-G54Complete $g54D
@@ -15718,7 +15730,7 @@ Assert-Eq "54i: an older server's 404 is logged once" '1' `
 
 # 54j (matrix: Racing tool calls): three completion calls at once send one step.
 Reset-G54
-$g54D = New-G54Project 'j'
+$g54D = New-G54Bare 'j'
 $g54JIn = Get-G54CompleteInput -Dir $g54D
 $g54Procs = foreach ($n in 1..3) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -15928,6 +15940,309 @@ $g55Post = @($g55Hooks.hooks.PostToolUse | Where-Object { $_.matcher -ceq 'Agent
 Assert-Eq "55k: PreToolUse and PostToolUse each run their phase on the Agent tool, timeout 5" 'True|5|True|5' (
     "$($g55Pre[0].hooks[0].command.EndsWith('stride-hook.sh agent-step'))|$($g55Pre[0].hooks[0].timeout)|" +
     "$($g55Post[0].hooks[0].command.EndsWith('stride-hook.sh agent-step-post'))|$($g55Post[0].hooks[0].timeout)")
+
+# ============================================================
+# Test Group 56: W3280 -- after_doing and before_review hook outcomes (PowerShell)
+# ============================================================
+# Mirrors bash Group 88 against Group 54's stand-in, which is still running,
+# with the same literal events; bash 88n drives both scripts against one
+# server and compares the bytes.
+Write-Host ""
+Start-SuiteGroup '56' "W3280 after_doing and before_review hook outcomes (PowerShell)"
+
+foreach ($f in $g54Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($f.Name -in @('ConvertTo-StrideOutcomeMs', 'New-StrideHookOutcomeEvent', 'Get-StrideOutcomeCommand', 'Get-StrideCodePointPrefix')) {
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+}
+
+# 56a: the event builder, in the fixed key order.
+Assert-Eq "56a: started carries the attempt only" '{"step":"after_doing","state":"started","attempt":1}' `
+    (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'started' -Attempt '1')
+Assert-Eq "56a: finished adds duration_ms" '{"step":"before_review","state":"finished","attempt":2,"duration_ms":1234}' `
+    (New-StrideHookOutcomeEvent -Step 'before_review' -State 'finished' -Attempt '2' -DurationMs 1234)
+Assert-Eq "56a: failed adds the command, escaped as jq does" `
+    '{"step":"after_doing","state":"failed","attempt":1,"duration_ms":9,"failed_command":"mix test \"a\\b\"\tx"}' `
+    (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'failed' -Attempt '1' -DurationMs 9 -Command "mix test `"a\b`"`tx")
+Assert-Eq "56a: a timed-out one carries reason_code before the command" `
+    '{"step":"after_doing","state":"failed","attempt":3,"duration_ms":0,"reason_code":"timed_out","failed_command":"sleep 9"}' `
+    (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'failed' -Attempt '3' -DurationMs 0 -TimedOut $true -Command 'sleep 9')
+Assert-Eq "56a: durations are clamped to 0..2147483647" '0|7|2147483647|2147483647|0' (
+    (@(-5, '007', '2147483648', '99999999999999999999', '') | ForEach-Object { ConvertTo-StrideOutcomeMs -Value $_ }) -join '|')
+# Words of 8 code points (two of them a surrogate pair) and a space: the
+# 200th code point falls inside the 23rd word, so the cut keeps 22 words.
+$g56Word = ('e' + [char]0xe9 + [char]::ConvertFromUtf32(0x1F600)) * 2 + 'e' + [char]0xe9
+$g56Long = ($g56Word + ' ') * 30
+$g56Ev = (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'failed' -Attempt '1' -DurationMs 1 -Command $g56Long) | ConvertFrom-Json
+$g56Want = ($g56Word + ' ') * 21 + $g56Word
+Assert-Eq "56a: a command over 200 code points is cut back to its last whole word, never a pair split" 'True' ([string]($g56Ev.failed_command -ceq $g56Want))
+$g56Ev = (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'failed' -Attempt '1' -DurationMs 1 -Command (('a' * 200) + ' tail')) | ConvertFrom-Json
+Assert-Eq "56a: a word that ends at code point 200 is kept whole" '200' ([string]$g56Ev.failed_command.Length)
+Assert-Eq "56a: a single word over 200 code points sends no failed_command" '{"step":"after_doing","state":"failed","attempt":1,"duration_ms":1}' `
+    (New-StrideHookOutcomeEvent -Step 'after_doing' -State 'failed' -Attempt '1' -DurationMs 1 -Command ('b' * 250))
+
+function New-G56Project {
+    param([string]$Name, [string]$AfterDoing, [string]$BeforeReview = 'true')
+    $d = New-G54Project "56-$Name"
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'),
+        "## before_doing`n`n``````bash`ntrue`n```````n`n## after_doing`n`n``````bash`n$AfterDoing`n```````n`n## before_review`n`n``````bash`n$BeforeReview`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d 'p.json'), '{"workflow_steps":[]}', $g54Utf8)
+    return $d
+}
+function Get-G56Events {
+    if (-not (Test-Path -LiteralPath $g54Log)) { return '' }
+    return ((@(Get-Content -LiteralPath $g54Log) | ForEach-Object {
+        $b = ($_ | ConvertFrom-Json).body
+        ($b -replace '"duration_ms":[0-9]+', '"duration_ms":"D"') -replace '^\{"claim_id":[0-9]+,"events":\[(.*)\],"client":.*$', '$1'
+    }) -join ' ')
+}
+function Get-G56Attempts {
+    if (-not (Test-Path -LiteralPath $g54Log)) { return '' }
+    return ((@(Get-Content -LiteralPath $g54Log) | ForEach-Object { (($_ | ConvertFrom-Json).body | ConvertFrom-Json).events[0] } |
+        Where-Object { $_.step -ceq 'after_doing' } | ForEach-Object { [string]$_.attempt }) -join ' ')
+}
+function Invoke-G56Review {
+    param([string]$Dir, [string]$NeedsReview)
+    $resp = '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","needs_review":' + $NeedsReview + '},"hooks":[]}'
+    $in = @{ session_id = 's'; cwd = $Dir; tool_input = @{ command = "curl -sS -X PATCH `"$g54Api/api/tasks/4242/complete`" -d @p.json | tee G54CMDSENTINEL.json" }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
+    $r = Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir
+    $r['N'] = Get-G54Count
+    return $r
+}
+$g56Started = '{"step":"after_doing","state":"started","attempt":1}'
+$g56Finished = '{"step":"after_doing","state":"finished","attempt":1,"duration_ms":"D"}'
+$g56Fail = Join-Path $g54Dir 'g56fail.sh'
+[IO.File]::WriteAllText($g56Fail, "echo G56OUTSENTINEL`necho G56ERRSENTINEL >&2`nexit 3`n")
+
+# The last request's failed_command, or '' when it has none (a missing
+# property must fail the row, not stop the suite).
+function Get-G56LastCommand {
+    $ev = @(((Get-G54Last).body | ConvertFrom-Json).events)[0]
+    if ($null -ne $ev -and $ev.PSObject.Properties['failed_command']) { return [string]$ev.failed_command }
+    return ''
+}
+
+# 56b (matrix: started then finished in order; criterion 1).
+Reset-G54
+$g56D = New-G56Project 'b' "true`ntrue"
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56b: the completion hook exits 0 with every request in before it returns" '0|3' "$($g56R.ExitCode)|$($g56R.N)"
+Assert-Eq "56b: after_doing started, finished, then complete started" "$g56Started $g56Finished {`"step`":`"complete`",`"state`":`"started`"}" (Get-G56Events)
+Assert-Eq "56b: the started body is the literal one" 'True' (
+    [string]((@(Get-Content -LiteralPath $g54Log)[0] | ConvertFrom-Json).body -ceq ($g54Head + $g56Started + '],' + $g54Client + '}')))
+Assert-Eq "56b: the attempt file is left, and no sent marker is made for an outcome" 'True|False' (
+    (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.1')) + '|' + (Test-G54Path (Join-Path $g56D '.stride/.step-sent.4242.777.after_doing')))
+Reset-G54
+$g56D = New-G56Project 'b2' 'true'
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56b: a one-command hook posts the same three requests" '0|3|True' "$($g56R.ExitCode)|$($g56R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
+
+# 56c (matrix: failure posted before the hook returns; criteria 1, 4 and 5).
+Reset-G54
+$g56D = New-G56Project 'c' "true`nsh $g56Fail`ntrue"
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56c: a failed after_doing blocks the call with both outcomes already in" '2|2' "$($g56R.ExitCode)|$($g56R.N)"
+Assert-Eq "56c: started, then failed with the command line" ("$g56Started " + '{"step":"after_doing","state":"failed","attempt":1,"duration_ms":"D","failed_command":"sh ' + $g56Fail + '"}') (Get-G56Events)
+$g56Raw = [string](Get-Content -Raw -LiteralPath $g54Log)
+Assert-Eq "56c: no request carries the command's stdout or stderr, or the token" 'False|False|False' (
+    "$($g56Raw.Contains('G56OUTSENTINEL'))|$($g56Raw.Contains('G56ERRSENTINEL'))|" + (@(Get-Content -LiteralPath $g54Log) | ForEach-Object { ($_ | ConvertFrom-Json).body }).Contains($g54Token))
+Reset-G54
+$g56Cmd = 'exit 4 # g56_fake_tok_0123456789abcdef0123456789abcdef ' + ('x' * 200)
+$g56D = New-G56Project 'c2' $g56Cmd
+$g56R = Invoke-G54Complete $g56D
+$g56Got = Get-G56LastCommand
+Assert-Eq "56c: a long failed command is cut back to its last whole word" '2|exit 4 # g56_fake_tok_0123456789abcdef0123456789abcdef' "$($g56R.ExitCode)|$g56Got"
+# A token straddling code point 200 never leaves in part.
+Reset-G54
+$g56Cmd = 'exit 4 # ' + ('y' * 180) + ' g56straddle_0123456789abcdef0123456789'
+$g56D = New-G56Project 'c3' $g56Cmd
+$g56R = Invoke-G54Complete $g56D
+$g56Got = Get-G56LastCommand
+Assert-Eq "56c: a token straddling the cut is dropped whole" '2|189|False' (
+    "$($g56R.ExitCode)|$($g56Got.Length)|" + ([string](Get-Content -Raw -LiteralPath $g54Log)).Contains('g56straddle'))
+
+# 56d (matrix: a command stopped by the budget; criterion 2).
+Reset-G54
+$g56D = New-G56Project 'd' "true`nsleep 4"
+$env:STRIDE_HOOK_TIMEOUT_OVERRIDE = '1'
+try { $g56R = Invoke-G54Complete $g56D } finally { Remove-Item Env:STRIDE_HOOK_TIMEOUT_OVERRIDE -ErrorAction SilentlyContinue }
+Assert-Eq "56d: a command past its budget posts failed with reason_code timed_out" `
+    ('2|' + $g56Started + ' {"step":"after_doing","state":"failed","attempt":1,"duration_ms":"D","reason_code":"timed_out","failed_command":"sleep 4"}') `
+    "$($g56R.ExitCode)|$(Get-G56Events)"
+
+# 56e (criterion 3): a retry is the next attempt; a new claim starts at 1.
+Reset-G54
+$g56D = New-G56Project 'e' 'exit 5'
+$null = Invoke-G54Complete $g56D
+$null = Invoke-G54Complete $g56D
+[IO.File]::WriteAllText((Join-Path $g56D '.stride.md'), "## before_doing`n`n``````bash`ntrue`n```````n`n## after_doing`n`n``````bash`ntrue`n```````n")
+$null = Invoke-G54Complete $g56D
+Assert-Eq "56e: three runs of one claim post attempts 1, 1, 2, 2, 3, 3" '1 1 2 2 3 3' (Get-G56Attempts)
+Reset-G54
+$null = Invoke-HookScript -InputJson (Get-G54ClaimInput '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":778}') -Phase 'post' -ProjectDir $g56D
+$null = Wait-G54 1
+Assert-Eq "56e: a new claim removes the old claim's attempt files" 'False|False' (
+    (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.1')) + '|' + (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.3')))
+Reset-G54
+$null = Invoke-G54Complete $g56D
+Assert-Eq "56e: and its first after_doing is attempt 1 again, with the new claim id" 'True' (
+    [string]((@(Get-Content -LiteralPath $g54Log)[0] | ConvertFrom-Json).body -ceq ('{"claim_id":778,"events":[' + $g56Started + '],' + $g54Client + '}')))
+
+# 56f (matrix: attempt counters kept apart): two hooks at once. A smoke row:
+# whether two pwsh processes overlap is up to the scheduler, so it cannot tell
+# CreateNew from a create that would reuse a name (a recorded break of that
+# kind left it passing). 56e, and bash 88f, carry the exclusive-create check.
+Reset-G54
+$g56D = New-G56Project 'f' 'sleep 0.3'
+$g56In = Get-G54CompleteInput -Dir $g56D
+$g56Procs = foreach ($n in 1..2) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = 'pwsh'
+    $psi.Arguments = "-NoProfile -File `"$HookScript`" pre"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.Environment['CLAUDE_PROJECT_DIR'] = $g56D
+    foreach ($key in @($psi.Environment.Keys)) {
+        if ("$key" -match $script:StrideChildEnvStrip) { $null = $psi.Environment.Remove($key) }
+    }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write($g56In)
+    $p.StandardInput.Close()
+    $p
+}
+foreach ($p in $g56Procs) { $null = $p.StandardOutput.ReadToEnd(); $null = $p.StandardError.ReadToEnd(); $p.WaitForExit() }
+Assert-Eq "56f (smoke): two hooks at once post attempts 1 and 2, each started and finished" '1 1 2 2' (((Get-G56Attempts) -split ' ' | Sort-Object) -join ' ')
+Assert-Eq "56f: each attempt has its own file" 'True|True|False' (
+    (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.1')) + '|' +
+    (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.2')) + '|' +
+    (Test-G54Path (Join-Path $g56D '.stride/.hook-attempt.4242.777.after_doing.3')))
+
+# 56g (matrix: a hanging server; criterion 6).
+Reset-G54 '202 5'
+$g56D = New-G56Project 'g' 'true'
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56g: a hanging server never fails the hook" '0' ([string]$g56R.ExitCode)
+Assert-Eq "56g: and costs one 2-second timeout, not one per post ($($g56R.Ms) ms against $g54DoneFastMs ms)" 'True' ([string](($g56R.Ms - $g54DoneFastMs) -lt 3500))
+Assert-Eq "56g: the first unanswered post stops the rest of this hook run" '1' ([string]$g56R.N)
+Assert-Contains "56g: the timeout is logged" 'task=4242 step=after_doing http=000' `
+    ([string](Get-Content -Raw (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue))
+Start-Sleep -Seconds 6
+Reset-G54 '500 0'
+$g56D = New-G56Project 'g2' 'exit 6'
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56g: a failing server never changes the hook's result, and every post is still tried" '2|2' "$($g56R.ExitCode)|$($g56R.N)"
+Assert-Contains "56g: the 500 is logged" 'task=4242 step=after_doing http=500' `
+    ([string](Get-Content -Raw (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue))
+Reset-G54 '404 0'
+$g56D = New-G56Project 'g3' 'true'
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56g: an older server's 404 is logged once and the hook passes" '0|1' (
+    "$($g56R.ExitCode)|" + @(Get-Content (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'http=404' }).Count)
+# A refused connection fails at once, so the 2-second budget is never spent:
+# only the unreachable latch stops the run's later posts.
+$g56D = New-G56Project 'g4' 'true'
+[IO.File]::WriteAllText((Join-Path $g56D '.stride_auth.md'), "- **API URL:** ``http://127.0.0.1:9```n- **API Token:** ``$g54Token```n")
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56g: a refused connection is tried once, then the run stops posting" '0|1' (
+    "$($g56R.ExitCode)|" + @(Get-Content (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'http=000' }).Count)
+
+# 56h (matrix: no claim id; criterion 7).
+function Assert-G56None {
+    param([string]$Label, [string]$Dir)
+    Assert-Eq "56h: $Label sends no outcome" '0|False' ("$(Get-G54Quiet)|" + (Test-G54Path (Join-Path $Dir '.stride/.hook-attempt.4242.777.after_doing.1')))
+}
+foreach ($g56Off in @('0', 'false')) {
+    Reset-G54
+    $g56D = New-G56Project "h-$g56Off" 'true'
+    $env:STRIDE_LIVE_REPORTING = $g56Off
+    try { $null = Invoke-G54Complete $g56D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+    Assert-G56None "STRIDE_LIVE_REPORTING=$g56Off" $g56D
+}
+Reset-G54
+$g56D = New-G56Project 'h-cid' 'true'
+[IO.File]::WriteAllText((Join-Path $g56D '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`n")
+$null = Invoke-G54Complete $g56D
+Assert-G56None 'a cache with no claim id' $g56D
+$g56D = New-G56Project 'h-file' 'true'
+[IO.File]::WriteAllText((Join-Path $g56D '.stride.md'), "live_reporting: off`n`n## after_doing`n`n``````bash`ntrue`n```````n")
+$null = Invoke-G54Complete $g56D
+Assert-G56None 'a live_reporting: off line' $g56D
+$g56D = New-G56Project 'h-other' 'true'
+$null = Invoke-G54Complete $g56D -TaskId '999'
+Assert-G56None 'a completion of a task the cache does not name' $g56D
+$g56D = New-G56Project 'h-done' 'true'
+[IO.File]::WriteAllText((Join-Path $g56D '.stride/.heartbeat-completed'), "4242:777`n")
+$null = Invoke-G54Complete $g56D
+Assert-G56None 'a claim whose completion is already recorded' $g56D
+
+# 56i: reporting never changes the hook's output or exit code.
+foreach ($g56C in @('true', 'exit 7')) {
+    Reset-G54
+    $g56D = New-G56Project 'i-on' $g56C
+    $g56R = Invoke-G54Complete $g56D
+    $g56On = "$($g56R.ExitCode)|" + ([string]$g56R.Stdout -replace '"duration_(ms|seconds)":\s*[0-9]+', '"duration_$1":D')
+    $g56D = New-G56Project 'i-off' $g56C
+    $env:STRIDE_LIVE_REPORTING = '0'
+    try { $g56R = Invoke-G54Complete $g56D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+    Assert-Eq "56i: '$g56C': the same exit code and output with reporting on and off" $g56On (
+        "$($g56R.ExitCode)|" + ([string]$g56R.Stdout -replace '"duration_(ms|seconds)":\s*[0-9]+', '"duration_$1":D'))
+}
+
+# 56j: a 409 on an outcome gives the stop message on the next tool call.
+Reset-G54 '409 0 claim_expired'
+$g56D = New-G56Project 'j' "true`ntrue"
+$g56R = Invoke-G54Complete $g56D
+Assert-Eq "56j: a 409 never fails the hook, and stops every later post" '0|1' "$($g56R.ExitCode)|$($g56R.N)"
+Assert-Eq "56j: it leaves the notice and stops the pair" "4242:777 claim_expired`n|4242:777`n" (
+    [string](Get-Content -Raw (Join-Path $g56D '.stride/.heartbeat-notice') -ErrorAction SilentlyContinue) + '|' +
+    [string](Get-Content -Raw (Join-Path $g56D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue))
+$g56R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g56D
+Assert-Eq "56j: the next tool call gets the stop message" "$g52StopJson`n" ([string]$g56R.Stdout)
+
+# 56k (criterion 1): before_review reports only while the task is held.
+Reset-G54
+$g56D = New-G56Project 'k' 'true' "true`ntrue"
+$g56R = Invoke-G56Review $g56D 'true'
+Assert-Eq "56k: a needs_review completion's before_review posts started and finished" '0|2' "$($g56R.ExitCode)|$($g56R.N)"
+Assert-Eq "56k: in order, attempt 1" ('{"step":"before_review","state":"started","attempt":1} {"step":"before_review","state":"finished","attempt":1,"duration_ms":"D"}') (Get-G56Events)
+Reset-G54
+$g56D = New-G56Project 'k2' 'true' 'exit 8'
+$null = Invoke-G56Review $g56D 'true'
+Assert-Eq "56k: a failing before_review posts failed with its command" `
+    '{"step":"before_review","state":"failed","attempt":1,"duration_ms":"D","failed_command":"exit 8"}' ((Get-G56Events) -split ' (?=\{)')[-1]
+Reset-G54
+$g56D = New-G56Project 'k3' 'true' 'true'
+$g56R = Invoke-G56Review $g56D 'false'
+Assert-Eq "56k: a no-review completion is Done, so before_review posts nothing" '0|0' "$($g56R.ExitCode)|$(Get-G54Quiet)"
+Reset-G54 '409 0 claim_released'
+$g56D = New-G56Project 'k4' 'true' "true`ntrue"
+$g56R = Invoke-G56Review $g56D 'true'
+Assert-Eq "56k: a 409 after a completion stops the pair but leaves no stop notice" "1|4242:777`n|False" (
+    "$($g56R.N)|" + [string](Get-Content -Raw (Join-Path $g56D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue) + '|' +
+    (Test-G54Path (Join-Path $g56D '.stride/.heartbeat-notice')))
+
+# 56l: before_doing and after_review post no outcome.
+Reset-G54
+$g56D = New-G56Project 'l' 'true'
+$null = Invoke-G54Claim $g56D
+$null = Wait-G54 1
+Start-Sleep -Milliseconds 500
+Assert-Eq "56l: a claim's before_doing posts the claim step only" 'True' ([string]((Get-G54Last).body -ceq $g54ClaimBody -and (Get-G54Count) -eq 1))
+Reset-G54
+[IO.File]::WriteAllText((Join-Path $g56D '.stride.md'), "## after_review`n`n``````bash`ntrue`n```````n")
+$g56In = @{ session_id = 's'; cwd = $g56D; tool_input = @{ command = "curl -sS -X PATCH $g54Api/api/tasks/4242/mark_reviewed | tee r.json" }; tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001","status":"completed"},"hook":{"name":"after_review","env":{}}}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g56In -Phase 'post' -ProjectDir $g56D
+Assert-Eq "56l: after_review posts nothing" '0' ([string](Get-G54Quiet))
+
+# 56m: the command never reaches the heartbeat log.
+Reset-G54 '500 0'
+$g56D = New-G56Project 'm' 'exit 9 # G56ARGVSENTINEL'
+$null = Invoke-G54Complete $g56D
+Assert-Eq "56m: the log never holds the command" 'False' (
+    [string]([string](Get-Content -Raw (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue)).Contains('G56ARGVSENTINEL'))
+Reset-G54
 
 Stop-Job $g54Job -ErrorAction SilentlyContinue
 Remove-Job $g54Job -Force -ErrorAction SilentlyContinue

@@ -104,6 +104,25 @@ sent marker) and is never sent; any other subagent type, or no claimed task,
 sends nothing. Both entries always exit 0 and print nothing, so they never
 block a dispatch, and the `Agent` tool stays ungated.
 
+**The hook outcomes (W3280).** While a task is claimed, the `after_doing`
+section and, for a task that waits for review, the `before_review` section post
+`started`, `finished` or `failed` to the same route, with an attempt number and
+the section's duration. A `failed` event carries `failed_command`: the command
+line from `.stride.md` that failed, cut to at most 200 code points. **It never carries
+the command's stdout, stderr or any other output.** A command line can hold a
+secret (an inline token in `.stride.md`), so the server redacts token,
+password and URL-credential shapes in it before storing it. Those shapes need a
+whole token, so the plugin cuts a line over 200 code points at the end of the
+last whole word, dropping a token the cut would split instead of sending a
+fragment the redaction could no longer recognise. The plugin keeps it
+off `curl`'s argv by sending the body from a 0600 file, as it does every step
+post, and never writes it to `.stride/heartbeat.log`. The attempt files under
+`.stride/` (`.hook-attempt.<task>.<claim>.<hook>.<n>`) are empty. The posts run
+in the foreground and share one 2-second budget per hook run: the first that
+gets no answer, or leaves less than a second of it, stops the rest, so a slow or
+unreachable server holds a hook for 2 seconds at most; nothing they do changes
+a hook's exit code or output.
+
 ### Lifecycle dispatch
 
 `stride-hook.sh` inspects the **intercepted Bash command** to decide whether it

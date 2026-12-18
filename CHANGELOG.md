@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **Hook outcomes from the hook scripts** (W3280). While a task is claimed, `stride-hook.sh` and `stride-hook.ps1` report the `after_doing` section, and the `before_review` section of a `needs_review` task that waits in Review, to `POST /api/tasks/:id/activity`: `{"step":…,"state":"started","attempt":N}` before the first command, then `"state":"finished"` with `duration_ms`, or `"state":"failed"` with `duration_ms` and `failed_command`, plus `"reason_code":"timed_out"` when the section budget ran out. One event per request. The posts run in the foreground rather than in the background, so a failure is posted before the hook returns it, and the foreground step posts of one hook run share one 2-second budget: the first post that gets no answer, or leaves less than a second of it, stops every later step post of that hook run, so a slow or unreachable server costs 2 seconds at most. `attempt` counts runs of a section for the claim through `.stride/.hook-attempt.<task>.<claim>.<hook>.<n>`, created atomically, so a retry reports attempt 2 and racing runs get different numbers; the next claim removes the old files and starts at 1. `failed_command` is the command line cut to at most 200 code points at the end of a whole word, so a token the cut would split is dropped rather than sent in part (bash without `jq` leaves it out); no output is ever sent. A `before_review` post passes the completed-claim gate, since the task is still held in Review, and a `409` on one stops the pair without a stop notice. A no-review task's `before_review`, `before_doing`, `after_review`, `after_goal` and an empty section report nothing, and every gate and opt-out of the step events applies. `docs/porting-live-reporting.md` section 24, which said the server refuses hook steps, now describes the hook outcomes. Test Group 88 (bash) and Group 56 (PowerShell) cover it; Groups 86 and 54 now expect `after_doing`'s own outcomes before `complete started`.
+
 ## [1.98.0] - 2026-12-18
 
 ### Added

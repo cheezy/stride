@@ -487,16 +487,79 @@ only the claim and complete events.
   opt-out sends nothing. A failed post is logged as in section 6 and never
   retried.
 
-## 24. Hook steps are refused with a 422
+## 24. The hook outcomes
 
-`before_doing`, `after_doing`, `before_review` and `after_review` are step
-names the server knows but does not accept yet: an event naming one gets 422
-(`is a hook step; hook outcomes are not accepted yet`), and one refused event
-refuses the whole request. So never send a hook step, not even as `skipped`:
-the skipped events are limited to `explorer`, `planner`, `implementation` and
-`reviewer`. A `duration_ms` outside 0..2147483647 or a `reason_code` the server
-does not list is refused the same way, which is why both are checked before
-sending.
+While the claim is held, the `after_doing` section and the `before_review`
+section of a task that waits for review report what they did, on the same
+route, headers and body as the other step events. Each request carries one
+event, compact JSON in a fixed key order: `step`, `state`, `attempt`, then
+`duration_ms`, `reason_code` and `failed_command` when present.
+
+| Event | When |
+|---|---|
+| `{"step":"after_doing","state":"started","attempt":1}` | before the section's first command |
+| `{"step":"after_doing","state":"finished","attempt":1,"duration_ms":1234}` | every command passed |
+| `{"step":"after_doing","state":"failed","attempt":1,"duration_ms":1234,"failed_command":"mix test"}` | a command failed; sent before the hook returns the failure |
+| `{"step":"after_doing","state":"failed","attempt":1,"duration_ms":1234,"reason_code":"timed_out","failed_command":"mix test"}` | a command ran past the section budget, or the budget ran out before it started |
+| the same with `"step":"before_review"` | the `before_review` section of a `needs_review` completion |
+
+- **Which runs report.** `after_doing` reports on the `PreToolUse` of a
+  completion whose URL names the cached task, before `complete started`; a URL
+  with no numeric task id reports nothing. `before_review` reports on the
+  completion's `PostToolUse` only when the response says `needs_review: true`:
+  that task waits in Review with its claim still held, so its posts pass the
+  `.stride/.heartbeat-completed` gate that stops every other step post. A task
+  with no review is Done the moment its completion succeeds and a post would
+  only get 409, so its `before_review` reports nothing. An empty section,
+  `before_doing`, `after_review` and `after_goal` report nothing.
+- **`attempt`** counts runs of that section for this claim, from 1. Take it by
+  creating `.stride/.hook-attempt.<task id>.<claim id>.<hook>.<n>` with
+  exclusive create for n = 1, 2, … up to 999, after every gate and before
+  `started`; the first name you create is the attempt, so two runs racing get
+  different numbers. The claim removes the attempt files of every other task
+  and claim, so a new claim starts again at 1.
+- **`duration_ms`** is the section's own wall clock, the figure its result
+  JSON carries, clamped to 0..2147483647.
+- **`failed_command`** is the failing command line exactly as `.stride.md`
+  holds it. A line over 200 code points keeps its first 200 (a surrogate pair
+  is one code point and is never split) back to the end of the last whole word
+  in them, a word being a run with no space, tab, CR or LF: when the 201st code
+  point is one of those four, all 200 stay; otherwise the word the cut lands
+  in is dropped, then any trailing space, tab, CR or LF. So a token that
+  straddles the cut is dropped whole rather than sent in part, where the
+  server's token-shape redaction could no longer recognise it. With no whole
+  word left, leave `failed_command` out. Bash cuts and escapes it with `jq`;
+  without `jq` it leaves `failed_command` out of the `failed` event, which the
+  PowerShell twin never does, so the byte-for-byte check of Group 88 assumes
+  `jq`. **Never send the command's stdout, stderr or any other output**: the
+  server redacts token shapes in the command line before storing it, but
+  output can hold anything.
+- **Foreground, bounded, never fatal.** Every outcome post runs in the
+  foreground, so `failed` lands before the agent sees the failure, and the
+  foreground step posts of one hook run share one 2-second budget: each post's
+  limit is the whole seconds left of it (2 for the first), and once a post
+  leaves less than one second, or gets no answer at all (a timeout or a
+  refused connection), every later step post of that run is skipped. So a slow
+  server that still answers holds a hook for 2 seconds at most, as an
+  unreachable one does, not 2 seconds per post. The time is the request's own
+  (`curl`'s `%{time_total}`, a stopwatch around the request in PowerShell). A
+  `404`, `409` or `5xx` is logged as in section 6. A `409` on a `before_review`
+  post stops the pair but leaves no stop notice: the task is complete, so there
+  is nothing to stop. Nothing here changes the hook's exit code, stdout or
+  result JSON.
+- Every gate of section 23 applies first: no claim id, a stopped pair, no auth
+  file, a bad URL or token, or an opt-out sends nothing and creates no attempt
+  file.
+
+The server checks each event: `attempt` 1 to 2147483647, `failed_command` at
+most 200 code points and only on a `failed` event, and `reason_code:
+"timed_out"` only on a failed hook step. One refused event refuses the whole
+request with a 422, so check each before sending. The skipped events of section
+23 still never name a hook step; the section itself reports instead.
+
+`hooks/test-stride-hook.sh` Group 88 and `hooks/test-stride-hook.ps1` Group 56
+test this against the stand-in server, and Group 88 compares both scripts'
+requests byte for byte apart from `duration_ms`.
 
 ## 25. The dispatcher's name
 
@@ -518,8 +581,9 @@ with a runner agent carries the same field and the same rule.
 | Complete started and the skipped events | `stride_step_post_complete`, `stride_step_skipped_events` / `Invoke-StrideStepComplete`, from the completion hook |
 | Explorer, planner and reviewer | `stride_agent_step_name`, `stride_agent_step_events`, `stride_agent_step_input`, `stride_agent_step_main` / `Get-StrideAgentStepName`, `New-StrideAgentStepEvent`, `Read-StrideAgentStepInput`, `Invoke-StrideAgentStep`, the `agent-step` and `agent-step-post` phases |
 | The Agent-tool registration | `hooks/hooks.json` |
+| Hook outcomes | `stride_hook_outcome_start`, `stride_hook_outcome_end`, `stride_hook_outcome_event`, `stride_hook_attempt_next` and `stride_step_gate`, called from `run_stride_section` / `Start-StrideHookOutcome`, `Complete-StrideHookOutcome`, `New-StrideHookOutcomeEvent`, `New-StrideHookAttempt` and `Get-StrideStepPair`, called from `Invoke-StrideSection` |
 | The dispatcher's name | `docs/task-runner-contract.md`, `agents/task-runner.md`, `skills/stride-workflow/optional-dispatcher-mode.md` |
-| Tests | `hooks/test-stride-hook.sh` Groups 86 and 87, `hooks/test-stride-hook.ps1` Groups 54 and 55 |
+| Tests | `hooks/test-stride-hook.sh` Groups 86, 87 and 88, `hooks/test-stride-hook.ps1` Groups 54, 55 and 56 |
 | User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
 
 Tests to add in each runtime, against the same stand-in server: each of the

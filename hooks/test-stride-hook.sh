@@ -21936,6 +21936,10 @@ true
     g84_run "$G84_D2" "$SCRIPT_DIR/stride-hook.ps1"
     g84_file "$G84_D/.stride/.heartbeat-notice" > /dev/null
     g84_file "$G84_D2/.stride/.heartbeat-notice" > /dev/null
+    # Each twin logs after it leaves the notice, so wait for both logs too: a
+    # loaded machine can take longer than the half second between the two.
+    g84_file "$G84_D/.stride/heartbeat.log" > /dev/null
+    g84_file "$G84_D2/.stride/heartbeat.log" > /dev/null
     sleep 0.5
     assert_eq "84s: both twins leave the same notice and stopped pair" \
       "$(cat "$G84_D/.stride/.heartbeat-notice" "$G84_D/.stride/.heartbeat-stopped" 2>/dev/null)" \
@@ -22333,8 +22337,9 @@ mkdir -p "$G86_DIR"
 
 # The fixture every runtime reads: two accepted skips (one with a reason code,
 # one without), a dispatched step, a reason code outside the list (dropped), the
-# two hook steps (left out: the server refuses them until Phase 8), an unknown
-# name, a dispatched that is not a boolean and an entry that is not an object.
+# two hook steps (left out: the section runner reports them live as hook
+# outcomes, W3280 and Group 88), an unknown name, a dispatched that is not a
+# boolean and an entry that is not an object.
 cat > "$G86_DIR/steps.json" <<'G86STEPS'
 {"completion_summary":"G86SUMSENTINEL",
  "workflow_steps":[
@@ -22451,6 +22456,14 @@ else
     cp "$G86_DIR/flow.json" "$_d/p.json"
     printf '%s' "$_d"
   }
+  # g86_bare <name> -> g86_proj's project with no after_doing commands, so a
+  # completion posts complete started alone and no hook outcomes (W3280).
+  g86_bare() {
+    local _d
+    _d=$(g86_proj "$1")
+    printf '## before_doing\n\n```bash\ntrue\n```\n' > "$_d/.stride.md"
+    printf '%s' "$_d"
+  }
   # g86_claim <project> [script] -- a claim's PostToolUse with claim_id 777.
   g86_claim() {
     local _script="${2:-$HOOK_SCRIPT}" _in
@@ -22512,8 +22525,10 @@ else
   G86_D=$(g86_proj f)
   g86_complete "$G86_D"
   assert_eq "86f: the completion hook exits 0" "0" "$G86_RC"
-  assert_eq "86f: the request is in before the hook returns" "1" "$G86_N"
+  assert_eq "86f: the requests are in before the hook returns" "3" "$G86_N"
   assert_eq "86f: after after_doing ran" "yes" "$(g86_has "$G86_D/after-doing.log")"
+  assert_eq "86f: after_doing's own outcomes come first (W3280)" "after_doing started|after_doing finished" \
+    "$(sed -n 1p "$G84_LOG" | jq -r '.body | fromjson | .events[0] | .step + " " + .state')|$(sed -n 2p "$G84_LOG" | jq -r '.body | fromjson | .events[0] | .step + " " + .state')"
   assert_eq "86f: complete started, then the skips in payload order" "$G86_DONE_BODY" "$(g84_last .body)"
   assert_eq "86f: the sent marker is left" "yes" "$(g86_has "$G86_D/.stride/.step-sent.4242.777.complete")"
   assert_eq "86f: the 0600 body file the post fed to curl is removed" "" \
@@ -22521,23 +22536,24 @@ else
   g84_reset
   G86_D=$(g86_proj f2)
   g86_complete "$G86_D" "$HOOK_SCRIPT" "@-"
-  assert_eq "86f: a payload that is no file still sends complete started alone" "1|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
+  assert_eq "86f: a payload that is no file still sends complete started alone" "3|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
   g84_reset
   G86_D=$(g86_proj f3)
   printf '{"workflow_steps":[]}' > "$G86_D/p.json"
   g86_complete "$G86_D"
-  assert_eq "86f: an empty workflow_steps sends complete started alone" "1|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
+  assert_eq "86f: an empty workflow_steps sends complete started alone" "3|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
   g84_reset
   G86_D=$(g86_proj f4)
   printf '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1}]}' > "$G86_D/p.json"
   printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G86_D/.stride.md"
   g86_complete "$G86_D"
-  assert_eq "86f: a failed after_doing blocks the call and sends nothing" "2|0" "$G86_RC|$(g84_quiet)"
+  assert_eq "86f: a failed after_doing blocks the call and sends no complete step" "2|2|0" \
+    "$G86_RC|$(g84_quiet)|$(grep -c '"step\\":\\"complete' "$G84_LOG")"
 
   # --- 86g (matrix: Hanging server; criterion 4) ---
   g84_reset
   echo 5 > "$G84_ACT.sleep"
-  G86_D=$(g86_proj g)
+  G86_D=$(g86_bare g)
   g86_complete "$G86_D"
   assert_eq "86g: a hanging server never fails the completion hook" "0" "$G86_RC"
   assert_eq "86g: and never holds it past the 2-second limit" "yes" "$([ "$G86_MS" -lt 4000 ] && echo yes || echo "no (${G86_MS} ms)")"
@@ -22619,7 +22635,7 @@ else
   assert_eq "86i: once" "" "$G84_OUT"
   g84_reset
   echo 404 > "$G84_ACT.status"
-  G86_D=$(g86_proj i2)
+  G86_D=$(g86_bare i2)
   g86_complete "$G86_D"
   rm -f "$G86_D/.stride/.step-sent.4242.777.complete"
   g86_complete "$G86_D"
@@ -22635,6 +22651,7 @@ else
   wait "$_g86_p1" "$_g86_p2" "$_g86_p3"
   assert_eq "86j: three racing claim calls send one claim step" "1" "$(g84_wait 1 > /dev/null; sleep 1; g84_count)"
   g84_reset
+  G86_D=$(g86_bare j2)
   g86_complete "$G86_D" & _g86_p1=$!; g86_complete "$G86_D" & _g86_p2=$!; g86_complete "$G86_D" & _g86_p3=$!
   wait "$_g86_p1" "$_g86_p2" "$_g86_p3"
   assert_eq "86j: three racing completion calls send one complete step" "1" "$(g84_quiet)"
@@ -22660,7 +22677,7 @@ else
   G86_SHIM="$G84_DIR/shim86"; mkdir -p "$G86_SHIM"
   printf '#!/bin/bash\nprintf "%%s\\n" "$@" >> "%s"\nexec "%s" "$@"\n' "$G86_SHIM/argv.log" "$(command -v curl)" > "$G86_SHIM/curl"
   chmod +x "$G86_SHIM/curl"
-  G86_D=$(g86_proj k2); G86_ENV="PATH=$G86_SHIM:$PATH"
+  G86_D=$(g86_bare k2); G86_ENV="PATH=$G86_SHIM:$PATH"
   g86_complete "$G86_D"
   G86_ENV=""
   assert_eq "86k: the post went through the curl stand-in" "1|yes" \
@@ -22683,7 +22700,7 @@ else
     assert_eq "86l: and the PowerShell claim body is the literal one" "$G86_CLAIM_BODY" "$(sed -n 2p "$G84_LOG" | jq -r .body)"
     for _g86_fx in flow canon long many; do
       g84_reset
-      G86_D=$(g86_proj "l-$_g86_fx"); cp "$G86_DIR/$_g86_fx.json" "$G86_D/p.json"
+      G86_D=$(g86_bare "l-$_g86_fx"); cp "$G86_DIR/$_g86_fx.json" "$G86_D/p.json"
       g86_complete "$G86_D"
       rm -f "$G86_D/.stride/.step-sent.4242.777.complete"
       g86_complete "$G86_D" "$SCRIPT_DIR/stride-hook.ps1"
@@ -23047,7 +23064,7 @@ else
   # --- 87n (criteria 6 and 7): the docs name every event and the runner's name rule ---
   G87_ROOT="$SCRIPT_DIR/.."
   for _g87_h in '## 21. The step events' '## 22. The Agent-tool registration' '## 23. When each step event is sent' \
-      '## 24. Hook steps are refused with a 422' '## 25. The dispatcher'"'"'s name' '## 26. Files a port changes for steps'; do
+      '## 24. The hook outcomes' '## 25. The dispatcher'"'"'s name' '## 26. Files a port changes for steps'; do
     assert_eq "87n: porting-live-reporting.md has '$_g87_h'" "1" \
       "$(grep -cxF "$_g87_h" "$G87_ROOT/docs/porting-live-reporting.md")"
   done
@@ -23067,6 +23084,484 @@ else
 
   kill "$G87_SRV_PID" 2>/dev/null
   wait "$G87_SRV_PID" 2>/dev/null
+fi
+# ============================================================
+# Test Group 88: W3280 -- after_doing and before_review hook outcomes (bash)
+# ============================================================
+# While the claim is held, the after_doing section (on a completion's
+# PreToolUse) and the before_review section (on a needs_review completion's
+# PostToolUse) post {step, state: started, attempt} before the first command,
+# then {state: finished, attempt, duration_ms} or {state: failed, attempt,
+# duration_ms[, reason_code: timed_out], failed_command}, one event per
+# request, in the foreground. Driven against Group 84's stand-in API.
+# stride-hook.ps1's suite holds the same rows (Group 56); 88n compares both
+# scripts' requests. It sits before Group 78, which must stay last.
+echo ""
+suite_group_begin 88 "W3280 after_doing and before_review hook outcomes (bash)"
+
+unset CLAUDE_SESSION_ID
+G88_DIR="$TMPDIR_TEST/w3280"
+mkdir -p "$G88_DIR"
+
+# g88_unit <function and args> -- runs a hook function with the hook sourced.
+g88_unit() {
+  (
+    # shellcheck source=/dev/null
+    . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+    "$@"
+  )
+}
+
+if ! command -v jq > /dev/null 2>&1; then
+  echo "  SKIP: 88a: jq missing"
+else
+  # --- 88a: the event builder, in the fixed key order ---
+  assert_eq "88a: started carries the attempt only" '{"step":"after_doing","state":"started","attempt":1}' \
+    "$(g88_unit stride_hook_outcome_event after_doing started 1)"
+  assert_eq "88a: finished adds duration_ms" '{"step":"before_review","state":"finished","attempt":2,"duration_ms":1234}' \
+    "$(g88_unit stride_hook_outcome_event before_review finished 2 1234)"
+  assert_eq "88a: failed adds the command, escaped by jq" \
+    '{"step":"after_doing","state":"failed","attempt":1,"duration_ms":9,"failed_command":"mix test \"a\\b\"\tx"}' \
+    "$(g88_unit stride_hook_outcome_event after_doing failed 1 9 false "$(printf 'mix test "a\\b"\tx')")"
+  assert_eq "88a: a timed-out one carries reason_code before the command" \
+    '{"step":"after_doing","state":"failed","attempt":3,"duration_ms":0,"reason_code":"timed_out","failed_command":"sleep 9"}' \
+    "$(g88_unit stride_hook_outcome_event after_doing failed 3 0 true 'sleep 9')"
+  assert_eq "88a: durations are clamped to 0..2147483647" "0|7|2147483647|2147483647|0" \
+    "$(g88_unit stride_hook_outcome_ms -5)|$(g88_unit stride_hook_outcome_ms 007)|$(g88_unit stride_hook_outcome_ms 2147483648)|$(g88_unit stride_hook_outcome_ms 99999999999999999999)|$(g88_unit stride_hook_outcome_ms '')"
+  # Words of 8 code points (two of them a surrogate pair in UTF-16) and a
+  # space: the 200th code point falls inside the 23rd word, so the cut keeps
+  # 22 words, 197 code points, never part of the 23rd.
+  _g88_long=$(printf 'e\303\251\360\237\230\200e\303\251\360\237\230\200e\303\251 %.0s' $(seq 1 30))
+  _g88_ev=$(g88_unit stride_hook_outcome_event after_doing failed 1 1 false "$_g88_long")
+  assert_eq "88a: a command over 200 code points is cut back to its last whole word" "197|yes" \
+    "$(printf '%s' "$_g88_ev" | jq -r '.failed_command | length')|$(printf '%s' "$_g88_ev" | jq -r --arg l "$_g88_long" 'if .failed_command == ($l[0:197]) then "yes" else "no" end')"
+  _g88_ev=$(g88_unit stride_hook_outcome_event after_doing failed 1 1 false "$(printf 'a%.0s' $(seq 1 200)) tail")
+  assert_eq "88a: a word that ends at code point 200 is kept whole" "200" \
+    "$(printf '%s' "$_g88_ev" | jq -r '.failed_command | length')"
+  _g88_ev=$(g88_unit stride_hook_outcome_event after_doing failed 1 1 false "$(printf 'b%.0s' $(seq 1 250))")
+  assert_eq "88a: a single word over 200 code points sends no failed_command" \
+    '{"step":"after_doing","state":"failed","attempt":1,"duration_ms":1}' "$_g88_ev"
+fi
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G84_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: 88b-88o: python3, curl, jq or Group 84's stand-in server missing"
+else
+  G84_SRV="$G88_DIR/srv"
+  G84_LOG="$G88_DIR/requests.log"
+  mkdir -p "$G84_SRV/api/tasks/4242"
+  rm -f "$G88_DIR/port"
+  python3 "$G84_DIR/srv.py" "$G84_SRV" "$G88_DIR/port" "$G84_LOG" > /dev/null 2>&1 &
+  G88_SRV_PID=$!
+  for _g88_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G88_DIR/port" ] && break
+    sleep 0.25
+  done
+  G84_API="http://127.0.0.1:$(cat "$G88_DIR/port" 2>/dev/null)"
+  G84_ACT="$G84_SRV/api/tasks/4242/activity"
+  G88_CLIENT='"client":{"plugin":"stride","version":"'"$G84_VER"'"}'
+  G88_ENV=""
+  # A command whose output must never leave the machine.
+  printf 'echo G88OUTSENTINEL\necho G88ERRSENTINEL >&2\nexit 3\n' > "$G88_DIR/fail.sh"
+
+  # g88_body <event> -> the literal request body for one event.
+  g88_body() { printf '{"claim_id":%s,"events":[%s],%s}' "${2:-777}" "$1" "$G88_CLIENT"; }
+  # g88_proj <name> <after_doing lines> [before_review lines] -> g84_proj's
+  # claimed task 4242 / claim 777 with those sections.
+  g88_proj() {
+    local _d
+    _d=$(g84_proj "88-$1")
+    printf '## before_doing\n\n```bash\ntrue\n```\n\n## after_doing\n\n```bash\n%s\n```\n\n## before_review\n\n```bash\n%s\n```\n' \
+      "$2" "${3:-true}" > "$_d/.stride.md"
+    printf '{"workflow_steps":[]}' > "$_d/p.json"
+    printf '%s' "$_d"
+  }
+  # g88_hook <project> <phase> <input> [script] -> G88_RC, G88_OUT, G88_MS, G88_N
+  g88_hook() {
+    local _script="${4:-$HOOK_SCRIPT}" _t0
+    _t0=$(g84_now_ms)
+    case "$_script" in
+      *.ps1) G88_OUT=$(printf '%s' "$3" | env $G88_ENV CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$_script" "$2" 2> /dev/null) ;;
+      *) G88_OUT=$(printf '%s' "$3" | env $G88_ENV CLAUDE_PROJECT_DIR="$1" bash "$_script" "$2" 2> /dev/null) ;;
+    esac
+    G88_RC=$?
+    G88_MS=$(( $(g84_now_ms) - _t0 ))
+    G88_N=$(g88_count)
+  }
+  # g88_count -- the activity requests logged so far. The hook's other posts
+  # (the session signal a stopped claim leaves room for) are not counted.
+  g88_count() { g88_act | wc -l | tr -d ' '; }
+  g88_act() { [ -f "$G84_LOG" ] && jq -c 'select(.path | test("^/api/tasks/[0-9]+/activity$"))' "$G84_LOG"; }
+  g88_quiet() { sleep 1; g88_count; }
+  g88_cmd() { printf 'curl -sS -X PATCH "%s/api/tasks/%s/complete" -d @p.json | tee G88CMDSENTINEL.json' "$G84_API" "${1:-4242}"; }
+  # g88_complete <project> [script] [task id] -- a completion's PreToolUse.
+  g88_complete() {
+    g88_hook "$1" pre "$(jq -nc --arg c "$(g88_cmd "${3:-4242}")" --arg w "$1" '{session_id:"s",cwd:$w,tool_input:{command:$c}}')" "${2:-$HOOK_SCRIPT}"
+  }
+  # g88_review <project> <needs_review> [script] -- that completion's PostToolUse.
+  g88_review() {
+    local _r
+    _r=$(jq -nc --argjson n "$2" '{data:{id:4242,identifier:"W9001",title:"st",status:"in_progress",needs_review:$n},hooks:[]}')
+    g88_hook "$1" post "$(jq -nc --arg c "$(g88_cmd)" --arg r "$_r" --arg w "$1" '{session_id:"s",cwd:$w,tool_input:{command:$c},tool_response:{stdout:$r}}')" "${3:-$HOOK_SCRIPT}"
+  }
+  # g88_claim <project> <claim id> -- a claim's PostToolUse.
+  g88_claim() {
+    rm -f "$1/.stride-env-cache"
+    g88_hook "$1" post "$(jq -nc --arg c "curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json" \
+      --arg r '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":'"$2"'}' \
+      '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}')"
+  }
+  # g88_ev <line> -> that request's one event, duration_ms read out as D.
+  g88_ev() { g88_act | sed -n "${1}p" | jq -c '.body | fromjson | .events[0] | if has("duration_ms") then .duration_ms = "D" else . end'; }
+  g88_events() { g88_act | jq -c '.body | fromjson | .events[0] | if has("duration_ms") then .duration_ms = "D" else . end' | tr '\n' ' '; }
+  g88_has() { [ -e "$1" ] && echo yes || echo no; }
+
+  # --- 88b (matrix: started then finished in order; criterion 1) ---
+  g84_reset
+  G88_D=$(g88_proj b "$(printf 'true\ntrue')")
+  g88_complete "$G88_D"
+  assert_eq "88b: the completion hook exits 0 with every request in before it returns" "0|3" "$G88_RC|$G88_N"
+  assert_eq "88b: after_doing started, finished, then complete started" \
+    '{"step":"after_doing","state":"started","attempt":1} {"step":"after_doing","state":"finished","attempt":1,"duration_ms":"D"} {"step":"complete","state":"started"} ' \
+    "$(g88_events)"
+  assert_eq "88b: the started body is the literal one" "$(g88_body '{"step":"after_doing","state":"started","attempt":1}')" \
+    "$(sed -n 1p "$G84_LOG" | jq -r .body)"
+  assert_eq "88b: duration_ms is a whole number" "number|yes" \
+    "$(sed -n 2p "$G84_LOG" | jq -r '.body | fromjson | .events[0].duration_ms | type')|$(sed -n 2p "$G84_LOG" | jq -r '.body | fromjson | if (.events[0].duration_ms | floor) == .events[0].duration_ms and .events[0].duration_ms >= 0 then "yes" else "no" end')"
+  assert_eq "88b: one request per event, to the task's route, with the token" "1|POST /api/tasks/4242/activity|Bearer $G84_TOKEN" \
+    "$(sed -n 1p "$G84_LOG" | jq -r '.body | fromjson | .events | length')|$(g84_last '.method + " " + .path')|$(g84_last .auth)"
+  assert_eq "88b: the attempt file is left, and no sent marker is made for an outcome" "yes|no" \
+    "$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.1")|$(g88_has "$G88_D/.stride/.step-sent.4242.777.after_doing")"
+  # A hook with one command: no heartbeat between commands, the same three posts.
+  g84_reset
+  G88_D=$(g88_proj b2 true)
+  g88_complete "$G88_D"
+  assert_eq "88b: a one-command hook posts the same three requests" "0|3|$(g88_body '{"step":"complete","state":"started"}')" \
+    "$G88_RC|$G88_N|$(g84_last .body)"
+
+  # --- 88c (matrix: failure posted before the hook returns; criteria 1, 4 and 5) ---
+  g84_reset
+  G88_D=$(g88_proj c "$(printf 'true\nsh %s\ntrue' "$G88_DIR/fail.sh")")
+  g88_complete "$G88_D"
+  assert_eq "88c: a failed after_doing blocks the call with both outcomes already in" "2|2" "$G88_RC|$G88_N"
+  assert_eq "88c: started, then failed with the command line" \
+    '{"step":"after_doing","state":"started","attempt":1} {"step":"after_doing","state":"failed","attempt":1,"duration_ms":"D","failed_command":"sh '"$G88_DIR"'/fail.sh"} ' \
+    "$(g88_events)"
+  assert_eq "88c: no request carries the command's stdout or stderr" "no|no" \
+    "$(grep -q G88OUTSENTINEL "$G84_LOG" && echo yes || echo no)|$(grep -q G88ERRSENTINEL "$G84_LOG" && echo yes || echo no)"
+  assert_eq "88c: and no complete step goes out" "0" "$(grep -c '"step\\":\\"complete' "$G84_LOG")"
+  assert_eq "88c: the hook's own output still reports the failure" "failed|sh $G88_DIR/fail.sh" \
+    "$(printf '%s' "$G88_OUT" | jq -r '.status + "|" + .failed_command' 2> /dev/null)"
+  # A command of 260 code points is cut back to its last whole word: a
+  # token-length word wholly inside the first 200 is sent as written (the
+  # server redacts it before storage), and the word the cut lands in is not.
+  g84_reset
+  _g88_cmd="exit 4 # g88_fake_tok_0123456789abcdef0123456789abcdef $(printf 'x%.0s' $(seq 1 200))"
+  G88_D=$(g88_proj c2 "$_g88_cmd")
+  g88_complete "$G88_D"
+  assert_eq "88c: a long failed command is cut back to its last whole word" "2|exit 4 # g88_fake_tok_0123456789abcdef0123456789abcdef" \
+    "$G88_RC|$(g84_last '.body | fromjson | .events[0].failed_command')"
+  # A token that straddles code point 200 never leaves in part: a fragment
+  # would no longer match the server's token shapes.
+  g84_reset
+  _g88_cmd="exit 4 # $(printf 'y%.0s' $(seq 1 180)) g88straddle_0123456789abcdef0123456789"
+  G88_D=$(g88_proj c3 "$_g88_cmd")
+  g88_complete "$G88_D"
+  assert_eq "88c: a token straddling the cut is dropped whole" "2|189|no" \
+    "$G88_RC|$(g84_last '.body | fromjson | .events[0].failed_command | length')|$(jq -r .body "$G84_LOG" | grep -q g88straddle && echo yes || echo no)"
+  assert_eq "88c: the auth token never reaches a body" "no" "$(jq -r .body "$G84_LOG" | grep -q "$G84_TOKEN" && echo yes || echo no)"
+
+  # --- 88d (matrix: a command stopped by the budget; criterion 2) ---
+  g84_reset
+  G88_D=$(g88_proj d "$(printf 'true\nsleep 4')")
+  G88_ENV="STRIDE_HOOK_TIMEOUT_OVERRIDE=1"
+  g88_complete "$G88_D"
+  G88_ENV=""
+  assert_eq "88d: a command past its budget posts failed with reason_code timed_out" "2|"'{"step":"after_doing","state":"failed","attempt":1,"duration_ms":"D","reason_code":"timed_out","failed_command":"sleep 4"}' \
+    "$G88_RC|$(g88_ev 2)"
+
+  # --- 88e (criterion 3): a retry is the next attempt; a new claim starts at 1 ---
+  g84_reset
+  G88_D=$(g88_proj e "exit 5")
+  g88_complete "$G88_D"
+  g88_complete "$G88_D"
+  printf '## before_doing\n\n```bash\ntrue\n```\n\n## after_doing\n\n```bash\ntrue\n```\n' > "$G88_D/.stride.md"
+  g88_complete "$G88_D"
+  assert_eq "88e: three runs of one claim post attempts 1, 1, 2, 2, 3, 3" "1 1 2 2 3 3 " \
+    "$(jq -r '.body | fromjson | .events[0] | select(.step == "after_doing") | .attempt' "$G84_LOG" | tr '\n' ' ')"
+  g84_reset
+  g88_claim "$G88_D" 778
+  g84_wait 1 > /dev/null
+  assert_eq "88e: a new claim removes the old claim's attempt files" "no|no" \
+    "$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.1")|$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.3")"
+  g84_reset
+  g88_complete "$G88_D"
+  assert_eq "88e: and its first after_doing is attempt 1 again, with the new claim id" "$(g88_body '{"step":"after_doing","state":"started","attempt":1}' 778)" \
+    "$(sed -n 1p "$G84_LOG" | jq -r .body)"
+
+  # --- 88f (matrix: attempt counters kept apart) ---
+  g84_reset
+  G88_D=$(g88_proj f "sleep 0.3")
+  # (wait names its pids: a bare wait would also wait on the stand-in server.)
+  g88_complete "$G88_D" & _g88_p1=$!; g88_complete "$G88_D" & _g88_p2=$!
+  wait "$_g88_p1" "$_g88_p2"
+  assert_eq "88f: two hooks finishing at once post attempts 1 and 2, each started and finished" "1 1 2 2 " \
+    "$(jq -r '.body | fromjson | .events[0] | select(.step == "after_doing") | .attempt' "$G84_LOG" | sort | tr '\n' ' ')"
+  assert_eq "88f: each attempt has its own file" "yes|yes|no" \
+    "$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.1")|$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.2")|$(g88_has "$G88_D/.stride/.hook-attempt.4242.777.after_doing.3")"
+
+  # --- 88g (matrix: a hanging server; criterion 6) ---
+  g84_reset
+  echo 5 > "$G84_ACT.sleep"
+  G88_D=$(g88_proj g true)
+  g88_complete "$G88_D"
+  rm -f "$G84_ACT.sleep"
+  assert_eq "88g: a hanging server never fails the hook" "0" "$G88_RC"
+  assert_eq "88g: and costs one 2-second timeout, not one per post" "yes" \
+    "$([ "$G88_MS" -lt 4000 ] && echo yes || echo "no (${G88_MS} ms)")"
+  assert_eq "88g: the first unanswered post stops the rest of this hook run" "1" "$G88_N"
+  assert_contains "88g: the timeout is logged" "task=4242 step=after_doing http=000" \
+    "$(cat "$G88_D/.stride/heartbeat.log" 2> /dev/null)"
+  g84_reset
+  echo 500 > "$G84_ACT.status"
+  G88_D=$(g88_proj g2 "exit 6")
+  g88_complete "$G88_D"
+  assert_eq "88g: a failing server never changes the hook's result, and every post is still tried" "2|2" "$G88_RC|$G88_N"
+  assert_contains "88g: the 500 is logged" "task=4242 step=after_doing http=500" "$(cat "$G88_D/.stride/heartbeat.log" 2> /dev/null)"
+  g84_reset
+  echo 404 > "$G84_ACT.status"
+  G88_D=$(g88_proj g3 true)
+  g88_complete "$G88_D"
+  assert_eq "88g: an older server's 404 is logged once and the hook passes" "0|1" \
+    "$G88_RC|$(grep -c 'http=404' "$G88_D/.stride/heartbeat.log" 2> /dev/null)"
+  rm -f "$G84_ACT.status"
+  # A refused connection fails at once, so the 2-second budget is never spent:
+  # only the unreachable latch stops the run's later posts.
+  g84_reset
+  G88_D=$(g88_proj g4 true)
+  printf -- '- **API URL:** `%s`\n- **API Token:** `%s`\n' "http://127.0.0.1:9" "$G84_TOKEN" > "$G88_D/.stride_auth.md"
+  g88_complete "$G88_D"
+  assert_eq "88g: a refused connection is tried once, then the run stops posting" "0|1" \
+    "$G88_RC|$(grep -c 'http=000' "$G88_D/.stride/heartbeat.log" 2> /dev/null)"
+
+  # --- 88p (criterion 6): a slow server that still answers ---
+  # Every post answers after 1.5 s: the first leaves less than a second of the
+  # run's 2-second budget, so no later post goes out. At 0.6 s the first
+  # leaves a 1-second limit for the second, and the second ends the run.
+  g84_reset
+  G88_D=$(g88_proj p true)
+  g88_complete "$G88_D"
+  _g88_fast=$G88_MS
+  g84_reset
+  echo 1.5 > "$G84_ACT.sleep"
+  G88_D=$(g88_proj p2 true)
+  g88_complete "$G88_D"
+  assert_eq "88p: a server answering in 1.5 s gets one post, and the hook passes" "0|1" "$G88_RC|$G88_N"
+  assert_eq "88p: and the hook takes under 2.5 s longer than with a fast server" "yes" \
+    "$([ $(( G88_MS - _g88_fast )) -lt 2500 ] && echo yes || echo "no (${G88_MS} ms against ${_g88_fast} ms)")"
+  g84_reset
+  echo 0.6 > "$G84_ACT.sleep"
+  G88_D=$(g88_proj p3 true)
+  g88_complete "$G88_D"
+  rm -f "$G84_ACT.sleep"
+  assert_eq "88p: at 0.6 s a post, two posts go out and the third is skipped" "0|2" "$G88_RC|$G88_N"
+  assert_eq "88p: started and finished, never complete started" \
+    '{"step":"after_doing","state":"started","attempt":1} {"step":"after_doing","state":"finished","attempt":1,"duration_ms":"D"} ' \
+    "$(g88_events)"
+  if command -v pwsh > /dev/null 2>&1; then
+    # stride-hook.ps1 against the same slow server: one post, the same bound.
+    g84_reset
+    G88_D=$(g88_proj p4 true)
+    g88_complete "$G88_D" "$SCRIPT_DIR/stride-hook.ps1"
+    _g88_fast=$G88_MS
+    g84_reset
+    echo 1.5 > "$G84_ACT.sleep"
+    G88_D=$(g88_proj p5 true)
+    g88_complete "$G88_D" "$SCRIPT_DIR/stride-hook.ps1"
+    rm -f "$G84_ACT.sleep"
+    assert_eq "88p: stride-hook.ps1 also sends one post to a server answering in 1.5 s" "0|1" "$G88_RC|$G88_N"
+    assert_eq "88p: and takes under 2.5 s longer than with a fast server" "yes" \
+      "$([ $(( G88_MS - _g88_fast )) -lt 2500 ] && echo yes || echo "no (${G88_MS} ms against ${_g88_fast} ms)")"
+  fi
+  assert_eq "88p: curl's time is read as milliseconds" "1503|2000|0|0|7" \
+    "$(g88_unit stride_seconds_to_ms 1.503201)|$(g88_unit stride_seconds_to_ms 2)|$(g88_unit stride_seconds_to_ms '')|$(g88_unit stride_seconds_to_ms x.5)|$(g88_unit stride_seconds_to_ms 0.007)"
+
+  # --- 88q: a section budget used up before a command starts ---
+  # A date stand-in moves the seconds clock on 30 s once the first command
+  # has run, so the second finds the 1-second budget gone without being run.
+  g84_reset
+  G88_SHIM="$G88_DIR/qshim"; mkdir -p "$G88_SHIM"
+  printf '#!/bin/bash
+if [ "$1" = "+%%s" ] && [ -f "%s" ]; then echo $(( $(/bin/date +%%s) + 30 )); else exec /bin/date "$@"; fi
+' \
+    "$G88_SHIM/jumped" > "$G88_SHIM/date"
+  chmod +x "$G88_SHIM/date"
+  rm -f "$G88_SHIM/jumped"
+  G88_D=$(g88_proj q "$(printf 'touch %s
+true # G88NEVERRUN' "$G88_SHIM/jumped")")
+  G88_ENV="PATH=$G88_SHIM:$PATH STRIDE_HOOK_TIMEOUT_OVERRIDE=1"
+  g88_complete "$G88_D"
+  G88_ENV=""
+  assert_eq "88q: the command the budget never reached posts failed with reason_code timed_out" \
+    '2|{"step":"after_doing","state":"started","attempt":1} {"step":"after_doing","state":"failed","attempt":1,"duration_ms":"D","reason_code":"timed_out","failed_command":"true # G88NEVERRUN"} ' \
+    "$G88_RC|$(g88_events)"
+  assert_contains "88q: and the hook's own result says the budget ran out first" "section budget exhausted before this command started" \
+    "$G88_OUT"
+
+  # --- 88h (matrix: no claim id; criterion 7) ---
+  g88_none() { # $1 label, $2 project -> no request and no attempt file
+    assert_eq "88h: $1 sends no outcome" "0|no" \
+      "$(g88_quiet)|$(g88_has "$2/.stride/.hook-attempt.4242.777.after_doing.1")"
+  }
+  for _g88_off in 0 false; do
+    g84_reset; G88_D=$(g88_proj "h-$_g88_off" true); G88_ENV="STRIDE_LIVE_REPORTING=$_g88_off"
+    g88_complete "$G88_D"
+    G88_ENV=""
+    g88_none "STRIDE_LIVE_REPORTING=$_g88_off" "$G88_D"
+  done
+  g84_reset; G88_D=$(g88_proj h-cid true)
+  printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\n" > "$G88_D/.stride-env-cache"
+  g88_complete "$G88_D"
+  g88_none "a cache with no claim id" "$G88_D"
+  g84_reset; G88_D=$(g88_proj h-file true)
+  printf 'live_reporting: off\n\n## after_doing\n\n```bash\ntrue\n```\n' > "$G88_D/.stride.md"
+  g88_complete "$G88_D"
+  g88_none "a live_reporting: off line" "$G88_D"
+  g84_reset; G88_D=$(g88_proj h-other true)
+  g88_complete "$G88_D" "$HOOK_SCRIPT" 999
+  g88_none "a completion of a task the cache does not name" "$G88_D"
+  g84_reset; G88_D=$(g88_proj h-done true)
+  printf '4242:777\n' > "$G88_D/.stride/.heartbeat-completed"
+  g88_complete "$G88_D"
+  g88_none "a claim whose completion is already recorded" "$G88_D"
+
+  # --- 88i: reporting never changes the hook's output or exit code ---
+  # (Both durations are read out: the posts can carry duration_seconds over a
+  # whole second on a loaded machine.)
+  for _g88_c in true "exit 7"; do
+    g84_reset; G88_D=$(g88_proj i-on "$_g88_c")
+    g88_complete "$G88_D"
+    _g88_on="$G88_RC|$(printf '%s' "$G88_OUT" | sed -E 's/"duration_(ms|seconds)": [0-9]+/"duration_\1": D/')"
+    G88_D=$(g88_proj i-off "$_g88_c"); G88_ENV="STRIDE_LIVE_REPORTING=0"
+    g88_complete "$G88_D"
+    G88_ENV=""
+    assert_eq "88i: '$_g88_c': the same exit code and output with reporting on and off" "$_g88_on" \
+      "$G88_RC|$(printf '%s' "$G88_OUT" | sed -E 's/"duration_(ms|seconds)": [0-9]+/"duration_\1": D/')"
+  done
+
+  # --- 88j: a 409 on an outcome gives the stop message on the next tool call ---
+  g84_reset
+  G88_D=$(g88_proj j "$(printf 'true\ntrue')"); g84_409 claim_expired
+  g88_complete "$G88_D"
+  assert_eq "88j: a 409 never fails the hook, and stops every later post" "0|1" "$G88_RC|$G88_N"
+  assert_eq "88j: it leaves the notice and stops the pair" "4242:777 claim_expired|4242:777" \
+    "$(cat "$G88_D/.stride/.heartbeat-notice" 2> /dev/null)|$(cat "$G88_D/.stride/.heartbeat-stopped" 2> /dev/null)"
+  g84_run "$G88_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "88j: the next tool call gets the stop message" "$G84_STOP_JSON" "$G84_OUT"
+  rm -f "$G84_ACT.status" "$G84_ACT.body"
+
+  # --- 88k (criterion 1): before_review reports only while the task is held ---
+  g84_reset
+  G88_D=$(g88_proj k true "$(printf 'true\ntrue')")
+  g88_review "$G88_D" true
+  assert_eq "88k: a needs_review completion's before_review posts started and finished" "0|2" "$G88_RC|$G88_N"
+  assert_eq "88k: in order, attempt 1" \
+    '{"step":"before_review","state":"started","attempt":1} {"step":"before_review","state":"finished","attempt":1,"duration_ms":"D"} ' \
+    "$(g88_events)"
+  g84_reset
+  G88_D=$(g88_proj k2 true "exit 8")
+  g88_review "$G88_D" true
+  assert_eq "88k: a failing before_review posts failed with its command" \
+    '{"step":"before_review","state":"failed","attempt":1,"duration_ms":"D","failed_command":"exit 8"}' "$(g88_ev 2)"
+  g84_reset
+  G88_D=$(g88_proj k3 true true)
+  g88_review "$G88_D" false
+  assert_eq "88k: a no-review completion is Done, so before_review posts nothing" "0|0" "$G88_RC|$(g88_quiet)"
+  g84_reset
+  G88_D=$(g88_proj k4 true "$(printf 'true\ntrue')"); g84_409 claim_released
+  g88_review "$G88_D" true
+  assert_eq "88k: a 409 after a completion stops the pair but leaves no stop notice" "1|4242:777|no" \
+    "$G88_N|$(cat "$G88_D/.stride/.heartbeat-stopped" 2> /dev/null)|$(g88_has "$G88_D/.stride/.heartbeat-notice")"
+  rm -f "$G84_ACT.status" "$G84_ACT.body"
+
+  # --- 88l: before_doing and after_review post no outcome ---
+  g84_reset
+  G88_D=$(g88_proj l true)
+  g88_claim "$G88_D" 777
+  assert_eq "88l: a claim's before_doing posts the claim step only" "claim" \
+    "$(g84_wait 1 > /dev/null; sleep 0.5; jq -r '.body | fromjson | .events[0].step' "$G84_LOG" | tr '\n' ' ' | sed 's/ $//')"
+  g84_reset
+  printf '## after_review\n\n```bash\ntrue\n```\n' > "$G88_D/.stride.md"
+  g88_hook "$G88_D" post "$(jq -nc --arg c "curl -sS -X PATCH $G84_API/api/tasks/4242/mark_reviewed | tee r.json" \
+    --arg r '{"data":{"id":4242,"identifier":"W9001","status":"completed"},"hook":{"name":"after_review","env":{}}}' \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}')"
+  assert_eq "88l: after_review posts nothing" "0" "$(g88_quiet)"
+
+  # --- 88m: the body reaches curl from a file, never its argv ---
+  g84_reset
+  G88_SHIM="$G88_DIR/shim"; mkdir -p "$G88_SHIM"
+  # One line per call, so the activity posts can be told from the hook's other
+  # curl calls (the changed-files upload, which is not this task's).
+  printf '#!/bin/bash\nprintf "%%s " "$@" >> "%s"\necho >> "%s"\nexec "%s" "$@"\n' "$G88_SHIM/argv.log" "$G88_SHIM/argv.log" "$(command -v curl)" > "$G88_SHIM/curl"
+  chmod +x "$G88_SHIM/curl"
+  G88_D=$(g88_proj m "exit 9 # G88ARGVSENTINEL"); G88_ENV="PATH=$G88_SHIM:$PATH"
+  g88_complete "$G88_D"
+  G88_ENV=""
+  assert_eq "88m: the posts went through the curl stand-in" "2|yes" \
+    "$G88_N|$(grep -q '/api/tasks/4242/activity' "$G88_SHIM/argv.log" 2> /dev/null && echo yes || echo no)"
+  assert_eq "88m: an activity post's argv never holds the command, the body or the token" "no|no|no" \
+    "$(grep -q G88ARGVSENTINEL "$G88_SHIM/argv.log" && echo yes || echo no)|$(grep -q '"attempt"' "$G88_SHIM/argv.log" && echo yes || echo no)|$(grep '/activity' "$G88_SHIM/argv.log" | grep -q "$G84_TOKEN" && echo yes || echo no)"
+  assert_eq "88m: the log never holds the command" "no" \
+    "$(grep -q G88ARGVSENTINEL "$G88_D/.stride/heartbeat.log" 2> /dev/null && echo yes || echo no)"
+
+  # --- 88n (matrix: identical requests from both runtimes; criterion 8) ---
+  if command -v pwsh > /dev/null 2>&1; then
+    _g88_cmp='[.method, .path, .ctype, .ua, .auth, (.body | sub("\"duration_ms\":[0-9]+"; "\"duration_ms\":D"))] | join("|")'
+    for _g88_case in "ok|true" "fail|exit 3 # q\"b\\\\ $(printf '\303\251\360\237\230\200')" "long|exit 4 # $(printf 'y\303\251%.0s' $(seq 1 120))"; do
+      g84_reset
+      G88_D=$(g88_proj "n-${_g88_case%%|*}" "${_g88_case#*|}")
+      g88_complete "$G88_D"
+      _g88_sh=$(g88_act | jq -r "$_g88_cmp")
+      _g88_shn=$G88_N
+      g84_reset
+      G88_D=$(g88_proj "n-${_g88_case%%|*}-ps" "${_g88_case#*|}")
+      g88_complete "$G88_D" "$SCRIPT_DIR/stride-hook.ps1"
+      assert_eq "88n: ${_g88_case%%|*}: both post the same number of requests before returning" "$_g88_shn" "$G88_N"
+      assert_eq "88n: ${_g88_case%%|*}: the requests match byte for byte but the duration" "$_g88_sh" "$(g88_act | jq -r "$_g88_cmp")"
+    done
+    g84_reset
+    G88_D=$(g88_proj n-rv true "exit 2")
+    g88_review "$G88_D" true
+    _g88_sh=$(g88_act | jq -r "$_g88_cmp")
+    g84_reset
+    G88_D=$(g88_proj n-rv-ps true "exit 2")
+    g88_review "$G88_D" true "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "88n: a needs_review before_review: the requests match" "$_g88_sh" "$(g88_act | jq -r "$_g88_cmp")"
+  else
+    echo "  SKIP: 88n: pwsh missing -- the cross-script comparison needs it"
+  fi
+
+  # --- 88o (criterion 9): the docs say what is sent ---
+  G88_ROOT="$SCRIPT_DIR/.."
+  assert_eq "88o: porting-live-reporting.md has the hook-outcome section" "1" \
+    "$(grep -cxF '## 24. The hook outcomes' "$G88_ROOT/docs/porting-live-reporting.md")"
+  for _g88_e in '{"step":"after_doing","state":"started","attempt":1}' '"state":"finished","attempt":1,"duration_ms"' \
+      '"failed_command"' '"reason_code":"timed_out"' '.stride/.hook-attempt.' 'Group 88' 'Group 56'; do
+    assert_eq "88o: the porting doc names $_g88_e" "yes" \
+      "$(grep -qF -- "$_g88_e" "$G88_ROOT/docs/porting-live-reporting.md" && echo yes || echo no)"
+  done
+  for _g88_f in "README.md|output never leaves the machine" "SECURITY.md|stdout, stderr or any other output" \
+      "CHANGELOG.md|no output is ever sent"; do
+    assert_eq "88o: ${_g88_f%%|*} says the failed command is sent and the output never is" "yes|yes" \
+      "$(grep -qF 'failed_command' "$G88_ROOT/${_g88_f%%|*}" && echo yes || echo no)|$(grep -qF "${_g88_f#*|}" "$G88_ROOT/${_g88_f%%|*}" && echo yes || echo no)"
+  done
+  for _g88_f in README.md SECURITY.md CHANGELOG.md docs/porting-live-reporting.md; do
+    assert_eq "88o: $_g88_f says the posts of one hook run share one 2-second budget" "yes" \
+      "$(tr '\n' ' ' < "$G88_ROOT/$_g88_f" | grep -qE 'share one 2-second +budget' && echo yes || echo no)"
+  done
+
+  kill "$G88_SRV_PID" 2> /dev/null
+  wait "$G88_SRV_PID" 2> /dev/null
 fi
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip

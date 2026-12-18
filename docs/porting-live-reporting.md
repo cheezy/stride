@@ -4,11 +4,13 @@
 Copilot, Gemini, OpenCode, Pi, and any future runtime).
 **Status of the reference implementation:** the heartbeat is DONE in the Claude
 Code plugin (`stride`), in bash and PowerShell, and so is the session signal
-between tasks (sections 13 to 20). Later live-reporting parts add their own
-sections.
+between tasks (sections 13 to 20) and the step events (sections 21 to 26).
+Later live-reporting parts add their own sections.
 **Source tasks:** W3188 (the heartbeat on every tool call, the claim id, the
 opt-out), W3189 (the 409 stop message, heartbeats between hook commands, this
-guide), W3261 (the session signal between tasks).
+guide), W3261 (the session signal between tasks), W3273 (the claim, complete
+and skipped step events), W3274 (the explorer, planner and reviewer step
+events, and the dispatcher's name).
 **Canon entries:** none yet.
 
 This guide lists what a port must build and every file it must change so that
@@ -73,7 +75,8 @@ Authorization: Bearer <token>
   client so it never appears in a process's argv (`stride` pipes it to curl's
   `-H @-`).
 - The heartbeat path never reads the hook's stdin. The tool input can hold a
-  token.
+  token. The one exception is the Agent-tool path of section 22, which reads
+  only `subagent_type` and `tool_use_id` from it.
 
 ## 4. Where the claim id comes from
 
@@ -392,3 +395,137 @@ Group 53):
 The session signal needs a server with `POST /api/agent_sessions/signal`.
 Against an older server it logs one 404, so a port can ship before or after the
 server.
+
+---
+
+## 21. The step events
+
+While a task is claimed the plugin also reports where the agent is in the
+workflow. Step events go to the same route as the heartbeat (section 3), with
+the same headers, the same body key order and the same claim id; only the
+`events` list differs, and `agent_name` is left out (the heartbeat already
+names the agent). Every event object is compact JSON in a fixed key order:
+`step`, `state`, then `duration_ms`, `reason_code` and `reason` when present.
+
+| Event | Sent by |
+|---|---|
+| `{"step":"claim","state":"finished"}` | the claim hook, after a successful claim |
+| `{"step":"complete","state":"started"}` | the completion hook, just before the completion goes out |
+| `{"step":"explorer","state":"skipped","reason_code":"…","reason":"…"}` | the completion hook, one per `workflow_steps` entry with `dispatched: false` (explorer, planner, implementation or reviewer), after `complete started` in the same request, at most 19 |
+| `{"step":"explorer","state":"started"}` | the Agent-tool hook, before a `stride:task-explorer` dispatch runs |
+| `{"step":"explorer","state":"finished","duration_ms":1234}` | the Agent-tool hook, after that dispatch returns |
+| `{"step":"planner",…}` | the same pair, for a dispatch of the generic `Plan` subagent (the planner of `stride-workflow` Step 3) |
+| `{"step":"reviewer",…}` | the same pair, for a `stride:task-reviewer` dispatch |
+
+`state` is `started`, `finished` or `skipped`. A skipped event carries a
+`reason_code` only when it is one the server accepts and a `reason` cut to 200
+code points; a started event never carries `duration_ms`. Example body:
+
+```
+{"claim_id":777,"events":[{"step":"reviewer","state":"finished","duration_ms":71000}],"client":{"plugin":"stride","version":"1.96.0"}}
+```
+
+## 22. The Agent-tool registration
+
+The explorer, planner and reviewer events need a hook on the runtime's
+subagent dispatch. In `stride`, `hooks/hooks.json` adds an `Agent` matcher to
+`PreToolUse` (`stride-hook.sh agent-step`) and to `PostToolUse`
+(`stride-hook.sh agent-step-post`), each with a 5-second timeout, before the
+`*` entries. Both always exit 0 and print nothing, so they never block, slow
+or change a dispatch.
+
+This is the one live-reporting path that reads the hook's stdin, and it reads
+exactly two values: `tool_input.subagent_type` and the top-level
+`tool_use_id`. **Never read the prompt or the description**: they carry task
+text and can carry a token. Extract the two values inside the JSON parser and
+check them there, `subagent_type` against `^[A-Za-z0-9:_.-]{1,64}$` and
+`tool_use_id` against `^[A-Za-z0-9_-]{1,64}$`; a value that fails is treated as
+absent. Without a JSON parser (bash without `jq`), send nothing. The
+`tool_use_id` is never sent: it only names local files.
+
+| `subagent_type` | Step |
+|---|---|
+| `stride:task-explorer` | `explorer` |
+| `Plan` | `planner` |
+| `stride:task-reviewer` | `reviewer` |
+| anything else, or absent | nothing is sent |
+
+The hook fires for a subagent's own tool calls too, so a dispatch made inside a
+`stride:task-runner` is reported exactly like one made by the main loop. A
+runtime whose subagent dispatch has no hook says so in its README and sends
+only the claim and complete events.
+
+## 23. When each step event is sent
+
+- **claim finished:** after the claim response proves a claim id and the env
+  cache names the same task and claim, in the background. The claim also
+  removes the sent markers and dispatch stamps of every other task and claim.
+- **complete started and the skipped events:** in the foreground, once
+  `after_doing` has passed and just before the completion request, so it
+  arrives while the claim is still held (a task with no review is Done the
+  moment the completion succeeds, and a later post would get 409). A completion
+  URL with no numeric task id sends nothing.
+- **explorer, planner or reviewer started:** on `PreToolUse`, in the
+  background. Before posting, write the current Unix time in milliseconds to
+  `.stride/.agent-step.<task id>.<claim id>.<step>.<tool_use_id>` (temp file
+  and rename).
+- **finished:** on `PostToolUse`, in the background. Take the stamp by renaming
+  it away (so two hooks never both use it), and send `duration_ms` = now minus
+  the stamp, clamped to 0..2147483647. A stamp that is missing, not 1 to 15
+  digits, or a symlink gives a finished event with no `duration_ms`. A failed
+  dispatch never fires `PostToolUse`; its stamp is removed at the next claim.
+- **Once per dispatch:** a sent marker `.stride/.step-sent.<task id>.<claim
+  id>.<name>`, created with exclusive create after every gate and before the
+  post, stops a second send. Its name is `claim`, `complete`, or for a dispatch
+  `<step>-s-<tool_use_id>` and `<step>-f-<tool_use_id>`, so parallel dispatches
+  and a second review round each report once. A dispatch with no
+  `tool_use_id` uses `_` as its key and makes no marker; two such dispatches
+  cannot be told apart, so the last start stamp wins.
+- Every gate of sections 4, 7 and 8 applies first: no claim id, a pair that a
+  409 stopped or a completion recorded, no auth file, a bad URL or token, or an
+  opt-out sends nothing. A failed post is logged as in section 6 and never
+  retried.
+
+## 24. Hook steps are refused with a 422
+
+`before_doing`, `after_doing`, `before_review` and `after_review` are step
+names the server knows but does not accept yet: an event naming one gets 422
+(`is a hook step; hook outcomes are not accepted yet`), and one refused event
+refuses the whole request. So never send a hook step, not even as `skipped`:
+the skipped events are limited to `explorer`, `planner`, `implementation` and
+`reviewer`. A `duration_ms` outside 0..2147483647 or a `reason_code` the server
+does not list is refused the same way, which is why both are checked before
+sending.
+
+## 25. The dispatcher's name
+
+In dispatcher mode the dispatcher passes its own agent name to the runner as
+`dispatcher_agent_name` (`docs/task-runner-contract.md`), and the runner claims
+and completes as `<dispatcher_agent_name> (stride:task-runner)`, for example
+`Claude Opus 5.5 (stride:task-runner)`. The board rolls that name up to the
+dispatcher's row, so a task run in a runner shows on the dispatcher's card
+rather than as a second agent. With no usable name the runner uses its own name
+with the same suffix. The name is display only: it authorizes nothing. A port
+with a runner agent carries the same field and the same rule.
+
+## 26. Files a port changes for steps
+
+| Concern | `stride` file |
+|---|---|
+| The step post, its gates and markers | `hooks/stride-hook.sh` (`stride_step_post`, `stride_step_mark`), `hooks/stride-hook.ps1` (`Invoke-StrideStepPost`, `Send-StrideStepChild`, the `step-send` phase) |
+| Claim finished | `stride_step_post_claim` / `Invoke-StrideStepClaim`, from the claim hook |
+| Complete started and the skipped events | `stride_step_post_complete`, `stride_step_skipped_events` / `Invoke-StrideStepComplete`, from the completion hook |
+| Explorer, planner and reviewer | `stride_agent_step_name`, `stride_agent_step_events`, `stride_agent_step_input`, `stride_agent_step_main` / `Get-StrideAgentStepName`, `New-StrideAgentStepEvent`, `Read-StrideAgentStepInput`, `Invoke-StrideAgentStep`, the `agent-step` and `agent-step-post` phases |
+| The Agent-tool registration | `hooks/hooks.json` |
+| The dispatcher's name | `docs/task-runner-contract.md`, `agents/task-runner.md`, `skills/stride-workflow/optional-dispatcher-mode.md` |
+| Tests | `hooks/test-stride-hook.sh` Groups 86 and 87, `hooks/test-stride-hook.ps1` Group 55 |
+| User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
+
+Tests to add in each runtime, against the same stand-in server: each of the
+three dispatch types sends started and then finished with a `duration_ms`;
+other types, no type and no claim send nothing; a prompt holding a token is
+never sent or stored; parallel dispatches each report once; the hook fires for
+a call made inside a runner; a hanging server never holds the dispatch; and
+both runtimes of one port send the same bytes. The step events need a server
+with the activity route's step support; against an older server they are
+refused or logged like any other failed post, never fatal.

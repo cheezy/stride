@@ -23,6 +23,16 @@
         ]
       },
       {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh agent-step-post",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "*",
         "hooks": [
           {
@@ -51,6 +61,16 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-skill-gate.sh",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh agent-step",
+            "timeout": 5
           }
         ]
       },

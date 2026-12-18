@@ -1330,6 +1330,53 @@ stride_heartbeat_stamp() {
   return 0
 }
 
+# (W3274) Defined up here, above the early step and heartbeat dispatches, so
+# the agent-step path can time a subagent dispatch without parsing the rest.
+# (W1455) Portable millisecond clock. GNU date supports %N (nanoseconds);
+# BSD/macOS date prints a literal trailing 'N', so probe once and fall back
+# to perl Time::HiRes (ships with macOS), then to whole-second granularity
+# times 1000. STRIDE_HOOK_TIME_SOURCE forces the source for tests:
+# ns|perl|seconds.
+STRIDE_TIME_SOURCE_RESOLVED=""
+resolve_time_source() {
+  if [ -z "$STRIDE_TIME_SOURCE_RESOLVED" ]; then
+    case "${STRIDE_HOOK_TIME_SOURCE:-}" in
+      ns|perl|seconds) STRIDE_TIME_SOURCE_RESOLVED="${STRIDE_HOOK_TIME_SOURCE}" ;;
+      *)
+        if [[ "$(date +%s%N 2>/dev/null)" =~ ^[0-9]+$ ]]; then
+          STRIDE_TIME_SOURCE_RESOLVED="ns"
+        elif command -v perl >/dev/null 2>&1 && \
+             [[ "$(perl -MTime::HiRes=time -e 'printf "%d", time()*1000' 2>/dev/null)" =~ ^[0-9]+$ ]]; then
+          STRIDE_TIME_SOURCE_RESOLVED="perl"
+        else
+          STRIDE_TIME_SOURCE_RESOLVED="seconds"
+        fi ;;
+    esac
+  fi
+  printf '%s' "$STRIDE_TIME_SOURCE_RESOLVED"
+}
+
+# Current wall-clock time in integer milliseconds via the resolved source.
+# Callers invoke this through $(now_ms), a subshell — so the cache only
+# helps when the PARENT shell warmed it first (run_stride_section does)
+# and the subshell inherits the resolved value.
+now_ms() {
+  resolve_time_source > /dev/null
+  case "$STRIDE_TIME_SOURCE_RESOLVED" in
+    ns)
+      local _ns
+      _ns=$(date +%s%N)
+      printf '%s' $(( _ns / 1000000 ))
+      ;;
+    perl)
+      perl -MTime::HiRes=time -e 'printf "%d", time()*1000'
+      ;;
+    *)
+      printf '%s' $(( $(date +%s) * 1000 ))
+      ;;
+  esac
+}
+
 # (W3273) The workflow_steps names a skipped step event may carry: the steps the
 # server accepts. after_doing and before_review are workflow_steps names too,
 # but they are hook steps, which the server refuses until hook outcomes are
@@ -1380,8 +1427,10 @@ stride_step_mark() {
 # heartbeat has applies, and the task and claim ids come from the env cache: a
 # task id that does not match it, a pair that a 409 stopped or a completion
 # recorded, a missing auth file or an opt-out sends nothing. Never fails.
+# (W3274) $6, optional, names the sent marker, the step by default; `-` makes
+# none, for a dispatch that has no tool_use_id to tell it apart.
 stride_step_post() {
-  local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}"
+  local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}" _mark="${6:-$2}"
   local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _seen _f _url _tok _body
   [ -f "$STRIDE_MD" ] || return 0
   stride_live_reporting_env_off && return 0
@@ -1406,7 +1455,9 @@ stride_step_post() {
   _url=$(stride_heartbeat_auth_url)
   _tok=$(stride_heartbeat_auth_token)
   [ -n "$_url" ] && [ -n "$_tok" ] || return 0
-  stride_step_mark "$_tid" "$_cid" "$_step" || return 0
+  if [ "$_mark" != "-" ]; then
+    stride_step_mark "$_tid" "$_cid" "$_mark" || return 0
+  fi
   # A step post names no agent (the heartbeat already does): it carries the
   # claim id, the events and the plugin version only.
   _body=$(stride_heartbeat_body "$_cid" "" "$(stride_plugin_version)" "$_events")
@@ -1424,13 +1475,15 @@ stride_step_post() {
 # the background. $1 is the task id and $2 the claim id this claim's own
 # response proved; the env cache must already name the same pair. Sent markers
 # left by any other task:claim pair are removed first, so at most two exist.
+# (W3274) So are the dispatch stamps of any other pair: a subagent that failed
+# never fires PostToolUse, and its stamp would otherwise stay.
 stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
-  for _m in "$_dir"/.step-sent.*; do
+  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.*; do
     [ -e "$_m" ] || [ -L "$_m" ] || continue
     case "$_m" in
-      "$_dir/.step-sent.$1.$2."*) : ;;
+      "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."*) : ;;
       *) rm -f "$_m" 2>/dev/null ;;
     esac
   done
@@ -1451,6 +1504,129 @@ stride_step_post_complete() {
   _skipped=$(stride_step_skipped_events "${2:-}")
   [ -n "$_skipped" ] && _events="$_events,$_skipped"
   stride_step_post "${1:-}" complete "$_events" fg
+}
+
+# --- (W3274) Explorer, planner and reviewer step events ----------------------
+# hooks.json runs `agent-step` before and `agent-step-post` after every Agent
+# tool call. While a task is claimed, a dispatch of stride:task-explorer, of the
+# generic Plan subagent (the planner, stride-workflow Step 3) or of
+# stride:task-reviewer posts {step, state: started} before it runs and
+# {state: finished, duration_ms} after it returns. Any other subagent type, or
+# a dispatch with no claimed task, posts nothing.
+#
+# THIS IS THE ONE STDIN-READING PATH ABOVE THE BASH PATH. The Agent tool input
+# carries the prompt and description, which can hold task text and tokens. jq
+# reads stdin itself and prints only tool_input.subagent_type and the
+# top-level tool_use_id, each checked against a charset inside jq; nothing else
+# ever reaches a shell variable, a file or a request. tool_use_id is only a
+# local file key: it is never sent. Without jq the path posts nothing.
+
+# The step a subagent type reports, or failure (1) for any other type: exact,
+# case-sensitive matches only.
+stride_agent_step_name() {
+  case "${1:-}" in
+    stride:task-explorer) printf 'explorer' ;;
+    Plan) printf 'planner' ;;
+    stride:task-reviewer) printf 'reviewer' ;;
+    *) return 1 ;;
+  esac
+}
+
+# One agent step event: step $1, state $2 (started or finished), and $3, the
+# duration in ms, only when given. Keys in a fixed order; the PowerShell twin
+# writes the same bytes.
+stride_agent_step_events() {
+  local _ev="{\"step\":\"$1\",\"state\":\"$2\""
+  [ -n "${3:-}" ] && _ev="$_ev,\"duration_ms\":$3"
+  printf '%s}' "$_ev"
+}
+
+# Prints `<subagent_type>/<tool_use_id>` from the hook input on stdin, each
+# empty unless it is a string in its charset. Reads stdin with jq only.
+stride_agent_step_input() {
+  [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
+  jq -r '
+    def ok($re): if type == "string" and test($re) then . else "" end;
+    if type == "object" then
+      ((if (.tool_input | type) == "object" then .tool_input.subagent_type else null end)
+        | ok("^[A-Za-z0-9:_.-]{1,64}$"))
+      + "/" + (.tool_use_id | ok("^[A-Za-z0-9_-]{1,64}$"))
+    else empty end' 2>/dev/null | head -n 1
+  return 0
+}
+
+# $1 is pre or post. Every cheap gate runs before stdin is read, so with no
+# claimed task the hook input is never parsed and no stamp is written;
+# stride_step_post then applies all of its own gates again. Never fails.
+stride_agent_step_main() {
+  local _mode="$1" _dir="$PROJECT_DIR/.stride" _out _rest _tid _cid _f _seen
+  local _in _type _key _step _stamp _taken _start="" _now _dur="" _mark
+  [ -f "$STRIDE_MD" ] || return 0
+  stride_live_reporting_env_off && return 0
+  [ -f "$ENV_CACHE" ] || return 0
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
+  case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
+  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
+  for _f in .heartbeat-stopped .heartbeat-completed; do
+    if [ -f "$_dir/$_f" ]; then
+      _seen=""
+      { IFS= read -r _seen < "$_dir/$_f"; } 2>/dev/null || :
+      [ "$_seen" = "$_tid:$_cid" ] && return 0
+    fi
+  done
+  stride_live_reporting_file_off && return 0
+  [ -t 0 ] && return 0
+  _in=$(stride_agent_step_input)
+  case "$_in" in */*) : ;; *) return 0 ;; esac
+  _type=${_in%%/*}
+  _key=${_in#*/}
+  _step=$(stride_agent_step_name "$_type") || return 0
+  [ -n "$_key" ] || _key=_
+  _stamp="$_dir/.agent-step.$_tid.$_cid.$_step.$_key"
+  if [ "$_mode" = "pre" ]; then
+    # The start stamp, written before the post: the finished event's duration
+    # is measured from it. Without a tool_use_id the last start wins and no
+    # sent marker is made, as two such dispatches cannot be told apart.
+    _now=$(now_ms)
+    case "$_now" in '' | *[!0-9]*) : ;; *) stride_heartbeat_stamp "$_stamp" "$_now" || : ;; esac
+    _mark="$_step-s-$_key"
+    [ "$_key" = "_" ] && _mark="-"
+    stride_step_post "$_tid" "$_step" "$(stride_agent_step_events "$_step" started)" bg "$_cid" "$_mark"
+    return 0
+  fi
+  # Take the stamp with a rename, so of two racing posts only one reads it.
+  _taken="$_stamp.taken.$$"
+  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && mv -f "$_stamp" "$_taken" 2>/dev/null; then
+    { IFS= read -r _start < "$_taken"; } 2>/dev/null || _start=""
+    rm -f "$_taken" 2>/dev/null
+  fi
+  _start=${_start%$'\r'}
+  case "$_start" in
+    '' | *[!0-9]*) _start="" ;;
+    *) [ "${#_start}" -le 15 ] || _start="" ;;
+  esac
+  if [ -n "$_start" ]; then
+    _now=$(now_ms)
+    case "$_now" in
+      '' | *[!0-9]*) : ;;
+      *)
+        # The server takes 0..2147483647: a clock step back reads 0.
+        _dur=$(( _now - 10#$_start ))
+        [ "$_dur" -lt 0 ] && _dur=0
+        [ "$_dur" -gt 2147483647 ] && _dur=2147483647
+        ;;
+    esac
+  fi
+  # No start stamp (a lost PreToolUse): finished with no duration, so the
+  # step still shows as done rather than not reached.
+  _mark="$_step-f-$_key"
+  [ "$_key" = "_" ] && _mark="-"
+  stride_step_post "$_tid" "$_step" "$(stride_agent_step_events "$_step" finished "$_dur")" bg "$_cid" "$_mark"
+  return 0
 }
 
 # $1, optional, is the hook section running now. Only run_stride_section passes
@@ -1541,6 +1717,20 @@ if [ "$PHASE" = "heartbeat-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "heartbeat" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_heartbeat_main
+  exit 0
+fi
+# (W3274) hooks.json runs `agent-step` on PreToolUse and `agent-step-post` on
+# PostToolUse of the Agent tool only. Silent, exit 0, the post in the
+# background: it can never block or fail the dispatch it reports. No
+# redirection on the call: bash would keep the caller's stdout open in a saved
+# descriptor, the background post would inherit it, and Claude Code would wait
+# for the post after all. The path writes nothing to stdout or stderr itself.
+if [ "$PHASE" = "agent-step" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_agent_step_main pre
+  exit 0
+fi
+if [ "$PHASE" = "agent-step-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_agent_step_main post
   exit 0
 fi
 
@@ -5632,50 +5822,6 @@ line_continues() {
   return 1
 }
 
-# (W1455) Portable millisecond clock. GNU date supports %N (nanoseconds);
-# BSD/macOS date prints a literal trailing 'N', so probe once and fall back
-# to perl Time::HiRes (ships with macOS), then to whole-second granularity
-# times 1000. STRIDE_HOOK_TIME_SOURCE forces the source for tests:
-# ns|perl|seconds.
-STRIDE_TIME_SOURCE_RESOLVED=""
-resolve_time_source() {
-  if [ -z "$STRIDE_TIME_SOURCE_RESOLVED" ]; then
-    case "${STRIDE_HOOK_TIME_SOURCE:-}" in
-      ns|perl|seconds) STRIDE_TIME_SOURCE_RESOLVED="${STRIDE_HOOK_TIME_SOURCE}" ;;
-      *)
-        if [[ "$(date +%s%N 2>/dev/null)" =~ ^[0-9]+$ ]]; then
-          STRIDE_TIME_SOURCE_RESOLVED="ns"
-        elif command -v perl >/dev/null 2>&1 && \
-             [[ "$(perl -MTime::HiRes=time -e 'printf "%d", time()*1000' 2>/dev/null)" =~ ^[0-9]+$ ]]; then
-          STRIDE_TIME_SOURCE_RESOLVED="perl"
-        else
-          STRIDE_TIME_SOURCE_RESOLVED="seconds"
-        fi ;;
-    esac
-  fi
-  printf '%s' "$STRIDE_TIME_SOURCE_RESOLVED"
-}
-
-# Current wall-clock time in integer milliseconds via the resolved source.
-# Callers invoke this through $(now_ms), a subshell — so the cache only
-# helps when the PARENT shell warmed it first (run_stride_section does)
-# and the subshell inherits the resolved value.
-now_ms() {
-  resolve_time_source > /dev/null
-  case "$STRIDE_TIME_SOURCE_RESOLVED" in
-    ns)
-      local _ns
-      _ns=$(date +%s%N)
-      printf '%s' $(( _ns / 1000000 ))
-      ;;
-    perl)
-      perl -MTime::HiRes=time -e 'printf "%d", time()*1000'
-      ;;
-    *)
-      printf '%s' $(( $(date +%s) * 1000 ))
-      ;;
-  esac
-}
 
 # Probe for a usable timeout utility once and cache the answer.
 # STRIDE_HOOK_TIMEOUT_TOOL forces the choice for tests: timeout|gtimeout|none

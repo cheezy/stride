@@ -37,7 +37,7 @@ if (-not $SkipProjectDir) {
 $SkipStrideDir = Join-Path $SkipProjectDir '.stride'
 $SkipFile = Join-Path $SkipStrideDir '.session-skip'
 $SkipUsage = 'usage: stride-skip-list.sh add <IDENTIFIER> <reason> [+seconds|epoch] | list | exclude | clear'
-$SkipReasons = @('failed', 'review_blocked', 'abandoned', 'hook_blocked', 'not_implementable', 'claim_blocked', 'waiting_external')
+$SkipReasons = @('failed', 'review_blocked', 'abandoned', 'hook_blocked', 'not_implementable', 'claim_blocked', 'waiting_external', 'dirty_tree')
 $SkipMaxRecheck = 86400
 $SkipMaxExclude = 50
 
@@ -116,7 +116,7 @@ function Format-SkipExclude {
 function Get-SkipDefaultRecheck {
     param([string]$Reason)
     if ($Reason -ceq 'waiting_external') { return '+3600' }
-    if ($Reason -ceq 'claim_blocked') { return '+900' }
+    if ($Reason -ceq 'claim_blocked' -or $Reason -ceq 'dirty_tree') { return '+900' }
     return '0'
 }
 

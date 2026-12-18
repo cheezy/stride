@@ -75,6 +75,7 @@ an entry before the release.
    bash hooks/test-stride-continuous.sh
    pwsh -File hooks/test-stride-continuous.ps1
    bash hooks/test-continuous-skip.sh
+   bash hooks/test-dispatch-dirty-tree.sh
    bash hooks/test-stride-stop-gate.sh
    bash scripts/check-skill-budgets.sh
    bash scripts/check-ps1-compat.sh

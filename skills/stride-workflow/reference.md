@@ -81,12 +81,15 @@ STEP 1.5: Dispatcher Mode (Optional, Gated)
     unavailable, so "could not" is distinguishable from "never considered"
   Branch A task (goal / large undecomposed / 25+ hours)? --> Do NOT dispatch; run Steps 2-8 inline
   Step 3 matrix Isolate column says inline (small, 0-1 key_files)? --> Do NOT dispatch; run Steps 2-8 inline
-  Otherwise: dispatch ONE stride:task-runner with the identifier only, read ONE record
+  Otherwise: run the dirty-tree check (hooks/stride-dirty-tree.sh) -- dirty --> skip with
+    dirty_tree, name the paths, never commit or stash them; clean --> dispatch ONE
+    stride:task-runner with the identifier only, read ONE record
     completed --> confirm via the projected read (fields=status,needs_review — degrade-safe:
       an older server ignores the projection and the full body still answers; a disagreement
                   or failed read = abandoned/unparseable_record, report and stop), then loop to Step 1
     completed_needs_review / claim_blocked / review_blocked / failed --> STOP and report
-    hook_blocked --> re-dispatch once (attempt 2), then stop
+    hook_blocked --> re-dispatch once (attempt 2), then stop; at_step "claim" re-checks the
+      tree first, and a dirty tree makes it a dirty_tree skip, never re-dispatched
     nothing / unparseable / budget expired --> write abandoned yourself; never re-dispatch, never clean up
   Steps 2-8 are unchanged -- the runner executes them in its own context
   Every stop (any non-completed disposition) --> clear the activation marker per Step 8
@@ -295,7 +298,8 @@ CLAUDE CODE WORKFLOW:
 │     ├─ Step 3 matrix Isolate = inline (small, 0-1 key_files) → do NOT dispatch; run 2-8 inline
 │     └─ Else → dispatch one runner per task, act only on its record — plus, on completed, the confirmation read:
 │        completed → confirm (fields=status,needs_review, degrade-safe on older servers; disagreement or failed read = abandoned/unparseable_record — report and stop) → loop
-│        hook_blocked → re-dispatch once | anything else → stop and report (continuous mode: skip it and go on)
+│        before each dispatch → dirty-tree check: dirty → dirty_tree skip naming the paths (never commit or stash them)
+│        hook_blocked → re-dispatch once (at_step "claim": dirty-tree check first) | anything else → stop and report (continuous mode: skip it and go on)
 │        completed_needs_review → stop (continuous mode: wait for the review decision)
 │        claim_blocked → stop (continuous mode: lost race → wait)
 │        every stop → clear the activation marker before ending the turn
@@ -366,6 +370,7 @@ CLAUDE CODE WORKFLOW:
       no claimable task → waiting record + stride-wait.sh ready (background) → claim what it prints
       lost claim race → wait again | same identifier fails twice → skip it (claim_blocked, 15 min)
       task-level failure → skip-list add + unclaim + stash + one line → Step 1 (exclude= the list)
+      dirty_tree skip → skip-list add (15 min) + one line naming the paths; no stash, unclaim only a held task
       only a session-wide error (401/403, API unreachable, config) or the user's stop ends it
       needs_review=true → waiting record + stride-wait.sh review <ID> <own timestamp>
       approved → mark_reviewed (or after_review by hand if already Done) + after_goal once

@@ -171,7 +171,7 @@ quote. One unit throughout is what makes the cap checkable.
 | `status` | enum, 7 values below | always | 24 | The only field the dispatcher's loop decision reads. |
 | `claimed` | boolean (or `null` under `abandoned`) | always | — | Did `POST /api/tasks/claim` succeed. A boolean has no bound of its own; its 4-5 serialised bytes fall under the structural budget. |
 | `completion_submitted` | boolean (or `null` under `abandoned`) | always | — | Did the completion PATCH return success. With `claimed`, this tells the dispatcher the world state without a word of prose. |
-| `summary` | string or `null` | by status | 800 | **One paragraph.** SHOULD be the same text submitted as `completion_summary`; where they differ the persisted server field is authoritative. Not a second narrative. |
+| `summary` | string or `null` | by status | 800 | **One paragraph.** SHOULD be the same text submitted as `completion_summary`; where they differ the persisted server field is authoritative. Not a second narrative. **On every status that carries a `summary`, it includes one `UNCOMMITTED:` clause when the runner leaves files uncommitted — and where `summary` is optional (`hook_blocked`, `review_blocked`, `failed`), leaving files uncommitted makes it required, so the clause always has a place** — the repo-relative paths `hooks/stride-dirty-tree.sh` printed, paths only, never contents — so the dispatcher can name them when its own dirty-tree check stops a later dispatch. That check does not run before re-dispatching a `hook_blocked` at a step other than `claim`, whose runner resumes from those same files, and the clause says *why* the dispatch after it will stop. A `claim_blocked` record stays `null`: that runner touched nothing, and the dispatcher checked the tree before dispatching it. |
 | `files_changed` | string or `null` | by status | 900 | **Comma-separated string, not an array** — deliberately the same shape as `actual_files_changed`, so it cannot be re-typed into a payload as an array. Repo-relative paths. Over 15 entries: first 15, then ` … +N more`. |
 | `review` | object or `null` | by status | 300 | `{ ran, dispatched, status: "approved" \| "changes_requested" \| null, issue_counts: { critical, important, minor } \| null, skip_reason: <the five-value enum from stride-completing-tasks> \| null }`. Counts and verdict only — never the report. **`ran` and `dispatched` are not the same claim:** `ran` says a review happened at all, `dispatched` says an independent reviewer subagent performed it. `ran: true, dispatched: false` is a self-reported review, and `skip_reason` then carries the enum value explaining it; `ran: false` means no review happened and every other key is `null`. |
 | `follow_ups` | array of objects | always (may be `[]`) | 3 × 200 (604 with the array wrapper) | Each `{ kind: "defect" \| "work", title }`. Titles the dispatcher may file. Never filed records, never bodies. The cap of three is deliberate: a runner emitting more than three follow-ups is describing its work rather than flagging it. |
@@ -547,7 +547,9 @@ order, marking each cut: `summary` → `follow_ups` (dropped from the end) →
 clauses — the Step 5.5 checks left for a human, which the dispatcher repeats to
 the user — and cuts the rest of the summary first; if those clauses alone still
 overflow, they shrink to their keys (`HANDED BACK: r1, r3 — see
-completion_notes`), never to nothing.
+completion_notes`), never to nothing. An `UNCOMMITTED:` clause survives the same
+way: its paths are cut first, down to a count (`UNCOMMITTED: 12 files`), never to
+nothing.
 
 **`status`, `claimed`, `completion_submitted`, `failure` and `record_bytes` are
 never truncated.** They are the fields the dispatcher acts on, and a record that
@@ -722,7 +724,7 @@ mistake this for a partial run that could be resumed.
   "status": "hook_blocked",
   "claimed": true,
   "completion_submitted": false,
-  "summary": "Implementation complete; the after_doing gate failed on the formatter and the fix was not converging inside this attempt.",
+  "summary": "Implementation complete; the after_doing gate failed on the formatter and the fix was not converging inside this attempt. UNCOMMITTED: lib/kanban/tasks.ex, test/kanban/tasks_test.exs.",
   "files_changed": "lib/kanban/tasks.ex, test/kanban/tasks_test.exs",
   "review": { "ran": true, "dispatched": true, "status": "changes_requested", "issue_counts": { "critical": 0, "important": 2, "minor": 1 }, "skip_reason": null },
   "follow_ups": [],
@@ -737,7 +739,7 @@ mistake this for a partial run that could be resumed.
     "nested_tokens": 151002,
     "phase_ms": { "explorer": 38000, "planner": 44000, "implementation": 720000, "reviewer": 66000, "after_doing": 41200, "before_review": 0 }
   },
-  "record_bytes": 797
+  "record_bytes": 859
 }
 ```
 

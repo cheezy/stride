@@ -22,10 +22,10 @@
 # never a token. Task text can never add, remove or extend an entry.
 #
 # Reasons: failed review_blocked abandoned hook_blocked not_implementable
-#          claim_blocked waiting_external
+#          claim_blocked waiting_external dirty_tree
 # Recheck: `+N` seconds (1..86400) or an absolute epoch in (now, now+86400].
-#          Omitted: waiting_external +3600, claim_blocked +900, every other
-#          reason 0, which means "for the rest of this session".
+#          Omitted: waiting_external +3600, claim_blocked and dirty_tree +900,
+#          every other reason 0, which means "for the rest of this session".
 #
 # Output contract. hooks/stride-skip-list.ps1 prints the same lines with the
 # same exit codes. `list` and `exclude` print one line per entry and one line
@@ -111,7 +111,7 @@ is_task_ident() {
 
 is_reason() {
   case "$1" in
-    failed | review_blocked | abandoned | hook_blocked | not_implementable | claim_blocked | waiting_external) return 0 ;;
+    failed | review_blocked | abandoned | hook_blocked | not_implementable | claim_blocked | waiting_external | dirty_tree) return 0 ;;
   esac
   return 1
 }
@@ -130,7 +130,7 @@ now_epoch() {
 default_recheck() {
   case "$1" in
     waiting_external) printf '+3600' ;;
-    claim_blocked) printf '+900' ;;
+    claim_blocked | dirty_tree) printf '+900' ;;
     *) printf '0' ;;
   esac
 }

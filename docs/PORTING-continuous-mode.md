@@ -39,13 +39,18 @@ the loop cannot finish. A port carries:
 - **One file, `.stride/.session-skip`,** one line per entry with five
   tab-separated fields: session id, identifier, reason, recheck epoch (or `0`),
   added epoch. Identifiers match the server's `exclude` rule,
-  `^[A-Za-z]{1,10}[0-9]{1,10}$`; reasons come from a fixed set of seven; an
+  `^[A-Za-z]{1,10}[0-9]{1,10}$`; reasons come from a fixed set of eight (the
+  eighth, `dirty_tree`, is a dispatcher-mode reason, W3325); an
   entry counts only for the session that wrote it, and Step 0 clears the file.
 - **The dispositions.** `failed`, `review_blocked`, `abandoned`, a second
   `hook_blocked` and `not_implementable` each add an entry, release the claim
   (never for `abandoned`), stash any half-done edits, report one line and go on.
   A task waiting on something outside the board gets a recheck time and is
-  offered again after it. Only a session-wide error or the user's stop ends the
+  offered again after it. A `dirty_tree` skip (dispatcher mode's dirty-tree
+  check before a dispatch failed) adds an entry with a 15-minute recheck,
+  releases only a claim a runner still holds, names the paths, and **never
+  stashes** — those files may be the user's — so the port's helper must print
+  paths only, never contents. Only a session-wide error or the user's stop ends the
   loop, and with the mode off nothing changes.
 - **`exclude=` on discovery and on every ready-wait poll,** validated before it
   reaches the URL, dropped on a 422, and backed by a client-side check because

@@ -437,8 +437,9 @@ or change a dispatch.
 This is the one live-reporting path that reads the hook's stdin, and it reads
 exactly two values: `tool_input.subagent_type` and the top-level
 `tool_use_id`. **Never read the prompt or the description**: they carry task
-text and can carry a token. Extract the two values inside the JSON parser and
-check them there, `subagent_type` against `^[A-Za-z0-9:_.-]{1,64}$` and
+text and can carry a token. Extract only the two values with the JSON parser
+(bash does it inside `jq`; PowerShell parses the raw input it holds in memory,
+then drops it) and check each before any other use, `subagent_type` against `^[A-Za-z0-9:_.-]{1,64}$` and
 `tool_use_id` against `^[A-Za-z0-9_-]{1,64}$`; a value that fails is treated as
 absent. Without a JSON parser (bash without `jq`), send nothing. The
 `tool_use_id` is never sent: it only names local files.
@@ -518,7 +519,7 @@ with a runner agent carries the same field and the same rule.
 | Explorer, planner and reviewer | `stride_agent_step_name`, `stride_agent_step_events`, `stride_agent_step_input`, `stride_agent_step_main` / `Get-StrideAgentStepName`, `New-StrideAgentStepEvent`, `Read-StrideAgentStepInput`, `Invoke-StrideAgentStep`, the `agent-step` and `agent-step-post` phases |
 | The Agent-tool registration | `hooks/hooks.json` |
 | The dispatcher's name | `docs/task-runner-contract.md`, `agents/task-runner.md`, `skills/stride-workflow/optional-dispatcher-mode.md` |
-| Tests | `hooks/test-stride-hook.sh` Groups 86 and 87, `hooks/test-stride-hook.ps1` Group 55 |
+| Tests | `hooks/test-stride-hook.sh` Groups 86 and 87, `hooks/test-stride-hook.ps1` Groups 54 and 55 |
 | User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
 
 Tests to add in each runtime, against the same stand-in server: each of the

@@ -91,11 +91,14 @@ a `skipped` event per undispatched subagent) just before the completion, and
 `explorer`, `planner` and `reviewer` started and finished around each dispatch
 of `stride:task-explorer`, the `Plan` subagent and `stride:task-reviewer`. The
 last three come from the `Agent` entries (`agent-step` and `agent-step-post`),
-the only live-reporting path that reads the tool input on stdin. It reads
-exactly two values, `tool_input.subagent_type` and `tool_use_id`, extracted and
-checked against a fixed charset inside `jq` (or the PowerShell JSON parser);
-the dispatch prompt and description are never read into a variable, a file or
-a request, so task text or a token in them cannot leave the machine. The
+the only live-reporting path that reads the tool input on stdin. It extracts
+exactly two values, `tool_input.subagent_type` and `tool_use_id`, and checks
+each against a fixed charset. In bash, `jq` reads stdin and does both, so the
+dispatch prompt and description never reach a shell variable. The PowerShell
+hook holds the raw input in memory only until it is parsed, then extracts the
+two values and checks them after parsing; it drops the raw text at once. In
+neither runtime are the prompt and description extracted into a value, written
+to a file or sent, so task text or a token in them cannot leave the machine. The
 `tool_use_id` only names local files under `.stride/` (a start-time stamp and a
 sent marker) and is never sent; any other subagent type, or no claimed task,
 sends nothing. Both entries always exit 0 and print nothing, so they never

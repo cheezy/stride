@@ -249,8 +249,8 @@ would 422 is refused before after_doing (D484).
 `$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json` and passes it through to
 stdout; outside the orchestrator, `mkdir -p "$CLAUDE_PROJECT_DIR/.stride"` first.
 The capture is a best-effort fast path, not required for correctness: on a shell
-without `tee`, use `--output "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"`
-(the response goes to the file only, not stdout) — or skip capture entirely.
+without `tee`, skip capture entirely. Never `--output` instead: the guard refuses
+it on every Stride API curl (D504).
 Do **not** treat the grace-window worker as the push mechanism — it only flips
 the goal to Done; the `## after_goal` section is what performs any push. Why,
 and the D119 fallback: the `stride-workflow` skill's `hook-execution.md`

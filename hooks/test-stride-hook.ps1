@@ -11334,6 +11334,13 @@ Assert-Exit "33: the documented token-extraction preamble does not block the cur
 $r = Invoke-G33 'curl -sS $U/api/tasks/next | tee r.json && cat r.json | jq -r .data'
 Assert-Exit "33: teeing then reading the FILE with jq is allowed" 0 $r.ExitCode
 
+# --- The documented confirmation read (D504) ---
+$r = Invoke-G33 'curl -sS -w %{stderr}%{http_code} $U/api/tasks/D1?fields=status,needs_review | tee .stride/.confirm.json && jq -r .data .stride/.confirm.json'
+Assert-Exit "33: a tee'd confirmation GET is allowed" 0 $r.ExitCode
+
+$r = Invoke-G33 'curl -sS $U/api/tasks/D1?fields=status,needs_review -o .stride/.confirm.json'
+Assert-Exit "33: a confirmation GET saved with -o is refused" 2 $r.ExitCode
+
 # --- Spellings of the output flag a word-only match missed ---
 $r = Invoke-G33 'curl -sS -oout.json $U/api/tasks/1/complete'
 Assert-Exit "33: an attached -oVALUE is refused" 2 $r.ExitCode
@@ -13493,6 +13500,13 @@ if ((Test-Path -LiteralPath $g44Wf) -and (Test-Path -LiteralPath $g44Odm) -and (
     Assert-Contains "44j: sibling explains default + opt-out" '### When the mode is on' $g44Text.ODM
     Assert-Eq "44k: reference has no stale No opt-in" 'False' ([string]$g44Text.REF.Contains('No opt-in'))
     Assert-Contains "44l: reference flowchart carries the opt-out" 'Opt-out (STRIDE_DISPATCHER_MODE=0 / user says run inline)? --> Skip' $g44Text.REF
+    # D504: the size gate's projection and 422 fallback, and no -o/--output on a Stride read.
+    Assert-Contains "44m: size gate reads the projection, full GET on a 422" '`GET /api/tasks/:id?fields=complexity,key_files` (on a 422, the full task)' $g44Text.WF
+    Assert-Contains "44n: sibling's 422 fallback to the full GET" 'A `422` is a server from before D503, where `key_files` is not yet projectable, so read the full `GET /api/tasks/<IDENTIFIER>` instead.' $g44Text.ODM
+    Assert-Contains "44o: a failed size-gate read is never routed" 'is a read that failed, not a sparse task' $g44Text.ODM
+    $g44Docs = @(Get-ChildItem -LiteralPath (Join-Path $ScriptDir '../skills') -Recurse -Filter '*.md' -File) + @(Get-Item -LiteralPath (Join-Path $ScriptDir '../README.md'))
+    $g44OHits = @($g44Docs | Select-String -CaseSensitive -Pattern '(^|[\s`])(-o|--output)\s+"?(<PROJECT_ROOT>|\$CLAUDE_PROJECT_DIR|\$STRIDE_DIR)').Count
+    Assert-Eq "44p: no skill doc or README saves a Stride read with -o/--output" '0' ([string]$g44OHits)
 } else {
     Write-Host "  SKIP: Group 44 contract files not found"
 }

@@ -11753,6 +11753,13 @@ assert_exit "32: the documented token-extraction preamble does not block the cur
 g32_run 'curl -sS $U/api/tasks/next | tee r.json && cat r.json | jq -r .data'
 assert_exit "32: teeing then reading the FILE with jq is allowed" 0 "$G32_RC"
 
+# --- The documented confirmation read (D504) ---
+g32_run 'curl -sS -w %{stderr}%{http_code} $U/api/tasks/D1?fields=status,needs_review | tee .stride/.confirm.json && jq -r .data .stride/.confirm.json'
+assert_exit "32: a tee'd confirmation GET is allowed" 0 "$G32_RC"
+
+g32_run 'curl -sS $U/api/tasks/D1?fields=status,needs_review -o .stride/.confirm.json'
+assert_exit "32: a confirmation GET saved with -o is refused" 2 "$G32_RC"
+
 # --- Spellings of the output flag that a word-only match missed ---
 g32_run 'curl -sS -oout.json $U/api/tasks/1/complete'
 assert_exit "32: an attached -oVALUE is refused" 2 "$G32_RC"
@@ -16203,6 +16210,18 @@ if [ -f "$G50_WF" ] && [ -f "$G50_ODM" ] && [ -f "$G50_REF" ]; then
   assert_eq "50k: reference has no stale No opt-in" "0" "$(grep -cF 'No opt-in' "$G50_REF" | tr -d ' ')"
   assert_contains "50l: reference flowchart carries the opt-out" \
     'Opt-out (STRIDE_DISPATCHER_MODE=0 / user says run inline)? --> Skip' "$(cat "$G50_REF")"
+  # D504: the size gate reads a projection and falls back to the full GET on a
+  # 422 (a server from before D503), and no skill doc saves a Stride read with
+  # -o/--output, which the curl guard's Rule 1 refuses.
+  assert_contains "50m: size gate reads the projection, full GET on a 422" \
+    '`GET /api/tasks/:id?fields=complexity,key_files` (on a 422, the full task)' "$(cat "$G50_WF")"
+  assert_contains "50n: sibling's 422 fallback to the full GET" \
+    'A `422` is a server from before D503, where `key_files` is not yet projectable, so read the full `GET /api/tasks/<IDENTIFIER>` instead.' "$(cat "$G50_ODM")"
+  assert_contains "50o: a failed size-gate read is never routed" \
+    'is a read that failed, not a sparse task' "$(cat "$G50_ODM")"
+  assert_eq "50p: no skill doc or README saves a Stride read with -o/--output" "0" \
+    "$(grep -rhE -- '(^|[[:space:]`])(-o|--output)[[:space:]]+"?(<PROJECT_ROOT>|\$CLAUDE_PROJECT_DIR|\$STRIDE_DIR)' \
+      "$SCRIPT_DIR/../skills" "$SCRIPT_DIR/../README.md" | grep -c . | tr -d ' ')"
 else
   echo "  SKIP: Group 50 contract files not found"
 fi

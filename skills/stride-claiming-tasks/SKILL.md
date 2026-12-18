@@ -431,12 +431,10 @@ curl -X POST "$STRIDE_API_URL/api/tasks/claim" \
   | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"
 ```
 
-The capture is best-effort — on a shell without `tee`, use
-`--output "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"` (the response
-goes to the file only, not stdout, so `cat` the file if you need to read the
-claim response for the task details), or skip capture entirely (the claim path
-still falls back to parsing the stdout, and after_goal detection on later
-completions is guaranteed by the D119 fresh call regardless).
+The capture is best-effort — on a shell without `tee`, skip capture entirely
+(the claim path still falls back to parsing the stdout, and after_goal detection
+on later completions is guaranteed by the D119 fresh call regardless). Never
+`--output` instead: the curl guard refuses it on every Stride API curl (D504).
 
 ## Red Flags - STOP
 

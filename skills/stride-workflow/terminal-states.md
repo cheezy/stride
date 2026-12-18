@@ -22,7 +22,7 @@ loud when a stop fits none of them.
 
 | # | State | Representation the gate reads | How it is established |
 |---|---|---|---|
-| 1 | No claimable task remains | `GET /api/tasks/next` answers **404**, or `200` with no `.data.identifier` | Derived. An empty Ready column answers 404, not a 200 with empty data |
+| 1 | No claimable task remains | `GET /api/tasks/next` answers **404**, or `200` with no `.data.identifier`, or (W3324) `200` naming a task on this session's skip list | Derived. An empty Ready column answers 404, not a 200 with empty data. The Stop gate sends the skip list as `exclude=`, so a skipped task is never named claimable |
 | 2 | The completed task needs human review | `.stride/.loop-state.json` parses and its `needs_review` is the literal boolean `true` | Derived from the completion the loop-state file records. A file that does not parse, or whose `needs_review` is not a boolean, records no completion and is undetermined rather than state 2 |
 | 3 | The user explicitly halted the loop | `.stride/.terminal-state.json` with `kind: "halt"` | Recorded by the agent, never inferred |
 | 4 | An unrecoverable error occurred | `.stride/.terminal-state.json` with `kind: "error"` | Recorded by the agent, with machine-produced evidence |
@@ -244,6 +244,12 @@ the loop cannot finish). A skip writes no record here, keeps the activation
 marker, and is never one of the five states. When every Ready task is on the
 skip list, discovery finds nothing claimable, and the loop is waiting: state 5,
 `mode: "ready"`, exactly as for an empty Ready column.
+
+The Stop gate agrees (W3324). After a completion it sends the same live
+entries as `exclude=` and never names a skipped task claimable, and it does
+not block an unfollowed completion while a stride subagent is still running,
+a dispatcher's `stride:task-runner` included: that stop is the agent waiting
+for its own work, under the same 30-minute window as a held claim's.
 
 What still ends a continuous-mode session is the session-wide kind of failure,
 the one that would fail every task and not only the current one:

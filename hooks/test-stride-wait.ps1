@@ -464,6 +464,28 @@ try {
         -Before $skip -Env @{ STRIDE_WAIT_WINDOW_S = '5' } -Responses '422 {"error":"bad"}', '200 {"data":{"identifier":"W42"}}'
     foreach ($k in $r.Keys) { Assert-Eq "$c`: only the first request carries exclude= ($k)" 1 ([regex]::Matches($r[$k].Log, 'exclude=')).Count }
 
+    # (W3324) The two behaviour-matrix rows under their own names, both halves.
+    $c = 'ready mode sends exclude from the skip list'
+    $one = {
+        param($proj)
+        [IO.File]::WriteAllText((Join-Path $proj '.stride/.session-skip'), "unknown`tW21`tfailed`t0`t$now`n")
+    }
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 -Before $one `
+        -Responses '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) { Assert-True "$c`: exclude= names the skipped task ($k)" ($r[$k].Log -match 'exclude=W21(\s|$)') }
+    $c = 'ready mode sends no exclude when the skip list is empty'
+    $empty = { param($proj) [IO.File]::WriteAllText((Join-Path $proj '.stride/.session-skip'), '') }
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 -Before $empty `
+        -Responses '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) { Assert-True "$c`: an empty file sends no exclude= ($k)" ($r[$k].Log -notmatch 'exclude=') }
+    $dead = {
+        param($proj)
+        [IO.File]::WriteAllText((Join-Path $proj '.stride/.session-skip'), "sess-Z`tW21`tfailed`t0`t$now`nnot a skip line`n")
+    }
+    $r = Test-Case -Label "$c (no live entry)" -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 -Before $dead `
+        -Responses '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) { Assert-True "$c`: no live entry sends no exclude= ($k)" ($r[$k].Log -notmatch 'exclude=') }
+
     $c = 'config and usage errors'
     $null = Test-Case -Label "$c (missing auth file)" -WaitArgs 'ready' -ExpectOut 'config missing' -ExpectCode 4 -ExpectCalls 0 `
         -AuthText '-' -Responses '200 {}'

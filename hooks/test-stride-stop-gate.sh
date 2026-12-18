@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # test-stride-stop-gate.sh — tests for terminal state 5 of stride-stop-gate
-# (W3002): the stop is permitted while continuous mode is waiting for work.
+# (W3002): the stop is permitted while continuous mode is waiting for work;
+# and (W3324) the unfollowed-completion branch defers to a running stride
+# subagent, a task runner above all, and never names a skipped task claimable.
 #
 # The older stop-gate behaviour is covered by Groups 34 and 35 of
 # test-stride-hook.sh (and 35 and 36 of test-stride-hook.ps1). This suite
-# covers only the waiting record, .stride/.continuous-waiting, and how it meets
-# the session-scoped mode file and today's rules.
+# covers the waiting record, .stride/.continuous-waiting, and how it meets
+# the session-scoped mode file and today's rules, and the W3324 behaviour on
+# both halves: the running-subagent check and the session skip list.
 #
 # Every case runs against stride-stop-gate.sh, and — when pwsh is installed —
 # against stride-stop-gate.ps1 as well, asserting the same verdict from both.
@@ -55,16 +58,38 @@ trap cleanup EXIT
 # --- Local API stub ---
 # /api/tasks/next answers with a claimable task (W9001), so a completion with
 # no waiting permit BLOCKS. /api/tasks/W9000 answers with a live claim, so a
-# held claim BLOCKS. Every request is appended to requests.log.
+# held claim BLOCKS. Every request is appended to requests.log, query included.
+# (W3324) next_mode says how /next treats exclude=: `ignore` (an older server,
+# the default), `honour` (404 when exclude names W9001), or `reject` (422
+# whenever exclude= is sent).
 REQ_LOG="$TMP_ROOT/requests.log"
+NEXT_MODE_FILE="$TMP_ROOT/next_mode"
+printf 'ignore' > "$NEXT_MODE_FILE"
 cat > "$TMP_ROOT/server.py" << 'PY'
-import http.server, json, sys
-log_path, port_path = sys.argv[1], sys.argv[2]
+import http.server, json, sys, urllib.parse
+log_path, port_path, mode_path = sys.argv[1], sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
     def do_GET(self):
         with open(log_path, "a") as f:
             f.write(self.path + "\n")
         if self.path.startswith("/api/tasks/next"):
+            try:
+                mode = open(mode_path).read().strip()
+            except OSError:
+                mode = "ignore"
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            excl = q["exclude"][0].split(",") if "exclude" in q else None
+            if excl is not None and mode == "reject":
+                return self.reply(422, {"error": "bad exclude"})
+            if excl is not None and mode == "honour" and "W9001" in excl:
+                return self.reply(404, {"error": "no task"})
             body = {"data": {"identifier": "W9001", "needs_review": False}}
         elif self.path.startswith("/api/tasks/W9000"):
             body = {"data": {"identifier": "W9000", "status": "in_progress",
@@ -85,7 +110,7 @@ with open(port_path, "w") as f:
     f.write(str(srv.server_address[1]))
 srv.serve_forever()
 PY
-python3 -I "$TMP_ROOT/server.py" "$REQ_LOG" "$TMP_ROOT/port" &
+python3 -I "$TMP_ROOT/server.py" "$REQ_LOG" "$TMP_ROOT/port" "$NEXT_MODE_FILE" &
 SERVER_PID=$!
 for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   [ -s "$TMP_ROOT/port" ] && break
@@ -104,6 +129,22 @@ new_project() {
   # A FAKE token — never the real file.
   printf '# auth\n- **API URL:** `%s`\n- **API Token:** `stride_test_fake_token`\n' \
     "$API_URL" > "$PROJ/.stride_auth.md"
+  printf 'ignore' > "$NEXT_MODE_FILE"
+}
+next_mode() { printf '%s' "$1" > "$NEXT_MODE_FILE"; }
+# (W3324) One background_tasks entry, as Claude Code's Stop input carries it.
+bt() {          # <agent_type> <status> <id>
+  jq -nc --arg a "$1" --arg s "$2" --arg i "$3" \
+    '{id:$i, type:"subagent", status:$s, description:"BT-DESCRIPTION-TEXT", agent_type:$a}'
+}
+# (W3324) A skip-list entry for this session. The harness unsets
+# CLAUDE_SESSION_ID, so the helper's session id is the `unknown` sentinel.
+skip_entry() {  # <IDENTIFIER> <reason> <recheck-epoch or 0>
+  printf 'unknown\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$NOW" >> "$PROJ/.stride/.session-skip"
+}
+pending_seed() { # <identifier> <agents> <seconds-ago>
+  printf '{"identifier":"%s","agents":"%s","since_epoch":%s}\n' "$1" "$2" "$((NOW - $3))" \
+    > "$PROJ/.stride/.stop-pending-since.json"
 }
 mode_file() {   # <session-id>
   printf '{"session_id":"%s","started_at":"2026-12-02T00:00:00Z","source":"command"}\n' "$1" \
@@ -132,6 +173,8 @@ verdict() {
     esac
   elif [ "$3" = "0" ]; then
     case "$2" in
+      *'stride subagent is still running'*) printf 'subagent-permit' ;;
+      *'sanctioned terminal state 1 '*) printf 'state1' ;;
       *'sanctioned terminal state 5 '*) printf 'state5' ;;
       *'this stop is unsanctioned'*) printf 'unsanctioned' ;;
       *'sanctioned terminal state'*) printf 'other-state' ;;
@@ -142,28 +185,38 @@ verdict() {
   fi
 }
 
-# run_gate <label> <expected-verdict> [payload-session-id] — runs both halves.
-# Sets SH_OUT/SH_ERR for extra assertions on the bash half.
+# run_gate <label> <expected-verdict> [payload-session-id] [extra-members] —
+# runs both halves. [extra-members] is JSON object members added to the Stop
+# payload, e.g. a background_tasks list. Sets SH_OUT/SH_ERR/SH_REQ for the bash
+# half and PS_OUT/PS_ERR/PS_REQ for the pwsh half (empty without pwsh); *_REQ
+# is the request paths, query included, that half sent.
 run_gate() {
-  local label="$1" expected="$2" psid="${3:-$SID}" payload rc v
-  payload=$(printf '{"session_id":"%s","hook_event_name":"Stop"}' "$psid")
+  local label="$1" expected="$2" psid="${3:-$SID}" extra="${4:-}" payload rc v n
+  payload=$(printf '{"session_id":"%s","hook_event_name":"Stop"%s}' "$psid" "${extra:+,$extra}")
   : > "$REQ_LOG"
   SH_OUT=$(printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$PROJ" bash "$GATE_SH" 2> "$TMP_ROOT/sh.err")
   rc=$?
   SH_ERR=$(cat "$TMP_ROOT/sh.err")
+  SH_REQ=$(cat "$REQ_LOG")
+  n=$(wc -l < "$REQ_LOG" | tr -d ' ')
+  PS_OUT=''; PS_ERR=''; PS_REQ=''
   v=$(verdict "$SH_OUT" "$SH_ERR" "$rc")
   assert_eq "$label [bash]" "$expected" "$v"
   if [ "$HAVE_PWSH" = "yes" ]; then
     # The block counter is per project; reset it so the second half sees the
     # same first refusal the bash half did.
     rm -f "$PROJ/.stride/.stop-gate-blocks"
-    local ps_out ps_err ps_rc
-    ps_out=$(printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$PROJ" pwsh -NoProfile -File "$GATE_PS1" 2> "$TMP_ROOT/ps.err")
+    local ps_rc
+    PS_OUT=$(printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$PROJ" pwsh -NoProfile -File "$GATE_PS1" 2> "$TMP_ROOT/ps.err")
     ps_rc=$?
-    ps_err=$(cat "$TMP_ROOT/ps.err")
-    assert_eq "$label [pwsh gives the same verdict]" "$v" "$(verdict "$ps_out" "$ps_err" "$ps_rc")"
+    PS_ERR=$(cat "$TMP_ROOT/ps.err")
+    PS_REQ=$(tail -n +"$((n + 1))" "$REQ_LOG")
+    assert_eq "$label [pwsh gives the same verdict]" "$v" "$(verdict "$PS_OUT" "$PS_ERR" "$ps_rc")"
   fi
 }
+# Pass when <text> does (has) or does not (lacks) contain <needle>.
+has()   { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1 (no '$2' in '$3')" ;; esac; }
+lacks() { case "$3" in *"$2"*) fail "$1 (found '$2' in '$3')" ;; *) pass "$1" ;; esac; }
 
 echo "== Terminal state 5: continuous mode is waiting =="
 
@@ -244,6 +297,136 @@ if [ -f "$PROJ/.stride/.continuous-mode" ] && [ -f "$PROJ/.stride/.continuous-wa
   pass "the gate leaves another session's files in place"
 else
   fail "the gate leaves another session's files in place"
+fi
+
+echo
+echo "== W3324: a running task runner and the session skip list =="
+
+RUNNER="\"background_tasks\":[$(bt stride:task-runner running r1)]"
+
+# A. Boundary: with no runner and no skip list, today's behaviour exactly.
+L="unfollowed completion still blocks with no runner and no skip"
+new_project; completed
+run_gate "$L" block-claimable
+lacks "$L: sends no exclude=" "exclude=" "$SH_REQ$PS_REQ"
+[ -e "$PROJ/.stride/.stop-pending-since.json" ] \
+  && fail "$L: writes no wait record" || pass "$L: writes no wait record"
+new_project; completed
+run_gate "$L: an empty background_tasks list" block-claimable "$SID" '"background_tasks":[]'
+
+# B. Concurrency: a running stride:task-runner defers the block, with no API call.
+L="unfollowed completion does not block while a task runner is running"
+new_project; completed
+run_gate "$L" subagent-permit "$SID" "$RUNNER"
+assert_eq "$L: makes no API call" "" "$SH_REQ$PS_REQ"
+has "$L: names the runner" "stride:task-runner (r1)" "$SH_ERR"
+has "$L: names the completed task" "W8999 completed with no claim after it" "$SH_ERR"
+lacks "$L: pushes no claim" "Claim it" "$SH_OUT$SH_ERR$PS_OUT$PS_ERR"
+[ -e "$PROJ/.stride/.stop-gate-blocks" ] \
+  && fail "$L: spends no re-block budget" || pass "$L: spends no re-block budget"
+assert_eq "$L: records the wait for the completed task" "W8999 r1" \
+  "$(jq -r '"\(.identifier) \(.agents)"' "$PROJ/.stride/.stop-pending-since.json" 2>/dev/null)"
+# Controls: each still blocks.
+new_project; completed
+run_gate "$L: control, the runner has finished" block-claimable "$SID" \
+  "\"background_tasks\":[$(bt stride:task-runner completed r1)]"
+new_project; completed
+run_gate "$L: control, a non-stride agent" block-claimable "$SID" \
+  "\"background_tasks\":[$(bt general-purpose running g1)]"
+new_project; completed; pending_seed W8999 r1 3600
+run_gate "$L: control, a wait past its window is treated as hung" block-claimable "$SID" "$RUNNER"
+has "$L: and says it is hung" "treating it as hung" "$SH_ERR"
+new_project; completed; pending_seed W8999 r1 60
+run_gate "$L: a wait inside its window continues" subagent-permit "$SID" "$RUNNER"
+assert_eq "$L: and keeps its start" "$((NOW - 60))" \
+  "$(jq -r '.since_epoch' "$PROJ/.stride/.stop-pending-since.json" 2>/dev/null)"
+new_project; completed; pending_seed W9000 r1 3600
+run_gate "$L: a held-claim record for another task starts a new window" subagent-permit "$SID" "$RUNNER"
+assert_eq "$L: and the record now names the completed task" "W8999" \
+  "$(jq -r '.identifier' "$PROJ/.stride/.stop-pending-since.json" 2>/dev/null)"
+new_project; completed; pending_seed W8999 r1 60
+run_gate "$L: control, nothing running clears the record and blocks" block-claimable "$SID" '"background_tasks":[]'
+[ -e "$PROJ/.stride/.stop-pending-since.json" ] \
+  && fail "$L: the record is cleared" || pass "$L: the record is cleared"
+new_project; completed; mkdir -p "$PROJ/.stride/.stop-pending-since.json"
+run_gate "$L: control, an unrecordable wait blocks" block-claimable "$SID" "$RUNNER"
+has "$L: and says the wait could not be recorded" "could not be recorded" "$SH_ERR"
+new_project
+printf '{"identifier":"W8999","needs_review":true,"completed_at":"2026-12-02T00:00:00Z","session_id":"s"}\n' \
+  > "$PROJ/.stride/.loop-state.json"
+run_gate "$L: state 2 still outranks it" other-state "$SID" "$RUNNER"
+has "$L: and names state 2" "state 2" "$SH_ERR"
+
+# C. Contract: a skipped task is never named claimable, whatever the server does.
+L="a skipped task is not reported claimable"
+new_project; completed; skip_entry W9001 failed 0
+run_gate "$L" state1
+has "$L: sends the skip list as exclude=" "exclude=W9001" "$SH_REQ"
+lacks "$L: never names it claimable" "Claim it" "$SH_OUT$SH_ERR$PS_OUT$PS_ERR"
+lacks "$L: never names it at all" "W9001" "$SH_OUT$SH_ERR$PS_OUT$PS_ERR"
+new_project; completed; skip_entry W9001 failed 0; next_mode honour
+run_gate "$L: a server that honours exclude= answers 404" state1
+new_project; completed; skip_entry W9001 failed 0; next_mode reject
+run_gate "$L: a server that refuses exclude= is asked once more without it" state1
+assert_eq "$L: two requests on that path" "2" "$(printf '%s\n' "$SH_REQ" | grep -c .)"
+has "$L: the first carries exclude=" "exclude=W9001" "$(printf '%s\n' "$SH_REQ" | head -n 1)"
+lacks "$L: the retry carries none" "exclude=" "$(printf '%s\n' "$SH_REQ" | tail -n 1)"
+new_project; completed; skip_entry W9001 waiting_external "$((NOW - 10))"
+run_gate "$L: an entry past its recheck time is claimable again" block-claimable
+lacks "$L: and is not excluded" "exclude=" "$SH_REQ"
+new_project; completed; skip_entry W1234 failed 0
+run_gate "$L: another skipped task does not hide this one" block-claimable
+has "$L: and only that one is excluded" "exclude=W1234" "$SH_REQ"
+new_project; completed; printf 'unknown\tw9001\tfailed\t0\t%s\n' "$NOW" > "$PROJ/.stride/.session-skip"
+run_gate "$L: a lower-case entry matches the server's identifier" state1
+
+# D. Error: a malformed skip file is ignored line by line, never a crash.
+L="a malformed skip file does not crash the gate"
+for _bad in \
+  'not a skip file' \
+  "unknown	W9001	failed	0" \
+  "sess-Z	W9001	failed	0	$NOW" \
+  "unknown	W9001	bogus	0	$NOW" \
+  "unknown	W1;rm	failed	0	$NOW" \
+  "unknown	W9001	failed	soon	$NOW" \
+  ''; do
+  new_project; completed; printf '%s\n' "$_bad" > "$PROJ/.stride/.session-skip"
+  run_gate "$L: $_bad" block-claimable
+  lacks "$L: sends no exclude= for: $_bad" "exclude=" "$SH_REQ$PS_REQ"
+done
+new_project; completed; printf 'unknown\tW9001\tfailed\t0\t%s\r\n\001\377\n' "$NOW" > "$PROJ/.stride/.session-skip"
+# The CRLF entry is well formed apart from its line ending, so it still counts;
+# the binary line beside it is ignored.
+run_gate "$L: CRLF and binary bytes" state1
+new_project; completed; mkdir -p "$PROJ/.stride/.session-skip"
+run_gate "$L: a directory at its path" block-claimable
+if [ "$(id -u)" != "0" ]; then
+  new_project; completed; skip_entry W9001 failed 0; chmod 000 "$PROJ/.stride/.session-skip"
+  run_gate "$L: an unreadable file" block-claimable
+  chmod 600 "$PROJ/.stride/.session-skip"
+fi
+
+# E. Lifecycle / wiring: both halves reach the same verdict AND send the same
+# requests on the same fixtures. run_gate already compares the verdicts.
+L="the PowerShell gate agrees with the bash gate on the same fixtures"
+if [ "$HAVE_PWSH" = "yes" ]; then
+  new_project; completed
+  run_gate "$L: plain" block-claimable
+  assert_eq "$L: plain, same requests" "$SH_REQ" "$PS_REQ"
+  new_project; completed
+  run_gate "$L: runner" subagent-permit "$SID" "$RUNNER"
+  assert_eq "$L: runner, same requests" "$SH_REQ" "$PS_REQ"
+  new_project; completed; skip_entry W9001 failed 0
+  run_gate "$L: skipped, older server" state1
+  assert_eq "$L: skipped, older server, same requests" "$SH_REQ" "$PS_REQ"
+  new_project; completed; skip_entry W9001 failed 0; skip_entry W77 abandoned 0; next_mode reject
+  run_gate "$L: skipped, exclude refused" state1
+  assert_eq "$L: skipped, exclude refused, same requests" "$SH_REQ" "$PS_REQ"
+  new_project; completed; printf 'garbage\n' > "$PROJ/.stride/.session-skip"
+  run_gate "$L: malformed" block-claimable
+  assert_eq "$L: malformed, same requests" "$SH_REQ" "$PS_REQ"
+else
+  echo "(pwsh not installed: $L skipped)"
 fi
 
 echo

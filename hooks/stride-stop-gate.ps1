@@ -12,14 +12,19 @@
 # Its presence means a completion happened and no claim has followed it yet;
 # its absence means there is nothing to gate on.
 #
-# BLOCK CONDITION (the only one): the loop-state file exists AND its
+# BLOCK CONDITIONS (two, mutually exclusive; the shell half's header states
+# both in full): an UNFOLLOWED COMPLETION — the loop-state file exists AND its
 # needs_review is the JSON boolean false AND GET /api/tasks/next answers 200
-# with a non-empty .data.identifier.
+# with a non-empty .data.identifier — and a HELD CLAIM (W2178).
 #
 # PERMIT — everything else: no file, malformed file, needs_review not false,
 # no API URL or token, transport failure, timeout, any non-200 (an empty Ready
 # queue answers 404, so "no task" and "non-200" are the same wire event), a
-# 200 with no usable identifier, or a spent re-block budget.
+# 200 with no usable identifier, or a spent re-block budget. And (W2255,
+# W3324) while the Stop input lists a running stride subagent — a
+# stride:task-runner included — inside its wait window, on either condition;
+# and (W3324) when the next task is on this session's skip list, which also
+# goes out as exclude= (a 422 for it is asked once more without it).
 #
 # EXIT 2 IS THE LOAD-BEARING MECHANISM; the stdout object is best-effort
 # enrichment carrying both documented Stop output spellings — the current
@@ -54,10 +59,14 @@ $TerminalStateFile = Join-Path $ProjectDir '.stride/.terminal-state.json'
 # its TASK_IDENTIFIER survives a completion, an unclaim, and the session that
 # wrote it. The live task is the fact.
 $EnvCacheFile = Join-Path $ProjectDir '.stride-env-cache'
+# (W3324) The session's skip list, read only through stride-skip-list.ps1,
+# which validates every identifier. A task on it is never named claimable here.
+$SkipFilePath = Join-Path $ProjectDir '.stride/.session-skip'
 # BLOCK CONDITIONS (two, mutually exclusive — see the shell half's header for
 # the full statement). The loop-state file's presence selects which applies, so
-# at most ONE API call is made on any path: an unfollowed completion, or a held
-# claim that was never completed.
+# at most ONE API call is made on any path but one (a 422 for exclude=, asked
+# once more without it, W3324): an unfollowed completion, or a held claim that
+# was never completed.
 
 # How many times this gate refuses ONE unfollowed completion before letting the
 # session go. The intended path needs exactly one block — the claim that
@@ -183,6 +192,104 @@ function Invoke-Block {
     Write-Output ($obj | ConvertTo-Json -Compress -Depth 5)
     [Console]::Error.WriteLine("stride-stop-gate: $Reason")
     exit 2
+}
+
+# --- A running stride subagent defers the gate (W2255, W3324) ---
+# Exits 0 with a permit when the Stop input lists a running stride subagent
+# whose wait is inside its window; otherwise returns and the caller applies
+# the gate. -Clause completes the permit sentence: "still holds a claim" or
+# "completed with no claim after it".
+function Exit-IfSubagentRunning {
+    param([string]$Ident, [string]$Clause)
+    # (W2255, W3324) A stride subagent is still running for $Ident: the claim
+    # it holds, or the task it just completed. The twin of the bash
+    # permit_if_subagent_running; read its comment for the measured
+    # background_tasks shape, the exact-type allow-list and the time bound.
+    # Strict on purpose: an array only, string fields, case-SENSITIVE exact
+    # matches, so both halves agree on every malformed shape.
+    $pendingTypes = @('stride:task-explorer', 'stride:task-reviewer', 'stride:task-decomposer',
+        'stride:task-enricher', 'stride:task-runner', 'stride:hook-diagnostician',
+        'stride-security-review:security-reviewer', 'stride-exploratory-testing:explorer',
+        'stride-exploratory-testing:charter-generator', 'Plan')
+    $pending = @()
+    $pendingIds = @()
+    if ($rawInput -and $rawInput.TrimStart().StartsWith('{')) {
+        try {
+            $pendIn = $rawInput | ConvertFrom-Json
+            if ($pendIn -is [PSCustomObject] -and $pendIn.PSObject.Properties.Match('background_tasks').Count -gt 0 -and
+                $pendIn.background_tasks -is [System.Array]) {
+                foreach ($bt in $pendIn.background_tasks) {
+                    if ($bt -isnot [PSCustomObject]) { continue }
+                    $props = $bt.PSObject.Properties.Name
+                    if (-not (($props -contains 'type') -and ($props -contains 'status') -and ($props -contains 'agent_type') -and ($props -contains 'id'))) { continue }
+                    if (($bt.type -isnot [string]) -or ($bt.status -isnot [string]) -or ($bt.agent_type -isnot [string]) -or ($bt.id -isnot [string])) { continue }
+                    if (($bt.type -cne 'subagent') -or ($bt.status -cne 'running')) { continue }
+                    if ($pendingTypes -cnotcontains $bt.agent_type) { continue }
+                    if ($bt.id -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { continue }
+                    $pending += ('{0} ({1})' -f $bt.agent_type, $bt.id)
+                    $pendingIds += $bt.id
+                }
+            }
+        } catch {
+            $pending = @()
+            $pendingIds = @()
+        }
+    }
+    $stopPendingFile = Join-Path $ProjectDir '.stride/.stop-pending-since.json'
+    $stopPendingMaxSecs = 1800
+    if ($pending.Count -gt 0) {
+        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $idsSorted = [string[]]@($pendingIds)
+        [Array]::Sort($idsSorted, [StringComparer]::Ordinal)
+        $agentsKey = ($idsSorted -join ',')
+        $since = $null
+        try {
+            if (Test-Path -LiteralPath $stopPendingFile -PathType Leaf) {
+                $spRaw = Get-Content -Raw -LiteralPath $stopPendingFile
+                if ($spRaw -and $spRaw.TrimStart().StartsWith('{')) {
+                    $sp = $spRaw | ConvertFrom-Json
+                    $spNames = $sp.PSObject.Properties.Name
+                    if ($sp -is [PSCustomObject] -and ($spNames -contains 'identifier') -and ($spNames -contains 'agents') -and
+                        ($spNames -contains 'since_epoch') -and ($sp.identifier -is [string]) -and ($sp.agents -is [string]) -and
+                        ($sp.identifier -ceq $Ident) -and ($sp.agents -ceq $agentsKey)) {
+                        $e = $sp.since_epoch
+                        if ((($e -is [int]) -or ($e -is [long]) -or (($e -is [double]) -and ([math]::Floor($e) -eq $e))) -and $e -ge 0) {
+                            $since = [long]$e
+                        }
+                    }
+                }
+            }
+        } catch { $since = $null }
+        $recorded = $true
+        if ($null -eq $since) {
+            $since = $nowEpoch
+            $recorded = $false
+            if (-not ((Test-Path -LiteralPath $stopPendingFile) -and -not (Test-Path -LiteralPath $stopPendingFile -PathType Leaf))) {
+                $spTmp = $null
+                try {
+                    $spDir = Join-Path $ProjectDir '.stride'
+                    if (-not (Test-Path -LiteralPath $spDir)) { New-Item -ItemType Directory -Force -Path $spDir -ErrorAction Stop | Out-Null }
+                    $spTmp = Join-Path $spDir ("stop-pending.{0}.tmp" -f ([System.IO.Path]::GetRandomFileName()))
+                    [System.IO.File]::WriteAllText($spTmp, (([ordered]@{ identifier = $Ident; agents = $agentsKey; since_epoch = $nowEpoch } | ConvertTo-Json -Compress) + "`n"))
+                    Move-Item -LiteralPath $spTmp -Destination $stopPendingFile -Force -ErrorAction Stop
+                    $recorded = $true
+                } catch {
+                    if ($spTmp -and (Test-Path -LiteralPath $spTmp)) { Remove-Item -LiteralPath $spTmp -Force -ErrorAction SilentlyContinue }
+                }
+            }
+        }
+        $waited = $nowEpoch - $since
+        if (-not $recorded) {
+            [Console]::Error.WriteLine(("stride-stop-gate: a stride subagent is running for {0}, but its wait could not be recorded, so it cannot be time-bounded; applying the gate" -f $Ident))
+        } elseif ($waited -ge 0 -and $waited -le $stopPendingMaxSecs) {
+            [Console]::Error.WriteLine(("stride-stop-gate: permitting the stop: {0} {1} and a stride subagent is still running: {2}. Its completion re-invokes the session, and this gate applies again then." -f $Ident, $Clause, ($pending -join ', ')))
+            exit 0
+        } else {
+            [Console]::Error.WriteLine(("stride-stop-gate: a stride subagent has been pending for {0} for over {1} seconds; treating it as hung and applying the gate" -f $Ident, $stopPendingMaxSecs))
+        }
+    } else {
+        Remove-Item -LiteralPath $stopPendingFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # --- Read the Stop payload ---
@@ -503,94 +610,9 @@ if (-not (Test-Path -LiteralPath $LoopStateFile)) {
         exit 0
     }
 
-    # (W2255) A stride subagent is still running while this claim is held —
-    # the twin of the bash branch; read its comment for the measured
-    # background_tasks shape, the exact-type allow-list and the time bound.
-    # Strict on purpose: an array only, string fields, case-SENSITIVE exact
-    # matches, so both halves agree on every malformed shape.
-    $pendingTypes = @('stride:task-explorer', 'stride:task-reviewer', 'stride:task-decomposer',
-        'stride:task-enricher', 'stride:task-runner', 'stride:hook-diagnostician',
-        'stride-security-review:security-reviewer', 'stride-exploratory-testing:explorer',
-        'stride-exploratory-testing:charter-generator', 'Plan')
-    $pending = @()
-    $pendingIds = @()
-    if ($rawInput -and $rawInput.TrimStart().StartsWith('{')) {
-        try {
-            $pendIn = $rawInput | ConvertFrom-Json
-            if ($pendIn -is [PSCustomObject] -and $pendIn.PSObject.Properties.Match('background_tasks').Count -gt 0 -and
-                $pendIn.background_tasks -is [System.Array]) {
-                foreach ($bt in $pendIn.background_tasks) {
-                    if ($bt -isnot [PSCustomObject]) { continue }
-                    $props = $bt.PSObject.Properties.Name
-                    if (-not (($props -contains 'type') -and ($props -contains 'status') -and ($props -contains 'agent_type') -and ($props -contains 'id'))) { continue }
-                    if (($bt.type -isnot [string]) -or ($bt.status -isnot [string]) -or ($bt.agent_type -isnot [string]) -or ($bt.id -isnot [string])) { continue }
-                    if (($bt.type -cne 'subagent') -or ($bt.status -cne 'running')) { continue }
-                    if ($pendingTypes -cnotcontains $bt.agent_type) { continue }
-                    if ($bt.id -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { continue }
-                    $pending += ('{0} ({1})' -f $bt.agent_type, $bt.id)
-                    $pendingIds += $bt.id
-                }
-            }
-        } catch {
-            $pending = @()
-            $pendingIds = @()
-        }
-    }
-    $stopPendingFile = Join-Path $ProjectDir '.stride/.stop-pending-since.json'
-    $stopPendingMaxSecs = 1800
-    if ($pending.Count -gt 0) {
-        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $idsSorted = [string[]]@($pendingIds)
-        [Array]::Sort($idsSorted, [StringComparer]::Ordinal)
-        $agentsKey = ($idsSorted -join ',')
-        $since = $null
-        try {
-            if (Test-Path -LiteralPath $stopPendingFile -PathType Leaf) {
-                $spRaw = Get-Content -Raw -LiteralPath $stopPendingFile
-                if ($spRaw -and $spRaw.TrimStart().StartsWith('{')) {
-                    $sp = $spRaw | ConvertFrom-Json
-                    $spNames = $sp.PSObject.Properties.Name
-                    if ($sp -is [PSCustomObject] -and ($spNames -contains 'identifier') -and ($spNames -contains 'agents') -and
-                        ($spNames -contains 'since_epoch') -and ($sp.identifier -is [string]) -and ($sp.agents -is [string]) -and
-                        ($sp.identifier -ceq $heldIdent) -and ($sp.agents -ceq $agentsKey)) {
-                        $e = $sp.since_epoch
-                        if ((($e -is [int]) -or ($e -is [long]) -or (($e -is [double]) -and ([math]::Floor($e) -eq $e))) -and $e -ge 0) {
-                            $since = [long]$e
-                        }
-                    }
-                }
-            }
-        } catch { $since = $null }
-        $recorded = $true
-        if ($null -eq $since) {
-            $since = $nowEpoch
-            $recorded = $false
-            if (-not ((Test-Path -LiteralPath $stopPendingFile) -and -not (Test-Path -LiteralPath $stopPendingFile -PathType Leaf))) {
-                $spTmp = $null
-                try {
-                    $spDir = Join-Path $ProjectDir '.stride'
-                    if (-not (Test-Path -LiteralPath $spDir)) { New-Item -ItemType Directory -Force -Path $spDir -ErrorAction Stop | Out-Null }
-                    $spTmp = Join-Path $spDir ("stop-pending.{0}.tmp" -f ([System.IO.Path]::GetRandomFileName()))
-                    [System.IO.File]::WriteAllText($spTmp, (([ordered]@{ identifier = $heldIdent; agents = $agentsKey; since_epoch = $nowEpoch } | ConvertTo-Json -Compress) + "`n"))
-                    Move-Item -LiteralPath $spTmp -Destination $stopPendingFile -Force -ErrorAction Stop
-                    $recorded = $true
-                } catch {
-                    if ($spTmp -and (Test-Path -LiteralPath $spTmp)) { Remove-Item -LiteralPath $spTmp -Force -ErrorAction SilentlyContinue }
-                }
-            }
-        }
-        $waited = $nowEpoch - $since
-        if (-not $recorded) {
-            [Console]::Error.WriteLine(("stride-stop-gate: a stride subagent is running for {0}, but its wait could not be recorded, so it cannot be time-bounded; applying the gate" -f $heldIdent))
-        } elseif ($waited -ge 0 -and $waited -le $stopPendingMaxSecs) {
-            [Console]::Error.WriteLine(("stride-stop-gate: permitting the stop: {0} still holds a claim and a stride subagent is still running: {1}. Its completion re-invokes the session, and this gate applies again then." -f $heldIdent, ($pending -join ', ')))
-            exit 0
-        } else {
-            [Console]::Error.WriteLine(("stride-stop-gate: a stride subagent has been pending for {0} for over {1} seconds; treating it as hung and applying the gate" -f $heldIdent, $stopPendingMaxSecs))
-        }
-    } else {
-        Remove-Item -LiteralPath $stopPendingFile -Force -ErrorAction SilentlyContinue
-    }
+    # (W2255) A stride subagent is still running while this claim is held:
+    # Exit-IfSubagentRunning, above, says why and how it is bounded.
+    Exit-IfSubagentRunning -Ident $heldIdent -Clause 'still holds a claim'
 
     $heldBase = Resolve-StrideApiUrl
     $heldToken = Resolve-StrideApiToken
@@ -787,6 +809,13 @@ if (-not (Test-IdentifierShaped -Value $completedIdent)) {
     Exit-PermitUndetermined -Why 'the completed identifier is missing or not identifier-shaped'
 }
 
+# (W3324) A stride subagent still running after a completion — a dispatcher's
+# stride:task-runner above all — is the agent waiting for its own work. The
+# same check, window and record as the held-claim branch, after state 2 and
+# before the network leg, so a deferred stop makes no API call and spends none
+# of the re-block budget.
+Exit-IfSubagentRunning -Ident $completedIdent -Clause 'completed with no claim after it'
+
 # --- The network leg, reached only when the local evidence already says block ---
 
 $apiBase = Resolve-StrideApiUrl
@@ -806,37 +835,72 @@ if (-not $apiBase -or -not $token) { Exit-PermitUndetermined -Why 'no API URL or
 # -L on the other half, so following redirects here was also a divergence in
 # exactly the token-containment property this gate is required to hold. A 3xx
 # now throws into the catch and permits, matching curl.
-$statusCode = 0
-$body = ''
-try {
-    $resp = Invoke-WebRequest -Uri "$apiBase/api/tasks/next?response_view=slim" `
-        -Headers @{ Authorization = "Bearer $token" } `
-        -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop
-    $statusCode = [int]$resp.StatusCode
-    $body = [string]$resp.Content
-} catch {
-    # Transport failure, DNS failure, timeout, and every non-2xx status land
-    # here on this half, because a non-2xx throws. An empty Ready column
-    # answers 404, which IS state 1 — so the status is recovered from the
-    # exception where possible and only a genuinely unknown outcome is
-    # reported as undetermined.
-    $thrownCode = 0
+# (W3324) The session's skip list rides on the request as exclude=, as the
+# ready wait sends it: only when the file exists, only the helper's validated
+# output, and only identifiers and commas, or nothing. The helper is
+# dot-sourced at script scope (inside a function its functions would vanish on
+# return) and pointed at this gate's own file, so both halves read one list.
+$skipLoaded = $false
+$excl = ''
+if (Test-Path -LiteralPath $SkipFilePath -PathType Leaf) {
     try {
-        if ($_.Exception.PSObject.Properties.Match('Response').Count -gt 0 -and
-            $null -ne $_.Exception.Response) {
-            $thrownCode = [int]$_.Exception.Response.StatusCode
-        }
+        . (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
+        $SkipFile = $SkipFilePath
+        $skipLoaded = $true
+        $excl = [string](Format-SkipExclude)
     } catch {
-        $thrownCode = 0
+        $excl = ''
     }
-    if ($thrownCode -eq 404) {
+    if ($excl -cnotmatch '\A[A-Za-z0-9,]*\z') { $excl = '' }
+}
+
+# Get-NextResponse makes the one request and returns its status and body; a
+# thrown non-2xx is recovered into Code, with Code 0 meaning no answer at all.
+function Get-NextResponse {
+    param([string]$Path)
+    try {
+        $r = Invoke-WebRequest -Uri "$apiBase$Path" `
+            -Headers @{ Authorization = "Bearer $token" } `
+            -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop
+        return [pscustomobject]@{ Code = [int]$r.StatusCode; Body = [string]$r.Content; Thrown = $false }
+    } catch {
+        # Transport failure, DNS failure, timeout, and every non-2xx status land
+        # here on this half, because a non-2xx throws. The status is recovered
+        # from the exception where possible.
+        $thrownCode = 0
+        try {
+            if ($_.Exception.PSObject.Properties.Match('Response').Count -gt 0 -and
+                $null -ne $_.Exception.Response) {
+                $thrownCode = [int]$_.Exception.Response.StatusCode
+            }
+        } catch {
+            $thrownCode = 0
+        }
+        return [pscustomobject]@{ Code = $thrownCode; Body = ''; Thrown = $true }
+    }
+}
+
+$nextPath = '/api/tasks/next?response_view=slim'
+if ($excl) { $nextPath = $nextPath + '&exclude=' + $excl }
+$next = Get-NextResponse -Path $nextPath
+# A server that refuses exclude= (422) is asked once more without it; the
+# whole-list check below still keeps a skipped task from being named.
+if ($excl -and $next.Thrown -and $next.Code -eq 422) {
+    $next = Get-NextResponse -Path '/api/tasks/next?response_view=slim'
+}
+if ($next.Thrown) {
+    # An empty Ready column answers 404, which IS state 1 — only a genuinely
+    # unknown outcome is reported as undetermined.
+    if ($next.Code -eq 404) {
         Exit-PermitState -State '1 (no claimable task remains)'
     }
-    if ($thrownCode -ne 0) {
-        Exit-PermitUndetermined -Why "the API answered $thrownCode"
+    if ($next.Code -ne 0) {
+        Exit-PermitUndetermined -Why "the API answered $($next.Code)"
     }
     Exit-PermitUndetermined -Why 'the API could not be reached, or the request timed out'
 }
+$statusCode = $next.Code
+$body = $next.Body
 
 # No 404 arm here, deliberately. Without -SkipHttpErrorCheck (7.0+, denylisted
 # for 5.1 by D277) every non-2xx THROWS, so a 404 is handled in the catch above
@@ -872,6 +936,23 @@ if ($nextIdent.Length -eq 0) { Exit-PermitState -State '1 (no claimable task rem
 # refused rather than sanitised — a second line of defence for AC8.
 if (-not (Test-IdentifierShaped -Value $nextIdent)) {
     Exit-PermitUndetermined -Why 'the next task identifier is not identifier-shaped'
+}
+
+# (W3324) Never name a skipped task claimable. An older server ignores
+# exclude=, and exclude= carries only the 50 most recent entries, so the answer
+# is checked against the whole live list. Before the re-block guard, so it
+# spends none of the budget.
+if ($skipLoaded) {
+    $nextUp = $nextIdent.ToUpperInvariant()
+    $skipHit = $false
+    try {
+        foreach ($skipEntry in @(Get-SkipLive)) { if ($skipEntry.Id -ceq $nextUp) { $skipHit = $true } }
+    } catch {
+        $skipHit = $false
+    }
+    if ($skipHit) {
+        Exit-PermitState -State "1 (no claimable task remains outside this session's skip list)"
+    }
 }
 
 # --- The re-block guard ---

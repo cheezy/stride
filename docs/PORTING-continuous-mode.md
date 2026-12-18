@@ -332,8 +332,8 @@ its own equivalent of each, or records why it has none.
 | `hooks/test-stride-wait.sh`, `hooks/test-stride-wait.ps1` | New: one case per exit path, against a stub server | The port's test suite (Section 8) |
 | `hooks/stride-continuous.sh`, `hooks/stride-continuous.ps1` | New: the state-file helper (Section 3b) | The port's helper |
 | `hooks/test-stride-continuous.sh`, `hooks/test-stride-continuous.ps1` | New: helper cases | The port's test suite |
-| `hooks/stride-stop-gate.sh`, `hooks/stride-stop-gate.ps1` | State 5 (Section 6) | The port's stop gate. None for OpenCode and Pi |
-| `hooks/test-stride-stop-gate.sh` | New: every state-5 case against both gates | The port's gate tests |
+| `hooks/stride-stop-gate.sh`, `hooks/stride-stop-gate.ps1` | State 5 (Section 6); W3324: the skip list as `exclude=` on the completion branch, a skipped task never named claimable, and a running stride subagent defers that branch too | The port's stop gate. None for OpenCode and Pi |
+| `hooks/test-stride-stop-gate.sh` | New: every state-5 case against both gates, and the W3324 cases | The port's gate tests |
 | `hooks/test-stride-hook.sh`, `hooks/test-stride-hook.ps1` | Groups that pin the workflow text (bash Group 80, PowerShell Group 48x, and others) | The port's text-pinning tests, if it has them |
 | `commands/work-continuously.md` | New: the command | The port's command, named for its runtime (Section 3c) |
 | `skills/stride-workflow/optional-continuous-mode.md` | New: the opt-in, the state file and the wait loop | The port's workflow markdown. Carries the `continuous-mode-opt-in` and `wait-script-contract` anchors |

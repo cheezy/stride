@@ -15657,13 +15657,23 @@ printf '{"identifier":"W2255","agents":"a1","since_epoch":%s.5}\n' "$(( $(date -
 g34_stub "$G44_S" "$(g34_show W2255 in_progress "\"$G34_FUT\"" null)" 200
 g34_run "$G44_P" "$G44_S" "{\"background_tasks\":[$(g44_bt stride:task-reviewer running a1)]}"
 assert_exit "44t: a fractional since_epoch starts a new wait" 0 "$G34_RC"
-# 44q: the completion branch is untouched: an unfollowed completion still
-# blocks while a stride agent runs (the subagent outlived the task).
+# 44q: (W3324) the completion branch now applies the same check: an unfollowed
+# completion does not block while a stride agent runs (a dispatcher's task
+# runner, or the reviewer that outlived the task), and makes no API call. The
+# control, with nothing running, still blocks. test-stride-stop-gate.sh holds
+# the full W3324 matrix, both halves.
 G44_P=$(g34_proj w2255-q); G44_S="$TMPDIR_TEST/g44-q"; rm -rf "$G44_S"
 g34_state "$G44_P" W2255 false
 g34_stub "$G44_S" '{"data":{"identifier":"W2256","needs_review":false}}' 200
 g34_run "$G44_P" "$G44_S" "{\"background_tasks\":[$(g44_bt stride:task-reviewer running a1)]}"
-assert_exit "44q: an unfollowed completion still blocks while a stride agent runs" 2 "$G34_RC"
+assert_exit "44q: an unfollowed completion does not block while a stride agent runs (W3324)" 0 "$G34_RC"
+assert_contains "44q: and names the completed task" "W2255 completed with no claim after it" "$G34_ERR"
+g44_unhit "44q: and makes no API call"
+G44_P=$(g34_proj w2255-q2); G44_S="$TMPDIR_TEST/g44-q2"; rm -rf "$G44_S"
+g34_state "$G44_P" W2255 false
+g34_stub "$G44_S" '{"data":{"identifier":"W2256","needs_review":false}}' 200
+g34_run "$G44_P" "$G44_S" '{"background_tasks":[]}'
+assert_exit "44q2: with nothing running an unfollowed completion still blocks" 2 "$G34_RC"
 
 # 44i: no held claim -> the pre-existing silent permit, unchanged.
 G44_P=$(g34_proj w2255-i); G44_S="$TMPDIR_TEST/g44-i"; rm -rf "$G44_S"

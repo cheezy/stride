@@ -567,6 +567,36 @@ test_skip_list_nested_dir() {
   assert_true "$label: exclude= carries the root's skip list" grep -q 'exclude=W21' "$STUB/args"
 }
 
+# (W3324) The two behaviour-matrix rows, under their own names. The skip list
+# itself shipped with W3323; these pin the two ends of it on the ready wait.
+test_ready_sends_exclude_from_skip_list() {
+  local label="ready mode sends exclude from the skip list"
+  new_project
+  skip_entry W21 failed 0
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 T_LONG_POLL=0 run_wait ready
+  assert_eq "$label: stdout" "W42" "$OUT"
+  assert_true "$label: exclude= names the skipped task" grep -q 'next?response_view=slim&exclude=W21$' "$STUB/args"
+}
+
+test_ready_no_exclude_empty_skip_list() {
+  local label="ready mode sends no exclude when the skip list is empty"
+  new_project
+  : > "$PROJ/.stride/.session-skip"
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 T_LONG_POLL=0 run_wait ready
+  assert_eq "$label: stdout" "W42" "$OUT"
+  assert_true "$label: an empty file sends no exclude=" sh -c "! grep -q 'exclude=' '$STUB/args'"
+
+  # Nothing live: another session's entry and a malformed line.
+  new_project
+  printf 'sess-Z\tW21\tfailed\t0\t%s\nnot a skip line\n' "$(date +%s)" > "$PROJ/.stride/.session-skip"
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 T_LONG_POLL=0 run_wait ready
+  assert_eq "$label: no live entry, stdout" "W42" "$OUT"
+  assert_true "$label: no live entry sends no exclude=" sh -c "! grep -q 'exclude=' '$STUB/args'"
+}
+
 test_ready_prints_identifier
 test_ready_window_ends
 test_review_newer_decision
@@ -589,6 +619,8 @@ test_token_handling
 test_config_and_usage
 test_skip_list_exclude
 test_skip_list_nested_dir
+test_ready_sends_exclude_from_skip_list
+test_ready_no_exclude_empty_skip_list
 
 echo
 echo "Results: $PASS passed, $FAIL failed"

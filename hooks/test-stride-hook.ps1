@@ -13189,7 +13189,9 @@ Assert-Contains "37l: the Step 7 artifact cleanup deletes the task file" '.task-
 # The twin of the bash suite's Group 44. Every case points the gate at a LIVE
 # listener that would answer "held, in progress, not expired" — so a permit can
 # only mean the new branch fired, and each permit has a CONTROL that blocks. The
-# completion-branch case (bash 44q) is bash-only: it needs a /next listener.
+# completion-branch case (bash 44q) is bash-only here: it needs a /next
+# listener. Its W3324 behaviour is covered on BOTH halves by
+# test-stride-stop-gate.sh, which runs this script's gate beside the bash one.
 Write-Host ""
 Start-SuiteGroup '38' "W2255 pending stride subagent (PowerShell)"
 

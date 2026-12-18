@@ -23,10 +23,18 @@
 # the cheapest path through this script — one file test and no network.
 #
 # BLOCK CONDITIONS (two, and mutually exclusive). The loop-state file's
-# presence selects which applies, so at most ONE API call is made on any path:
+# presence selects which applies, so at most ONE API call is made on any path
+# but one: a server that refuses exclude= with a 422 is asked once more
+# without it (W3324).
 #   1. UNFOLLOWED COMPLETION — the loop-state file exists AND its needs_review
 #      is the JSON boolean false AND GET /api/tasks/next answers 200 with a
 #      non-empty .data.identifier.
+#      (W3324) Not while the Stop input lists a RUNNING stride agent or Plan
+#      agent — a dispatcher's stride:task-runner above all — under the same
+#      window and record as condition 2's W2255 exemption. And never for a
+#      task on this session's skip list (.stride/.session-skip, read only
+#      through stride-skip-list.sh): its live entries go out as exclude=, and
+#      an answer naming one of them anyway is state 1, never a block.
 #   2. HELD CLAIM (W2178) — the loop-state file does NOT exist AND
 #      .stride-env-cache names an identifier-shaped TASK_IDENTIFIER with
 #      TASK_STATUS='in_progress' AND GET /api/tasks/:id?fields=... answers 200
@@ -50,6 +58,9 @@
 #     and "non-200" are the same wire event and both permit here.
 #   - a 200 whose body is not JSON, or carries no usable identifier
 #   - the re-block guard's budget is spent, or its own state cannot be written
+#   and, for the unfollowed-completion condition specifically (W3324):
+#   - a stride subagent is still running, inside its STOP_PENDING_MAX_SECS wait
+#   - the next task is on this session's skip list
 #   and, for the held-claim condition specifically:
 #   - no .stride-env-cache, or no identifier-shaped TASK_IDENTIFIER in it, or a
 #     TASK_IDENTIFIER of `.` or `..`, or TASK_STATUS is not 'in_progress'
@@ -101,6 +112,16 @@ ENV_CACHE_FILE="$PROJECT_DIR/.stride-env-cache"
 # how long such a wait may last before the gate treats the subagent as hung.
 STOP_PENDING_FILE="$PROJECT_DIR/.stride/.stop-pending-since.json"
 STOP_PENDING_MAX_SECS=1800
+# (W3324) The session's skip list, read only through stride-skip-list.sh, which
+# validates every identifier. A task on it is never named claimable here.
+SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+# The helper sits beside this script. Parameter expansion, not dirname: nothing
+# at top level may run an external command before the jq check below, which
+# permits silently on a host missing tools (34u).
+case "$0" in
+  */*) SKIP_HELPER="${0%/*}/stride-skip-list.sh" ;;
+  *) SKIP_HELPER="./stride-skip-list.sh" ;;
+esac
 
 # How many times this gate will refuse ONE unresolved state before letting the
 # session go. The intended path needs exactly one block — the claim or the
@@ -311,6 +332,92 @@ emit_block() {
                            permissionDecisionReason: $r}}'
   printf 'stride-stop-gate: %s\n' "$_reason" >&2
   exit 2
+}
+
+# --- A running stride subagent defers the gate (W2255, W3324) ---
+# permit_if_subagent_running <ident> <clause> exits 0 with a permit when the
+# Stop input lists a running stride subagent and its wait is inside its window;
+# otherwise it returns and the caller applies the gate. <clause> completes the
+# permit sentence: "still holds a claim" or "completed with no claim after it".
+permit_if_subagent_running() {
+  local _ident="$1" _clause="$2" _pending _pending_ids _now _since _recorded _sp_tmp _waited
+  # (W2255, W3324) A stride subagent is still running for <ident>: the claim it
+  # holds (the held-claim branch) or the task it just completed (the
+  # unfollowed-completion branch). One check serves both branches, so they can
+  # never disagree about what counts as a running stride subagent.
+  # Claude Code's Stop input carries `background_tasks` -- measured on 2.1.287:
+  # each running subagent appears as {id, type: "subagent", status: "running",
+  # agent_type}, and the list is empty once it finishes. The agent's turn ended
+  # to wait for it, and its completion notification re-invokes the agent, which
+  # meets this gate again. Two bounds keep this from becoming an escape:
+  #   - only the exact agent types stride dispatches count (plus the generic
+  #     Plan agent its planner step uses), compared as whole strings, never a
+  #     prefix -- the list cannot say which task an agent serves, so the type
+  #     is the only identity it carries;
+  #   - a WAIT is bounded in time. A wait is one identifier (the held claim,
+  #     or the completed task) plus one set of pending agent ids; both branches
+  #     share the one record, so a different identifier starts a new window. Its first permit records {identifier, agents,
+  #     since_epoch} -- identifiers and an integer, nothing else -- in
+  #     .stride/.stop-pending-since.json, and permits stop once that wait passes
+  #     STOP_PENDING_MAX_SECS, so a subagent that hangs while still reported
+  #     running cannot hold the gate open. A different set of pending agents
+  #     (the reviewer after the explorer) is a new wait with its own window, and
+  #     any stop with nothing pending clears the record. If the record cannot be
+  #     written, the gate does not permit: it falls through to the counted block.
+  # Parsing is strict on purpose (arrays only, string fields, exact matches):
+  # the bash and PowerShell halves must agree on every malformed shape, and
+  # every malformed shape falls through to the block below. Only the type and
+  # id are printed, never the agent's description.
+  _pending=$(printf '%s' "$INPUT" | jq -r '
+    try ([ (.background_tasks | if type == "array" then .[] else empty end) | objects
+           | select((.type | type) == "string" and .type == "subagent")
+           | select((.status | type) == "string" and .status == "running")
+           | select((.id | type) == "string" and (.id | test("\\A[A-Za-z0-9_-]{1,64}\\z")))
+           | select(.agent_type as $a | ($a | type) == "string"
+                    and ([ "stride:task-explorer", "stride:task-reviewer", "stride:task-decomposer",
+                           "stride:task-enricher", "stride:task-runner", "stride:hook-diagnostician",
+                           "stride-security-review:security-reviewer",
+                           "stride-exploratory-testing:explorer",
+                           "stride-exploratory-testing:charter-generator", "Plan" ] | index([$a])) != null)
+           | [.agent_type, .id] ]
+         | if length == 0 then "" else
+             ((map("\(.[0]) (\(.[1]))") | join(", ")) + "\t" + (map(.[1]) | sort | join(","))) end)
+    catch ""' 2>/dev/null || printf '')
+  if [ -n "$_pending" ]; then
+    _pending_ids=${_pending#*$'\t'}
+    _pending=${_pending%%$'\t'*}
+    _now=$(date -u +%s)
+    _since=$(jq -r --arg id "$_ident" --arg ag "$_pending_ids" '
+      try (if type == "object" and .identifier == $id and .agents == $ag
+              and ((.since_epoch | type) == "number") and .since_epoch >= 0
+              and .since_epoch == (.since_epoch | floor)
+           then .since_epoch else empty end) catch empty' "$STOP_PENDING_FILE" 2>/dev/null || printf '')
+    _recorded=1
+    case "$_since" in ( '' | *[!0-9]* )
+      _since=$_now; _recorded=0
+      if [ -e "$STOP_PENDING_FILE" ] && [ ! -f "$STOP_PENDING_FILE" ]; then :
+      elif mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null && _sp_tmp=$(mktemp "$PROJECT_DIR/.stride/stop-pending.XXXXXX" 2>/dev/null); then
+        if jq -nc --arg id "$_ident" --arg ag "$_pending_ids" --argjson e "$_now" \
+             '{identifier: $id, agents: $ag, since_epoch: $e}' > "$_sp_tmp" 2>/dev/null \
+           && mv -f "$_sp_tmp" "$STOP_PENDING_FILE" 2>/dev/null; then
+          _recorded=1
+        else
+          rm -f "$_sp_tmp" 2>/dev/null
+        fi
+      fi ;;
+    esac
+    _waited=$((_now - _since))
+    if [ "$_recorded" -ne 1 ]; then
+      printf 'stride-stop-gate: a stride subagent is running for %s, but its wait could not be recorded, so it cannot be time-bounded; applying the gate\n' "$_ident" >&2
+    elif [ "$_waited" -ge 0 ] && [ "$_waited" -le "$STOP_PENDING_MAX_SECS" ]; then
+      printf 'stride-stop-gate: permitting the stop: %s %s and a stride subagent is still running: %s. Its completion re-invokes the session, and this gate applies again then.\n' "$_ident" "$_clause" "$_pending" >&2
+      exit 0
+    else
+      printf 'stride-stop-gate: a stride subagent has been pending for %s for over %s seconds; treating it as hung and applying the gate\n' "$_ident" "$STOP_PENDING_MAX_SECS" >&2
+    fi
+  else
+    rm -f "$STOP_PENDING_FILE" 2>/dev/null
+  fi
 }
 
 # --- Read the Stop payload ---
@@ -540,79 +647,9 @@ if [ ! -f "$LOOP_STATE_FILE" ]; then
     exit 0
   fi
 
-  # (W2255) A stride subagent is still running while this claim is held.
-  # Claude Code's Stop input carries `background_tasks` -- measured on 2.1.287:
-  # each running subagent appears as {id, type: "subagent", status: "running",
-  # agent_type}, and the list is empty once it finishes. The agent's turn ended
-  # to wait for it, and its completion notification re-invokes the agent, which
-  # meets this gate again. Two bounds keep this from becoming an escape:
-  #   - only the exact agent types stride dispatches count (plus the generic
-  #     Plan agent its planner step uses), compared as whole strings, never a
-  #     prefix -- the list cannot say which task an agent serves, so the type
-  #     is the only identity it carries;
-  #   - a WAIT is bounded in time. A wait is one held claim plus one set of
-  #     pending agent ids. Its first permit records {identifier, agents,
-  #     since_epoch} -- identifiers and an integer, nothing else -- in
-  #     .stride/.stop-pending-since.json, and permits stop once that wait passes
-  #     STOP_PENDING_MAX_SECS, so a subagent that hangs while still reported
-  #     running cannot hold the gate open. A different set of pending agents
-  #     (the reviewer after the explorer) is a new wait with its own window, and
-  #     any stop with nothing pending clears the record. If the record cannot be
-  #     written, the gate does not permit: it falls through to the counted block.
-  # Parsing is strict on purpose (arrays only, string fields, exact matches):
-  # the bash and PowerShell halves must agree on every malformed shape, and
-  # every malformed shape falls through to the block below. Only the type and
-  # id are printed, never the agent's description.
-  _pending=$(printf '%s' "$INPUT" | jq -r '
-    try ([ (.background_tasks | if type == "array" then .[] else empty end) | objects
-           | select((.type | type) == "string" and .type == "subagent")
-           | select((.status | type) == "string" and .status == "running")
-           | select((.id | type) == "string" and (.id | test("\\A[A-Za-z0-9_-]{1,64}\\z")))
-           | select(.agent_type as $a | ($a | type) == "string"
-                    and ([ "stride:task-explorer", "stride:task-reviewer", "stride:task-decomposer",
-                           "stride:task-enricher", "stride:task-runner", "stride:hook-diagnostician",
-                           "stride-security-review:security-reviewer",
-                           "stride-exploratory-testing:explorer",
-                           "stride-exploratory-testing:charter-generator", "Plan" ] | index([$a])) != null)
-           | [.agent_type, .id] ]
-         | if length == 0 then "" else
-             ((map("\(.[0]) (\(.[1]))") | join(", ")) + "\t" + (map(.[1]) | sort | join(","))) end)
-    catch ""' 2>/dev/null || printf '')
-  if [ -n "$_pending" ]; then
-    _pending_ids=${_pending#*$'\t'}
-    _pending=${_pending%%$'\t'*}
-    _now=$(date -u +%s)
-    _since=$(jq -r --arg id "$HELD_IDENT" --arg ag "$_pending_ids" '
-      try (if type == "object" and .identifier == $id and .agents == $ag
-              and ((.since_epoch | type) == "number") and .since_epoch >= 0
-              and .since_epoch == (.since_epoch | floor)
-           then .since_epoch else empty end) catch empty' "$STOP_PENDING_FILE" 2>/dev/null || printf '')
-    _recorded=1
-    case "$_since" in ( '' | *[!0-9]* )
-      _since=$_now; _recorded=0
-      if [ -e "$STOP_PENDING_FILE" ] && [ ! -f "$STOP_PENDING_FILE" ]; then :
-      elif mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null && _sp_tmp=$(mktemp "$PROJECT_DIR/.stride/stop-pending.XXXXXX" 2>/dev/null); then
-        if jq -nc --arg id "$HELD_IDENT" --arg ag "$_pending_ids" --argjson e "$_now" \
-             '{identifier: $id, agents: $ag, since_epoch: $e}' > "$_sp_tmp" 2>/dev/null \
-           && mv -f "$_sp_tmp" "$STOP_PENDING_FILE" 2>/dev/null; then
-          _recorded=1
-        else
-          rm -f "$_sp_tmp" 2>/dev/null
-        fi
-      fi ;;
-    esac
-    _waited=$((_now - _since))
-    if [ "$_recorded" -ne 1 ]; then
-      printf 'stride-stop-gate: a stride subagent is running for %s, but its wait could not be recorded, so it cannot be time-bounded; applying the gate\n' "$HELD_IDENT" >&2
-    elif [ "$_waited" -ge 0 ] && [ "$_waited" -le "$STOP_PENDING_MAX_SECS" ]; then
-      printf 'stride-stop-gate: permitting the stop: %s still holds a claim and a stride subagent is still running: %s. Its completion re-invokes the session, and this gate applies again then.\n' "$HELD_IDENT" "$_pending" >&2
-      exit 0
-    else
-      printf 'stride-stop-gate: a stride subagent has been pending for %s for over %s seconds; treating it as hung and applying the gate\n' "$HELD_IDENT" "$STOP_PENDING_MAX_SECS" >&2
-    fi
-  else
-    rm -f "$STOP_PENDING_FILE" 2>/dev/null
-  fi
+  # (W2255) A stride subagent is still running while this claim is held:
+  # permit_if_subagent_running, above, says why and how it is bounded.
+  permit_if_subagent_running "$HELD_IDENT" "still holds a claim"
 
   # --- The bounded call, bounded the same three ways as the one below ---
   command -v curl > /dev/null 2>&1 || permit_undetermined "curl is not available"
@@ -773,6 +810,14 @@ esac
 [ "${#COMPLETED_IDENT}" -le 64 ] \
   || permit_undetermined "the completed identifier is longer than 64 characters"
 
+# (W3324) A stride subagent still running after a completion -- a dispatcher's
+# stride:task-runner above all -- is the agent waiting for its own work, not an
+# agent walking away from the queue. The same check, window and record as the
+# held-claim branch; it comes after state 2, which needs no exemption, and
+# before the network leg, so a deferred stop makes no API call and spends none
+# of the re-block budget.
+permit_if_subagent_running "$COMPLETED_IDENT" "completed with no claim after it"
+
 # --- The network leg, reached only when the local evidence already says block ---
 command -v curl > /dev/null 2>&1 || permit_undetermined "curl is not available"
 
@@ -789,9 +834,31 @@ fi
 # fast against a black-holed host. The hooks.json timeout is an independent
 # third bound, and a harness kill exits non-2, which permits.
 # curl's own stderr is discarded so it can never reach this hook's stderr.
-_resp=$(curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-  -H "Authorization: Bearer $_token" \
-  "$_api_base/api/tasks/next?response_view=slim" 2>/dev/null || printf '')
+next_get() {
+  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
+    -H "Authorization: Bearer $_token" \
+    "$_api_base$1" 2>/dev/null || printf ''
+}
+
+# (W3324) The session's skip list rides on the request as exclude=, exactly as
+# the ready wait sends it: only when the file exists, only the helper's own
+# validated output, and only identifiers and commas, or nothing. No skip file
+# means the request, and every answer below, is the one this gate always made.
+_excl=''
+if [ -f "$SKIP_FILE" ]; then
+  _excl=$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null || printf '')
+  case "$_excl" in *[!A-Za-z0-9,]*) _excl='' ;; esac
+fi
+_next_path="/api/tasks/next?response_view=slim"
+[ -z "$_excl" ] || _next_path="$_next_path&exclude=$_excl"
+_resp=$(next_get "$_next_path")
+# A server that refuses exclude= (422) is asked once more without it; the
+# whole-list check below still keeps a skipped task from being named. This is
+# the one path with a second call. A 422 is a fast answer, and should the pair
+# outrun the hooks.json timeout, the harness kill exits non-2, which permits.
+if [ -n "$_excl" ] && [ "${_resp##*$'\n'}" = "422" ]; then
+  _resp=$(next_get "/api/tasks/next?response_view=slim")
+fi
 
 # --- AC4: transport failure, DNS failure, or timeout ---
 [ -n "$_resp" ] || permit_undetermined "the API could not be reached, or the request timed out"
@@ -846,6 +913,21 @@ esac
 # same input silent on one half and reported on the other.
 [ "${#NEXT_IDENT}" -le 64 ] \
   || permit_undetermined "the next task identifier is longer than 64 characters"
+
+# (W3324) Never name a skipped task claimable. An older server ignores
+# exclude=, and exclude= carries only the 50 most recent entries, so the answer
+# is checked against the whole live list, as the ready wait checks it. A hit
+# means nothing claimable remains outside this session's skip list. Before the
+# re-block guard, so it spends none of the budget.
+if [ -f "$SKIP_FILE" ]; then
+  _next_up=$(printf '%s' "$NEXT_IDENT" | tr '[:lower:]' '[:upper:]')
+  while read -r _sk _rest; do
+    [ "$_sk" = "$_next_up" ] \
+      && permit_state "1 (no claimable task remains outside this session's skip list)"
+  done <<SKIPPED
+$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" list 2>/dev/null)
+SKIPPED
+fi
 
 # --- The re-block guard ---
 _count=$(read_block_count "$COMPLETED_IDENT")

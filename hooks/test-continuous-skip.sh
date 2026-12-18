@@ -277,6 +277,15 @@ run_suite() {
   line sess-A W301 failed 0 "$NOW"
   run_skip sess-A exclude
   assert_eq "[$tag] a byte-order mark on the first line is not part of the session id" "W300,W301" "$OUT"
+  # An ignorable character in the session id or the reason is a different
+  # value on both halves: PowerShell compares them ordinally, as bash does.
+  new_project
+  mkdir -p "$PROJ/.stride"
+  line "sess-A$(printf '\xE2\x80\x8B')" W310 failed 0 "$NOW"
+  line sess-A W311 "fai$(printf '\xC2\xAD')led" 0 "$NOW"
+  line sess-A W312 failed 0 "$NOW"
+  run_skip sess-A exclude
+  assert_eq "[$tag] an ignorable character in the session id or reason is not a match" "W312" "$OUT"
   if [ "$IMPL" = sh ]; then
     new_project
     for i in $(seq 1 55); do run_skip sess-A add "K$i" failed; done

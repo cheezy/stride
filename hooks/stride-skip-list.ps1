@@ -82,9 +82,13 @@ function Get-SkipLive {
         # Tabs are field separators; runs of them collapse, as bash's read does.
         $f = @($line -split "`t+" | Where-Object { $_ -ne '' })
         if ($f.Count -ne 5) { continue }
-        if ($f[0] -cne $me) { continue }
+        # Ordinal, not -cne/-cnotcontains: those compare by culture and ignore
+        # NUL, U+00AD, U+200B and U+FEFF, which bash's exact match rejects (W3324).
+        if (-not [string]::Equals($f[0], $me, [StringComparison]::Ordinal)) { continue }
         if (-not (Test-SkipIdent $f[1])) { continue }
-        if ($SkipReasons -cnotcontains $f[2]) { continue }
+        $reasonOk = $false
+        foreach ($r in $SkipReasons) { if ([string]::Equals($r, $f[2], [StringComparison]::Ordinal)) { $reasonOk = $true } }
+        if (-not $reasonOk) { continue }
         if (-not (Test-SkipEpoch $f[3]) -or -not (Test-SkipEpoch $f[4])) { continue }
         $recheck = [long]$f[3]
         if ($recheck -ne 0 -and $recheck -le $now) { continue }

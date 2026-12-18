@@ -359,6 +359,9 @@ for _odd in 'stride:task-runner\u0000' 'stride:task-runner\u200b' 'stride:task-\
     "\"background_tasks\":[{\"id\":\"n1\",\"type\":\"subagent\",\"status\":\"running\",\"agent_type\":\"$_odd\"}]"
 done
 new_project; completed
+run_gate "$L: control, a task type with an ignorable character" block-claimable "$SID" \
+  '"background_tasks":[{"id":"n1","type":"sub\u00adagent","status":"running","agent_type":"stride:task-runner"}]'
+new_project; completed
 run_gate "$L: control, a status with an ignorable character" block-claimable "$SID" \
   '"background_tasks":[{"id":"n1","type":"subagent","status":"run\u00adning","agent_type":"stride:task-runner"}]'
 new_project; completed; pending_seed W9000 r1 3600

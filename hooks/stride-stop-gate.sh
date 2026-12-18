@@ -387,9 +387,12 @@ permit_if_subagent_running() {
     _pending_ids=${_pending#*$'\t'}
     _pending=${_pending%%$'\t'*}
     _now=$(date -u +%s)
-    _since=$(jq -r --arg id "$_ident" --arg ag "$_pending_ids" '
+    # A since_epoch later than now (a clock stepped back, a hand edit) is no
+    # record at all: it starts a fresh wait rather than reading as hung (W3324).
+    _since=$(jq -r --arg id "$_ident" --arg ag "$_pending_ids" --argjson now "$_now" '
       try (if type == "object" and .identifier == $id and .agents == $ag
               and ((.since_epoch | type) == "number") and .since_epoch >= 0
+              and .since_epoch <= $now
               and .since_epoch == (.since_epoch | floor)
            then .since_epoch else empty end) catch empty' "$STOP_PENDING_FILE" 2>/dev/null || printf '')
     _recorded=1

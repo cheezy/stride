@@ -182,7 +182,13 @@ live_entries() {
   [ -f "$SKIP_FILE" ] || return 0
   me=$(current_sid)
   now=$(now_epoch)
+  local first=1
   while IFS="$TAB" read -r sid id reason recheck added extra || [ -n "${sid:-}" ]; do
+    # A UTF-8 byte-order mark on the first line (Windows PowerShell 5.1's
+    # Out-File writes one) is not part of the session id; the .ps1 reader
+    # drops it too, so both halves agree on the file (W3324).
+    [ "$first" = 1 ] && sid=${sid#$'\xEF\xBB\xBF'}
+    first=0
     added=${added%$'\r'}
     extra=${extra%$'\r'}
     [ -z "$extra" ] || continue

@@ -223,8 +223,13 @@ function Exit-IfSubagentRunning {
                     $props = $bt.PSObject.Properties.Name
                     if (-not (($props -contains 'type') -and ($props -contains 'status') -and ($props -contains 'agent_type') -and ($props -contains 'id'))) { continue }
                     if (($bt.type -isnot [string]) -or ($bt.status -isnot [string]) -or ($bt.agent_type -isnot [string]) -or ($bt.id -isnot [string])) { continue }
-                    if (($bt.type -cne 'subagent') -or ($bt.status -cne 'running')) { continue }
-                    if ($pendingTypes -cnotcontains $bt.agent_type) { continue }
+                    # Ordinal, not -cne/-cnotcontains: those compare by culture and ignore
+                    # NUL, U+00AD and U+200B, which bash's exact jq match rejects (W3324).
+                    if (-not [string]::Equals($bt.type, 'subagent', [StringComparison]::Ordinal) -or
+                        -not [string]::Equals($bt.status, 'running', [StringComparison]::Ordinal)) { continue }
+                    $typeKnown = $false
+                    foreach ($pt in $pendingTypes) { if ([string]::Equals($pt, $bt.agent_type, [StringComparison]::Ordinal)) { $typeKnown = $true } }
+                    if (-not $typeKnown) { continue }
                     if ($bt.id -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { continue }
                     $pending += ('{0} ({1})' -f $bt.agent_type, $bt.id)
                     $pendingIds += $bt.id
@@ -253,7 +258,8 @@ function Exit-IfSubagentRunning {
                         ($spNames -contains 'since_epoch') -and ($sp.identifier -is [string]) -and ($sp.agents -is [string]) -and
                         ($sp.identifier -ceq $Ident) -and ($sp.agents -ceq $agentsKey)) {
                         $e = $sp.since_epoch
-                        if ((($e -is [int]) -or ($e -is [long]) -or (($e -is [double]) -and ([math]::Floor($e) -eq $e))) -and $e -ge 0) {
+                        # A since_epoch later than now is no record: a fresh wait, not a hung one (W3324).
+                        if ((($e -is [int]) -or ($e -is [long]) -or (($e -is [double]) -and ([math]::Floor($e) -eq $e))) -and $e -ge 0 -and $e -le $nowEpoch) {
                             $since = [long]$e
                         }
                     }

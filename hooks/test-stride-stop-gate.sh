@@ -206,6 +206,9 @@ run_gate() {
     # The block counter is per project; reset it so the second half sees the
     # same first refusal the bash half did.
     rm -f "$PROJ/.stride/.stop-gate-blocks"
+    # BEFORE_PS re-seeds a fixture the bash half rewrote, so the PowerShell
+    # half meets the same input rather than bash's repair of it.
+    [ -z "${BEFORE_PS:-}" ] || eval "$BEFORE_PS"
     local ps_rc
     PS_OUT=$(printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$PROJ" pwsh -NoProfile -File "$GATE_PS1" 2> "$TMP_ROOT/ps.err")
     ps_rc=$?
@@ -340,6 +343,24 @@ new_project; completed; pending_seed W8999 r1 60
 run_gate "$L: a wait inside its window continues" subagent-permit "$SID" "$RUNNER"
 assert_eq "$L: and keeps its start" "$((NOW - 60))" \
   "$(jq -r '.since_epoch' "$PROJ/.stride/.stop-pending-since.json" 2>/dev/null)"
+# A since_epoch later than now (a clock stepped back) is a fresh wait, never
+# "hung": the gate must not push a claim while the runner is still listed.
+new_project; completed; pending_seed W8999 r1 -5000
+BEFORE_PS='pending_seed W8999 r1 -5000' \
+  run_gate "$L: a wait recorded in the future starts afresh" subagent-permit "$SID" "$RUNNER"
+lacks "$L: and is not called hung" "treating it as hung" "$SH_ERR$PS_ERR"
+[ "$(jq -r '.since_epoch' "$PROJ/.stride/.stop-pending-since.json" 2>/dev/null)" -le "$(date -u +%s)" ] \
+  && pass "$L: and the record is rewritten to now" || fail "$L: and the record is rewritten to now"
+# Exact matches on both halves: an allowed type with an ignorable code point
+# (NUL, zero-width space, soft hyphen) is not a stride agent, in bash or pwsh.
+for _odd in 'stride:task-runner\u0000' 'stride:task-runner\u200b' 'stride:task-\u00adrunner'; do
+  new_project; completed
+  run_gate "$L: control, an agent type with an ignorable character ($_odd)" block-claimable "$SID" \
+    "\"background_tasks\":[{\"id\":\"n1\",\"type\":\"subagent\",\"status\":\"running\",\"agent_type\":\"$_odd\"}]"
+done
+new_project; completed
+run_gate "$L: control, a status with an ignorable character" block-claimable "$SID" \
+  '"background_tasks":[{"id":"n1","type":"subagent","status":"run\u00adning","agent_type":"stride:task-runner"}]'
 new_project; completed; pending_seed W9000 r1 3600
 run_gate "$L: a held-claim record for another task starts a new window" subagent-permit "$SID" "$RUNNER"
 assert_eq "$L: and the record now names the completed task" "W8999" \

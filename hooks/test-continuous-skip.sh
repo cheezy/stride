@@ -268,6 +268,15 @@ run_suite() {
   assert_eq "[$tag] exclude prints a comma list of live entries" "W1,W3" "$OUT"
   assert_true "[$tag] exclude: one line of identifiers and commas" \
     sh -c "printf '%s\n' '$OUT' | grep -qE '^[A-Z]{1,10}[0-9]{1,10}(,[A-Z]{1,10}[0-9]{1,10})*\$'"
+  # --- a UTF-8 byte-order mark on the first line (W3324) --------------------
+  # Windows PowerShell 5.1's Out-File writes one; both halves must read past it.
+  new_project
+  mkdir -p "$PROJ/.stride"
+  printf '\xEF\xBB\xBF' > "$SKIPF"
+  line sess-A W300 failed 0 "$NOW"
+  line sess-A W301 failed 0 "$NOW"
+  run_skip sess-A exclude
+  assert_eq "[$tag] a byte-order mark on the first line is not part of the session id" "W300,W301" "$OUT"
   if [ "$IMPL" = sh ]; then
     new_project
     for i in $(seq 1 55); do run_skip sess-A add "K$i" failed; done

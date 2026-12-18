@@ -4080,29 +4080,6 @@ function Start-HeartbeatChild {
 # The reason codes are $script:StrideStepReasonCodes, the D484 guard's list.
 $script:StrideStepEventNames = @('explorer', 'planner', 'implementation', 'reviewer')
 
-# (W3273) A JSON string literal in jq's escaping, the canon the bash twin gets
-# from jq's tojson: \" \\ \b \f \n \r \t, \u00xx (lowercase) for any other
-# control character and DEL, and every other character as itself.
-function ConvertTo-StrideJsonString {
-    param([string]$Text)
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    foreach ($ch in $Text.ToCharArray()) {
-        $c = [int]$ch
-        if ($c -eq 34) { [void]$sb.Append('\"') }
-        elseif ($c -eq 92) { [void]$sb.Append('\\') }
-        elseif ($c -eq 8) { [void]$sb.Append('\b') }
-        elseif ($c -eq 12) { [void]$sb.Append('\f') }
-        elseif ($c -eq 10) { [void]$sb.Append('\n') }
-        elseif ($c -eq 13) { [void]$sb.Append('\r') }
-        elseif ($c -eq 9) { [void]$sb.Append('\t') }
-        elseif ($c -lt 32 -or $c -eq 127) { [void]$sb.Append('\u' + $c.ToString('x4')) }
-        else { [void]$sb.Append($ch) }
-    }
-    [void]$sb.Append('"')
-    return $sb.ToString()
-}
-
 # (W3273) The first $Max code points of $Text, as the server counts them and as
 # jq slices: a surrogate pair is one code point, never split.
 function Get-StrideCodePointPrefix {
@@ -4248,7 +4225,9 @@ function Invoke-StrideStepPost {
         Start-HeartbeatChild -ChildArgs @('step-send', $c.TaskId, $c.ClaimId, $Step) -Name 'step-child'
         return
     }
-    $body = New-HeartbeatBody -ClaimId $c.ClaimId -Agent $c.Agent -Version (Get-StridePluginVersion) -Events $Events
+    # A step post names no agent (the heartbeat already does): it carries the
+    # claim id, the events and the plugin version only.
+    $body = New-HeartbeatBody -ClaimId $c.ClaimId -Agent '' -Version (Get-StridePluginVersion) -Events $Events
     Invoke-StrideActivityPost -TaskId $c.TaskId -ClaimId $c.ClaimId -Body $body -Url $auth.Url -Token $auth.Token -Label $Step
 }
 
@@ -4260,8 +4239,7 @@ function Send-StrideStepChild {
     if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z' -or $Step -cne 'claim') { return }
     $auth = Read-HeartbeatAuth
     if (-not $auth.Url -or -not $auth.Token) { return }
-    $cache = Read-HeartbeatCache
-    $body = New-HeartbeatBody -ClaimId $ClaimId -Agent $cache.Agent -Version (Get-StridePluginVersion) `
+    $body = New-HeartbeatBody -ClaimId $ClaimId -Agent '' -Version (Get-StridePluginVersion) `
         -Events '{"step":"claim","state":"finished"}'
     Invoke-StrideActivityPost -TaskId $TaskId -ClaimId $ClaimId -Body $body -Url $auth.Url -Token $auth.Token -Label $Step
 }
@@ -4288,6 +4266,9 @@ function Invoke-StrideStepClaim {
 # request, in the foreground so it lands while the claim is still held.
 function Invoke-StrideStepComplete {
     param([string]$TaskId, [string]$PayloadFile)
+    # A completion URL with no numeric task id (an identifier or a variable)
+    # cannot be matched to the cached claim, so it sends nothing.
+    if ($TaskId -cnotmatch '^[0-9]+$') { return }
     $events = '{"step":"complete","state":"started"}'
     $skipped = Get-StrideSkippedStepEvents -Path $PayloadFile
     if ($skipped) { $events += ',' + $skipped }

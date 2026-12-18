@@ -1155,15 +1155,21 @@ stride_heartbeat_deliver_notice() {
 # stamp, since it proved the claim alive just as a heartbeat would.
 stride_heartbeat_send() {
   local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5" _label="${6:-}"
-  local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err _who _now
+  local _dir="$PROJECT_DIR/.stride" _resp _bodyf _code _rc _err _who _now
   _who="task=$_tid${_label:+ step=$_label}"
   command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "$_who error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
+  # (W3273) The body reaches curl from a 0600 file, never its argv: a step
+  # post's body holds agent-written reasons, which argv would show to any
+  # local user listing processes for as long as the post runs.
+  _bodyf=$(umask 077 && mktemp "$_dir/.heartbeat-body.XXXXXX" 2>/dev/null) || { rm -f "$_resp"; return 0; }
+  printf '%s' "$_body" > "$_bodyf" 2>/dev/null || { rm -f "$_resp" "$_bodyf"; return 0; }
   _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
     --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
-    -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
+    -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
     -o "$_resp" -w '%{http_code}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
   _rc=$?
+  rm -f "$_bodyf" 2>/dev/null
   case "$_code" in
     [0-9][0-9][0-9]) : ;;
     *) _code=000 ;;
@@ -1376,7 +1382,7 @@ stride_step_mark() {
 # recorded, a missing auth file or an opt-out sends nothing. Never fails.
 stride_step_post() {
   local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}"
-  local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _agent="" _seen _f _url _tok _body
+  local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _seen _f _url _tok _body
   [ -f "$STRIDE_MD" ] || return 0
   stride_live_reporting_env_off && return 0
   [ -f "$ENV_CACHE" ] || return 0
@@ -1384,8 +1390,6 @@ stride_step_post() {
   _tid=${_out%%$'\n'*}
   _rest=${_out#*$'\n'}
   _cid=${_rest%%$'\n'*}
-  _agent=${_rest#*$'\n'}
-  _agent=${_agent%%$'\n'*}
   case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
   case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
   [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
@@ -1403,7 +1407,9 @@ stride_step_post() {
   _tok=$(stride_heartbeat_auth_token)
   [ -n "$_url" ] && [ -n "$_tok" ] || return 0
   stride_step_mark "$_tid" "$_cid" "$_step" || return 0
-  _body=$(stride_heartbeat_body "$_cid" "$_agent" "$(stride_plugin_version)" "$_events")
+  # A step post names no agent (the heartbeat already does): it carries the
+  # claim id, the events and the plugin version only.
+  _body=$(stride_heartbeat_body "$_cid" "" "$(stride_plugin_version)" "$_events")
   if [ "$_mode" = "bg" ]; then
     # Every fd redirected, as for the heartbeat: a child holding the caller's
     # stdout would make the caller wait for the post after all.
@@ -1439,6 +1445,9 @@ stride_step_post_claim() {
 # completion URL, or empty when the URL carries none.
 stride_step_post_complete() {
   local _events='{"step":"complete","state":"started"}' _skipped
+  # A completion URL with no numeric task id (an identifier or a variable)
+  # cannot be matched to the cached claim, so it sends nothing.
+  case "${1:-}" in '' | *[!0-9]*) return 0 ;; esac
   _skipped=$(stride_step_skipped_events "${2:-}")
   [ -n "$_skipped" ] && _events="$_events,$_skipped"
   stride_step_post "${1:-}" complete "$_events" fg

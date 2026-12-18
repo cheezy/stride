@@ -15503,7 +15503,7 @@ foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../.claude-plug
     if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g54Ver = $Matches[1]; break }
 }
 $g54Client = '"client":{"plugin":"stride","version":"' + $g54Ver + '"}'
-$g54Head = '{"claim_id":777,"agent_name":"Claude Opus 5.5","events":['
+$g54Head = '{"claim_id":777,"events":['
 $g54ClaimBody = $g54Head + '{"step":"claim","state":"finished"}],' + $g54Client + '}'
 $g54DoneBody = $g54Head + '{"step":"complete","state":"started"},' + $g54Skips + '],' + $g54Client + '}'
 $g54BareBody = $g54Head + '{"step":"complete","state":"started"}],' + $g54Client + '}'
@@ -15600,6 +15600,11 @@ $g54D = New-G54Project 'f2'
 $g54R = Invoke-G54Complete $g54D -Data '@-'
 Assert-Eq "54f: a payload that is no file still sends complete started alone" "1|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
 Reset-G54
+$g54D = New-G54Project 'f3'
+[IO.File]::WriteAllText((Join-Path $g54D 'p.json'), '{"workflow_steps":[]}')
+$g54R = Invoke-G54Complete $g54D
+Assert-Eq "54f: an empty workflow_steps sends complete started alone" "1|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
+Reset-G54
 $g54D = New-G54Project 'f4'
 [IO.File]::WriteAllText((Join-Path $g54D '.stride.md'), "## after_doing`n`n``````bash`nexit 1`n```````n")
 [IO.File]::WriteAllText((Join-Path $g54D 'p.json'), '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1}]}')
@@ -15613,7 +15618,7 @@ $g54R = Invoke-G54Complete $g54D
 Assert-Eq "54g: a hanging server never fails the completion hook" '0' ([string]$g54R.ExitCode)
 # Measured against 54f's completion with a server that answers, because the
 # hook's own changed-files upload, which this stand-in serves slowly, is in both.
-Assert-Eq "54g: and adds no more than the 2-second limit ($($g54R.Ms) ms against $g54DoneFastMs ms)" 'True' ([string](($g54R.Ms - $g54DoneFastMs) -lt 3500))
+Assert-Eq "54g: and adds under 3.5 s (the 2-second limit plus pwsh jitter) to an answered completion ($($g54R.Ms) ms against $g54DoneFastMs ms)" 'True' ([string](($g54R.Ms - $g54DoneFastMs) -lt 3500))
 Assert-Contains "54g: the timeout is logged without the body" 'task=4242 step=complete http=000' `
     ([string](Get-Content -Raw (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue))
 $g54D = New-G54Project 'g2'
@@ -15654,6 +15659,9 @@ Assert-G54None 'a plain-http API that is not loopback' $g54D
 $g54D = New-G54Project 'h-other'
 $null = Invoke-G54Complete $g54D -TaskId '999'
 Assert-G54None 'a completion of a task the cache does not name' $g54D
+$g54D = New-G54Project 'h-ident'
+$null = Invoke-G54Complete $g54D -TaskId 'W9001'
+Assert-G54None 'a completion URL with no numeric task id' $g54D
 $g54D = New-G54Project 'h-done'
 [IO.File]::WriteAllText((Join-Path $g54D '.stride/.heartbeat-stopped'), "4242:777`n")
 $null = Invoke-G54Complete $g54D
@@ -15714,7 +15722,7 @@ $g54B = [string](Get-G54Last).body
 Assert-Eq "54k: the body has no token, command text or payload field but the steps" 'False|False|False' `
     "$($g54B.Contains($g54Token))|$($g54B.Contains('G54CMDSENTINEL'))|$($g54B.Contains('G54SUMSENTINEL'))"
 $g54Obj = $g54B | ConvertFrom-Json
-$g54Keys = @($g54Obj.PSObject.Properties.Name | Where-Object { $_ -cnotin @('claim_id', 'agent_name', 'events', 'client') })
+$g54Keys = @($g54Obj.PSObject.Properties.Name | Where-Object { $_ -cnotin @('claim_id', 'events', 'client') })
 $g54EvKeys = @($g54Obj.events | ForEach-Object { $_.PSObject.Properties.Name } | Where-Object { $_ -cnotin @('step', 'state', 'reason_code', 'reason') })
 Assert-Eq "54k: the body's keys are the report's own" '0|0' "$($g54Keys.Count)|$($g54EvKeys.Count)"
 $g54HbLog = [string](Get-Content -Raw (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue)

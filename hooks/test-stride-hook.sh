@@ -22293,7 +22293,8 @@ fi
 # complete, state: started} plus one skipped event per undispatched accepted
 # step, to POST /api/tasks/:id/activity. Driven against Group 84's stand-in
 # API. stride-hook.ps1's suite holds the same rows (Group 54) and asserts the
-# same literal bodies. It sits before Group 78, which must stay last.
+# same literal bodies, except 86j's racing claims and 86l's cross-script
+# comparison, which are bash-only. It sits before Group 78, which must stay last.
 echo ""
 suite_group_begin 86 "W3273 claim, complete and skipped step events (bash)"
 
@@ -22406,7 +22407,7 @@ else
   G84_API="http://127.0.0.1:$(cat "$G86_DIR/port" 2>/dev/null)"
   G84_ACT="$G84_SRV/api/tasks/4242/activity"
   G86_CLIENT='"client":{"plugin":"stride","version":"'"$G84_VER"'"}'
-  G86_HEAD='{"claim_id":777,"agent_name":"Claude Opus 5.5","events":['
+  G86_HEAD='{"claim_id":777,"events":['
   G86_CLAIM_BODY="$G86_HEAD"'{"step":"claim","state":"finished"}],'"$G86_CLIENT"'}'
   G86_DONE_BODY="$G86_HEAD"'{"step":"complete","state":"started"},'"$G86_SKIPS"'],'"$G86_CLIENT"'}'
   G86_BARE_BODY="$G86_HEAD"'{"step":"complete","state":"started"}],'"$G86_CLIENT"'}'
@@ -22486,6 +22487,8 @@ else
   assert_eq "86f: after after_doing ran" "yes" "$(g86_has "$G86_D/after-doing.log")"
   assert_eq "86f: complete started, then the skips in payload order" "$G86_DONE_BODY" "$(g84_last .body)"
   assert_eq "86f: the sent marker is left" "yes" "$(g86_has "$G86_D/.stride/.step-sent.4242.777.complete")"
+  assert_eq "86f: the 0600 body file the post fed to curl is removed" "" \
+    "$(cd "$G86_D/.stride" && ls -a | grep '^\.heartbeat-body\.' || :)"
   g84_reset
   G86_D=$(g86_proj f2)
   g86_complete "$G86_D" "$HOOK_SCRIPT" "@-"
@@ -22557,6 +22560,9 @@ else
   g84_reset; G86_D=$(g86_proj h-other)
   g86_complete "$G86_D" "$HOOK_SCRIPT" "@p.json" 999
   g86_none "a completion of a task the cache does not name" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-ident)
+  g86_complete "$G86_D" "$HOOK_SCRIPT" "@p.json" W9001
+  g86_none "a completion URL with no numeric task id" "$G86_D"
   g84_reset; G86_D=$(g86_proj h-done)
   printf '4242:777\n' > "$G86_D/.stride/.heartbeat-stopped"
   g86_complete "$G86_D"
@@ -22613,12 +22619,25 @@ else
   assert_eq "86k: the body has no token, command text or payload field but the steps" "no|no|no" \
     "$(g86_in "$_g86_req" "$G84_TOKEN")|$(g86_in "$_g86_req" G86CMDSENTINEL)|$(g86_in "$_g86_req" G86SUMSENTINEL)"
   assert_eq "86k: the body's keys are the report's own" "true" \
-    "$(printf '%s' "$_g86_req" | jq '(keys - ["agent_name","claim_id","client","events"]) == [] and ([.events[] | keys[]] - ["reason","reason_code","state","step"]) == []')"
+    "$(printf '%s' "$_g86_req" | jq '(keys - ["claim_id","client","events"]) == [] and ([.events[] | keys[]] - ["reason","reason_code","state","step"]) == []')"
   assert_eq "86k: the log never holds a reason" "no" \
     "$(grep -q G86REASONSENTINEL "$G86_D/.stride/heartbeat.log" 2>/dev/null && echo yes || echo no)"
   assert_eq "86k: and the log has the failure" "yes" \
     "$(grep -q 'task=4242 step=complete http=500' "$G86_D/.stride/heartbeat.log" 2>/dev/null && echo yes || echo no)"
   rm -f "$G84_ACT.status"
+  # The body reaches curl from a file, never its argv, which any local user
+  # can list: a curl stand-in on PATH records its arguments, then runs curl.
+  g84_reset
+  G86_SHIM="$G84_DIR/shim86"; mkdir -p "$G86_SHIM"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$@" >> "%s"\nexec "%s" "$@"\n' "$G86_SHIM/argv.log" "$(command -v curl)" > "$G86_SHIM/curl"
+  chmod +x "$G86_SHIM/curl"
+  G86_D=$(g86_proj k2); G86_ENV="PATH=$G86_SHIM:$PATH"
+  g86_complete "$G86_D"
+  G86_ENV=""
+  assert_eq "86k: the post went through the curl stand-in" "1|yes" \
+    "$G86_N|$(grep -q '/api/tasks/4242/activity' "$G86_SHIM/argv.log" 2>/dev/null && echo yes || echo no)"
+  assert_eq "86k: curl's argv never holds the body or a reason" "no|no" \
+    "$(grep -q G86REASONSENTINEL "$G86_SHIM/argv.log" && echo yes || echo no)|$(grep -q '"claim_id"' "$G86_SHIM/argv.log" && echo yes || echo no)"
 
   # --- 86l (matrix: Identical bytes across runtimes; criterion 6) ---
   if command -v pwsh > /dev/null 2>&1; then

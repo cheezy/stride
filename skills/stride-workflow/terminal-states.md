@@ -274,8 +274,8 @@ None of the following is an explicit halt:
 - The user going quiet, or the session having run a long time.
 - Any inference from tone, or from the absence of an instruction.
 - A hook failure, a test failure, or a review rejection. Those are state 4 at
-  most, and only when genuinely unrecoverable; in continuous mode they skip
-  the task instead ([A skipped task is not a terminal state](#a-skipped-task-is-not-a-terminal-state)).
+  most, and only when genuinely unrecoverable; in continuous mode a hook or
+  test failure skips the task instead, and a review rejection is reworked ([A skipped task is not a terminal state](#a-skipped-task-is-not-a-terminal-state)).
 
 ## This is auditability, not enforcement
 

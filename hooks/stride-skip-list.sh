@@ -59,7 +59,22 @@
 
 set -u
 
-PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
+# Project root: CLAUDE_PROJECT_DIR, else the first ancestor of the working
+# directory that holds .stride.md, else the working directory. The walk starts
+# from the physical directory (pwd -P), so a `cd` into a nested repository or
+# through a symlink never writes a second, unread skip file. stride-wait.sh
+# resolves its root the same way.
+project_root() {
+  local start d
+  start=$(pwd -P 2>/dev/null || printf '%s' "$PWD")
+  d="$start"
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    [ -f "$d/.stride.md" ] && { printf '%s' "$d"; return; }
+    d=$(dirname "$d")
+  done
+  printf '%s' "$start"
+}
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(project_root)}"
 STRIDE_DIR="$PROJECT_DIR/.stride"
 SKIP_FILE="$STRIDE_DIR/.session-skip"
 USAGE='usage: stride-skip-list.sh add <IDENTIFIER> <reason> [+seconds|epoch] | list | exclude | clear'
@@ -108,7 +123,8 @@ is_epoch() {
 }
 
 now_epoch() {
-  if is_epoch "${STRIDE_SKIP_NOW:-}"; then printf '%s' "$STRIDE_SKIP_NOW"; else date +%s; fi
+  # 10# so a zero-padded test clock is read as decimal, never octal.
+  if is_epoch "${STRIDE_SKIP_NOW:-}"; then printf '%s' "$((10#$STRIDE_SKIP_NOW))"; else date +%s; fi
 }
 
 default_recheck() {
@@ -178,7 +194,9 @@ live_entries() {
     if [ "$((10#$recheck))" -ne 0 ] && [ "$((10#$recheck))" -le "$now" ]; then
       continue
     fi
-    printf '%s %s %s\n' "$id" "$reason" "$((10#$recheck))"
+    # Upper case, as the server writes identifiers, so a hand-edited
+    # lower-case line still matches the identifier a poll returns.
+    printf '%s %s %s\n' "$(printf '%s' "$id" | tr '[:lower:]' '[:upper:]')" "$reason" "$((10#$recheck))"
   done < "$SKIP_FILE"
 }
 

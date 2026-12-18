@@ -321,8 +321,9 @@ Seven values, exhaustive. A runner may not invent an eighth.
   consequence, stated plainly: the claim is probably still live (claims expire
   after 60 minutes) and the tree may be mid-edit, so **the dispatcher neither
   re-dispatches nor cleans up — it reports and stops.** In continuous mode it
-  skips the task instead and goes on, still without re-dispatching, unclaiming
-  or touching the tree until the runner has ended (W3323, [`optional-continuous-mode.md`](../skills/stride-workflow/optional-continuous-mode.md) § A task the loop cannot finish).
+  skips the task instead and goes on, still without re-dispatching and never
+  unclaiming (the claim lapses on its own), and without touching the tree
+  until the runner has ended (W3323, [`optional-continuous-mode.md`](../skills/stride-workflow/optional-continuous-mode.md) § A task the loop cannot finish).
 
 ---
 

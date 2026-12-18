@@ -122,6 +122,45 @@ run_suite() {
   done
   assert_eq "[$tag] refused calls leave the file unchanged" "$before" "$(cat "$SKIPF")"
 
+  # --- without CLAUDE_PROJECT_DIR the helper finds the root by .stride.md ----
+  new_project
+  : > "$PROJ/.stride.md"
+  mkdir -p "$PROJ/nested/deeper"
+  if [ "$IMPL" = ps1 ]; then
+    (cd "$PROJ/nested/deeper" && env CLAUDE_SESSION_ID=sess-A STRIDE_SKIP_NOW="$NOW" pwsh -NoProfile -File "$SKIP_PS1" add W21 failed >/dev/null 2>&1)
+  else
+    (cd "$PROJ/nested/deeper" && env CLAUDE_SESSION_ID=sess-A STRIDE_SKIP_NOW="$NOW" bash "$SKIP_SH" add W21 failed >/dev/null 2>&1)
+  fi
+  assert_eq "[$tag] from a nested directory the entry lands at the .stride.md root" "W21" "$(cut -f2 "$SKIPF" 2>/dev/null)"
+  assert_true "[$tag] from a nested directory no second skip file is written" test ! -e "$PROJ/nested/deeper/.stride"
+
+  # --- bash: a symlinked working directory still finds the .stride.md root ---
+  if [ "$IMPL" = sh ]; then
+    new_project
+    : > "$PROJ/.stride.md"
+    mkdir -p "$PROJ/nested"
+    ln -s "$PROJ/nested" "$TMP_ROOT/link.$$"
+    (cd "$TMP_ROOT/link.$$" && env CLAUDE_SESSION_ID=sess-A STRIDE_SKIP_NOW="$NOW" bash "$SKIP_SH" add W41 failed >/dev/null 2>&1)
+    assert_eq "[$tag] from a symlinked directory the entry lands at the root" "W41" "$(cut -f2 "$SKIPF" 2>/dev/null)"
+    rm -f "$TMP_ROOT/link.$$"
+  fi
+
+  # --- a zero-padded test clock is decimal, never octal ---------------------
+  new_project
+  if [ "$IMPL" = ps1 ]; then
+    (cd "$PROJ" && env CLAUDE_PROJECT_DIR="$PROJ" CLAUDE_SESSION_ID=sess-A STRIDE_SKIP_NOW=01000000000 pwsh -NoProfile -File "$SKIP_PS1" add W31 claim_blocked >/dev/null 2>&1)
+  else
+    (cd "$PROJ" && env CLAUDE_PROJECT_DIR="$PROJ" CLAUDE_SESSION_ID=sess-A STRIDE_SKIP_NOW=01000000000 bash "$SKIP_SH" add W31 claim_blocked >/dev/null 2>&1)
+  fi
+  assert_eq "[$tag] a zero-padded clock gives a decimal recheck" "1000000900" "$(cut -f4 "$SKIPF" 2>/dev/null)"
+
+  # --- a hand-edited lower-case line is listed in upper case ----------------
+  new_project
+  mkdir -p "$PROJ/.stride"
+  printf 'sess-A\tw21\tfailed\t0\t%s\n' "$NOW" > "$SKIPF"
+  run_skip sess-A exclude
+  assert_eq "[$tag] exclude prints a lower-case entry in upper case" "W21" "$OUT"
+
   # --- add reports a failed write as "not added", never as an error ---------
   new_project
   : > "$PROJ/.stride"
@@ -245,7 +284,7 @@ readme_para=$(grep '^\*\*When a task cannot be finished\.\*\*' "$README_DOC")
 cont_table=$(sed -n '/^#### A task the loop cannot finish/,/^### /p' "$CONT_DOC")
 for d in failed review_blocked abandoned hook_blocked not_implementable; do
   assert_true "README names the skip disposition <$d>" sh -c 'printf "%s" "$1" | grep -q "\`$2\`"' _ "$readme_para" "$d"
-  assert_true "optional-continuous-mode.md skips <$d>" sh -c 'printf "%s" "$1" | grep -q "\`$2\`"' _ "$cont_table" "$d"
+  assert_true "optional-continuous-mode.md skips <$d> (its Reason column)" sh -c 'printf "%s" "$1" | grep -q "| \`$2\` | "' _ "$cont_table" "$d"
 done
 # not_implementable is a failure.kind, so it sits in the `failed` row.
 for d in failed review_blocked abandoned hook_blocked; do
@@ -253,7 +292,7 @@ for d in failed review_blocked abandoned hook_blocked; do
     sh -c 'grep "^| \`$1\`" "$2" | grep -q "In continuous mode"' _ "$d" "$DISP_DOC"
 done
 assert_true "optional-dispatcher-mode.md skips <not_implementable> in its failed row" \
-  sh -c 'grep "^| \`failed\`" "$1" | grep -q "not_implementable"' _ "$DISP_DOC"
+  sh -c 'grep "^| \`failed\`" "$1" | grep -q "In continuous mode[^|]*not_implementable"' _ "$DISP_DOC"
 
 IMPL=sh run_suite
 if command -v pwsh >/dev/null 2>&1; then

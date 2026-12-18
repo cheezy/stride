@@ -70,7 +70,21 @@
 
 set -u
 
-PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
+# Project root: CLAUDE_PROJECT_DIR, else the first ancestor of the physical
+# working directory that holds .stride.md, else that directory, the rule
+# stride-skip-list.sh uses, so the stop file, the marker, the token and the
+# skip list are always read from the same place.
+project_root() {
+  local start d
+  start=$(pwd -P 2>/dev/null || printf '%s' "$PWD")
+  d="$start"
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    [ -f "$d/.stride.md" ] && { printf '%s' "$d"; return; }
+    d=$(dirname "$d")
+  done
+  printf '%s' "$start"
+}
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(project_root)}"
 STOP_FILE="$PROJECT_DIR/.stride/.continuous-stop"
 MARKER="$PROJECT_DIR/.stride/.orchestrator_active"
 SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"

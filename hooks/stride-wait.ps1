@@ -31,13 +31,15 @@
 
 $ErrorActionPreference = 'Continue'
 
-$ProjectDir = $env:CLAUDE_PROJECT_DIR
-if (-not $ProjectDir) { $ProjectDir = (Get-Location).Path }
+$script:NoExclude = $false
+. (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
+# The helper resolved the project root: CLAUDE_PROJECT_DIR, else the first
+# ancestor holding .stride.md, else the working directory. Using the same root
+# keeps the stop file, the marker, the token and the skip list together.
+$ProjectDir = $SkipProjectDir
 $StrideDir = Join-Path $ProjectDir '.stride'
 $StopFile = Join-Path $StrideDir '.continuous-stop'
 $Marker = Join-Path $StrideDir '.orchestrator_active'
-$script:NoExclude = $false
-. (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
 $Usage = 'usage: stride-wait.sh ready | review <task-id> <completed-at>'
 
 function Exit-WithLine {

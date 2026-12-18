@@ -91,6 +91,8 @@ STEP 1.5: Dispatcher Mode (Optional, Gated)
   Steps 2-8 are unchanged -- the runner executes them in its own context
   Every stop (any non-completed disposition) --> clear the activation marker per Step 8
     before ending the turn
+  Continuous mode: every STOP above except a session-wide error skips the task and goes on
+    (optional-continuous-mode.md § Errors and stopping); completed_needs_review waits
   |
   v
 STEP 2: Claim

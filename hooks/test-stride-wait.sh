@@ -550,6 +550,23 @@ test_skip_list_exclude() {
   assert_eq "$label: exit 5" 5 "$RC"
 }
 
+# A wait started in a nested directory with no CLAUDE_PROJECT_DIR finds the
+# project by .stride.md, as stride-skip-list.sh does, so it reads the same
+# skip list the helper writes.
+test_skip_list_nested_dir() {
+  local label="ready mode from a nested directory"
+  new_project
+  : > "$PROJ/.stride.md"
+  mkdir -p "$PROJ/nested/deeper"
+  skip_entry W21 failed 0
+  respond '200 {"data":{"identifier":"W21"}}'
+  OUT=$(cd "$PROJ/nested/deeper" && env -u CLAUDE_PROJECT_DIR PATH="$STUB:$PATH" \
+    STRIDE_WAIT_INTERVAL_S=1 STRIDE_WAIT_JITTER_S=0 STRIDE_WAIT_WINDOW_S=2 \
+    STRIDE_WAIT_LONG_POLL_S=0 bash "$WAIT" ready 2>"$STUB/stderr")
+  assert_eq "$label: a skipped identifier is never printed" "no task yet" "$OUT"
+  assert_true "$label: exclude= carries the root's skip list" grep -q 'exclude=W21' "$STUB/args"
+}
+
 test_ready_prints_identifier
 test_ready_window_ends
 test_review_newer_decision
@@ -571,6 +588,7 @@ test_long_poll
 test_token_handling
 test_config_and_usage
 test_skip_list_exclude
+test_skip_list_nested_dir
 
 echo
 echo "Results: $PASS passed, $FAIL failed"

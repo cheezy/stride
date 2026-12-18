@@ -22,7 +22,18 @@
 # Windows PowerShell 5.1 compatible.
 
 $SkipProjectDir = $env:CLAUDE_PROJECT_DIR
-if (-not $SkipProjectDir) { $SkipProjectDir = (Get-Location).Path }
+if (-not $SkipProjectDir) {
+    # The first ancestor holding .stride.md, else the working directory, so a
+    # cd into a nested repository never writes a second, unread skip file.
+    $SkipProjectDir = (Get-Location).Path
+    $d = $SkipProjectDir
+    while ($d) {
+        if (Test-Path -LiteralPath (Join-Path $d '.stride.md') -PathType Leaf) { $SkipProjectDir = $d; break }
+        $p = Split-Path -Parent $d
+        if (-not $p -or $p -eq $d) { break }
+        $d = $p
+    }
+}
 $SkipStrideDir = Join-Path $SkipProjectDir '.stride'
 $SkipFile = Join-Path $SkipStrideDir '.session-skip'
 $SkipUsage = 'usage: stride-skip-list.sh add <IDENTIFIER> <reason> [+seconds|epoch] | list | exclude | clear'
@@ -77,7 +88,7 @@ function Get-SkipLive {
         if (-not (Test-SkipEpoch $f[3]) -or -not (Test-SkipEpoch $f[4])) { continue }
         $recheck = [long]$f[3]
         if ($recheck -ne 0 -and $recheck -le $now) { continue }
-        $out += New-Object PSObject -Property @{ Id = $f[1]; Reason = $f[2]; Recheck = $recheck }
+        $out += New-Object PSObject -Property @{ Id = $f[1].ToUpperInvariant(); Reason = $f[2]; Recheck = $recheck }
     }
     return $out
 }

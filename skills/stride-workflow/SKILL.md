@@ -187,7 +187,7 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
 ## Step 1: Task Discovery
 
-**Call `GET /api/tasks/next?response_view=slim` to find the next available task.** It returns a summary (`identifier`, `type`, `complexity`, `dependencies`); an older server returns the full task, which also works. Review the full body from the Step 2 claim completely:
+**Call `GET /api/tasks/next?response_view=slim` to find the next available task** (continuous mode: `&exclude=` the skip list). It returns a summary (`identifier`, `type`, `complexity`, `dependencies`); an older server's full task also works. Review the full body from the Step 2 claim completely:
 - `title`, `description`, `why`, `what`
 - `acceptance_criteria` -- your definition of done
 - `key_files` -- which files you'll modify
@@ -237,7 +237,7 @@ If any condition is false, **skip this step entirely and run Steps 2–8 yoursel
 | The discovered task matches **Step 3 Branch A** (goal type, large complexity with no children, or a 25+ hour estimate) | Do **not** dispatch → Skip Step 1.5, run Steps 2–8 inline; Step 3 Branch A handles it |
 | The **Isolate** column of the Step 3 decision matrix says `NO — inline` (today: **small with 0-1 `key_files`**) | Do **not** dispatch → Skip Step 1.5, run Steps 2–8 inline. A dispatch re-pays a fixed ~92,000-token base that a task this size does not accumulate enough to repay; the matrix carries the arithmetic |
 | All three hold, Branch A does not apply, and the matrix says isolate | Dispatch **one** `stride:task-runner` for the discovered identifier, then act only on the record it returns |
-| Any record comes back | `completed` is the **only** value that continues the loop; `hook_blocked` may be re-dispatched **once**; every other value **stops and reports** (continuous mode: `completed_needs_review` waits for the review). The per-status dispositions and their prohibitions are in the sibling file, which you have already read by this point |
+| Any record comes back | `completed` is the **only** value that continues the loop; `hook_blocked` may be re-dispatched **once**; every other value **stops and reports** (continuous mode: `completed_needs_review` waits for the review); continuous mode skips a failure and goes on. Per-status rules: the sibling file, already read |
 | Any stop | Clear the activation marker per Step 8 before ending the turn |
 
 ---

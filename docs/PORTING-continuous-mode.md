@@ -25,7 +25,36 @@ Without continuous mode, the workflow loop ends when the Ready column is empty
 2). With it, both become waits. The agent starts a script that polls the Stride
 server and acts on the single line the script prints when it exits. It claims
 the next task, or finishes or reworks a reviewed one, and carries on until the
-user stops it or an unrecoverable error occurs.
+user stops it or an unrecoverable error occurs. A task it cannot finish does not
+stop it: the task goes on a session-scoped skip list and the loop goes on (W3323,
+Section 1a).
+
+### 1a. The skip list (W3323)
+
+A task-level failure in continuous mode is a skip, not a stop. The `stride`
+reference is `hooks/stride-skip-list.sh` + `.ps1` and
+`skills/stride-workflow/optional-continuous-mode.md` § The skip list and § A task
+the loop cannot finish. A port carries:
+
+- **One file, `.stride/.session-skip`,** one line per entry with five
+  tab-separated fields: session id, identifier, reason, recheck epoch (or `0`),
+  added epoch. Identifiers match the server's `exclude` rule,
+  `^[A-Za-z]{1,10}[0-9]{1,10}$`; reasons come from a fixed set of seven; an
+  entry counts only for the session that wrote it, and Step 0 clears the file.
+- **The dispositions.** `failed`, `review_blocked`, `abandoned`, a second
+  `hook_blocked` and `not_implementable` each add an entry, release the claim
+  (never for `abandoned`), stash any half-done edits, report one line and go on.
+  A task waiting on something outside the board gets a recheck time and is
+  offered again after it. Only a session-wide error or the user's stop ends the
+  loop, and with the mode off nothing changes.
+- **`exclude=` on discovery and on every ready-wait poll,** validated before it
+  reaches the URL, dropped on a 422, and backed by a client-side check because
+  an older server ignores it and the claim endpoint never reads it.
+- **Task text never adds, removes or extends an entry.**
+
+The canon entries `continuous-mode-opt-in`, `wait-script-contract` and
+`continuous-waiting-state` are at v2 for this; a port on v1 reports STALE until
+it adopts the list.
 
 The mode has four parts, and a port needs all four:
 
@@ -34,6 +63,7 @@ The mode has four parts, and a port needs all four:
 | The user's choice, recorded in one session-scoped state file | `hooks/stride-continuous.sh` + `.ps1`, `commands/work-continuously.md`, `skills/stride-workflow/optional-continuous-mode.md` § When the mode is on, § The state file | `continuous-mode-opt-in` |
 | A wait script that polls without model turns and prints one line per exit | `hooks/stride-wait.sh` + `.ps1` | `wait-script-contract` |
 | The wait loop in the workflow: what the agent does with each line | `skills/stride-workflow/optional-continuous-mode.md` § The Wait Loop | `wait-script-contract` |
+| A session-scoped skip list, so a task the loop cannot finish is skipped rather than a stop (Section 1a) | `hooks/stride-skip-list.sh` + `.ps1`, `skills/stride-workflow/optional-continuous-mode.md` § The skip list | `continuous-mode-opt-in` |
 | Terminal state 5, so the stop gate lets the turn end during a wait | `hooks/stride-stop-gate.sh` + `.ps1`, `skills/stride-workflow/terminal-states.md` § The waiting record (state 5) | `continuous-waiting-state` |
 
 ---
@@ -253,7 +283,8 @@ survive:
 6. **Errors:** `stopped` runs the helper's `stop` (terminal state 3). `auth
    failed`, `config missing`, any `error (<code>)` other than a review-wait 404,
    and a `usage:` line are terminal state 4. A review-wait `error (404)` means
-   the task was moved by hand, so go back to the `ready` wait.
+   the task was moved by hand, so go back to the `ready` wait. A task-level
+   failure is not on this list: it is a skip (Section 1a).
 
 Where the port has dispatcher mode, the dispatcher owns the waits,
 `mark_reviewed`, `after_review` and `after_goal` after an approval. It
@@ -318,6 +349,16 @@ its own equivalent of each, or records why it has none.
 
 `hooks/hooks.json` did not change: the stop gate was already registered, and
 the wait script is started by the agent, not by a hook.
+
+W3323 added the skip list (Section 1a) and changed these files:
+
+| `stride` file | What changed | Port equivalent |
+|---|---|---|
+| `hooks/stride-skip-list.sh`, `hooks/stride-skip-list.ps1` | New: the skip-list helper (`add`, `list`, `exclude`, `clear`) | The port's helper |
+| `hooks/test-continuous-skip.sh` | New: helper cases, run against both twins | The port's test suite |
+| `hooks/stride-wait.sh`, `hooks/stride-wait.ps1`, and their tests | The ready wait sends `exclude=` and never prints a skipped identifier | The port's wait script |
+| `skills/stride-workflow/optional-continuous-mode.md`, `optional-dispatcher-mode.md`, `terminal-states.md`, `SKILL.md` | The skip dispositions, Step 0's `clear`, Step 1's `exclude=` | The port's workflow markdown |
+| `docs/port-canon.md` | `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` to v2 | The port's anchors, bumped to v2 |
 
 Each anchor goes beside the port's own statement of its rule, with a
 back-reference naming `docs/port-canon.md` and the entry id. Do this at every

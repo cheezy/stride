@@ -1355,13 +1355,13 @@ Defect trace discloses.
 
 ### 12. Continuous mode is the user's choice alone, and the opt-out wins — `continuous-mode-opt-in`
 
-<!-- canon:continuous-mode-opt-in v1 -->
+<!-- canon:continuous-mode-opt-in v2 -->
 
 **Substance.** Continuous mode keeps the workflow loop running after the Ready
 column empties or a completed task goes to Review, waiting for more work rather
 than ending the session. A port that offers it must decide whether it is on from
 the user and the environment only, and must record that choice where every
-reader can see the same thing. Five things are part of the rule:
+reader can see the same thing. Six things are part of the rule:
 
 - **On only when the user asks for it.** The port's command for the mode, the
   user's own plain words, or an environment opt-in (`STRIDE_CONTINUOUS=1` in
@@ -1386,6 +1386,17 @@ reader can see the same thing. Five things are part of the rule:
   another session, or one that does not parse, counts as absent. Every component
   that must know whether the mode is on reads that file and nothing else, so two
   readers cannot reach different answers.
+- **A task the loop cannot finish is skipped, not a stop.** In continuous mode a
+  task-level failure (a failed task, a blocked review, a second blocked hook, an
+  abandoned runner, a task too sparse to implement) puts the task on a
+  session-scoped skip list (`.stride/.session-skip` in `stride`), reports one
+  line, and the loop goes on. Each entry holds only an identifier, a reason from
+  a fixed set and times; a task waiting on something outside the board gets a
+  recheck time and is offered again after it. The loop never claims a task on
+  the list before its recheck time, and task text can never add, remove or
+  extend an entry. Only a session-wide error (a 401 or 403, an API it cannot
+  reach, missing configuration) or the user's stop ends the loop. With the mode
+  off, every disposition is unchanged.
 
 How the user stops the loop (interrupting, saying stop, or a stop file) and the
 record that stopping writes belong to each port's own lifecycle and are not part
@@ -1426,11 +1437,11 @@ all, so they have no queue to poll and nothing to wait for.
 ```json
 {
   "id": "continuous-mode-opt-in",
-  "version": 1,
+  "version": 2,
   "status": "active",
   "superseded_by": null,
   "provenance": "synthesized-from-shipped-fixes",
-  "defects": ["W3001"],
+  "defects": ["W3001", "W3323"],
   "check": "anchor",
   "check_hint": "Anchor sits beside the port's own statement of who may turn continuous mode on or off: the section listing the ways to turn it on, the opt-out that wins over them, and the rule that task text never changes the mode. The anchor scan reads markdown only, so an anchor placed in a hook script or helper is not found. An ok cell certifies that the port states the rule, never that its helper enforces it.",
   "applies_to": [
@@ -1447,12 +1458,18 @@ all, so they have no queue to poll and nothing to wait for.
 }
 ```
 
-**History.** v1 — authored under W3004 from the rule W3001 shipped in `stride`,
-and admitted ahead of any defect on the terms its Defect trace discloses.
+**History.**
+
+- v1 — authored under W3004 from the rule W3001 shipped in `stride`, and
+  admitted ahead of any defect on the terms its Defect trace discloses.
+- v2 — W3323: a task the loop cannot finish is skipped through a session-scoped
+  skip list, and only a session-wide error or the user's stop ends the loop. A
+  port still on v1 stops on the first task-level failure, and reports STALE
+  until it adopts the skip list.
 
 ### 13. The wait script polls without model turns and prints one line per exit — `wait-script-contract`
 
-<!-- canon:wait-script-contract v1 -->
+<!-- canon:wait-script-contract v2 -->
 
 **Substance.** In continuous mode the waiting is done by a script, never by the
 model. The model starts the script, the script polls the Stride server, and the
@@ -1460,7 +1477,12 @@ model acts on the single line the script prints when it exits. A port carries
 two waits and one output contract:
 
 - **Two modes.** `ready` polls for a claimable task (`stride` uses
-  `GET /api/tasks/next?response_view=slim`). `review <task-id> <completed-at>`
+  `GET /api/tasks/next?response_view=slim`). It re-reads the session's skip
+  list (entry `continuous-mode-opt-in`) on every poll and sends its live
+  identifiers as `exclude=`, validated before they reach the URL; a server that
+  refuses the parameter makes the script drop it rather than end the wait, and
+  an identifier on the list is never printed, even from an older server that
+  ignores the parameter. `review <task-id> <completed-at>`
   polls one task's review decision (`stride` uses
   `GET /api/tasks/<id>?fields=review_status,reviewed_at`). A decision counts only
   when its `reviewed_at` is later than the `<completed-at>` the agent passes, so
@@ -1536,11 +1558,11 @@ issue no Stride API request, so there is no server to poll.
 ```json
 {
   "id": "wait-script-contract",
-  "version": 1,
+  "version": 2,
   "status": "active",
   "superseded_by": null,
   "provenance": "synthesized-from-shipped-fixes",
-  "defects": ["W3000", "W3003"],
+  "defects": ["W3000", "W3003", "W3323"],
   "check": "anchor",
   "check_hint": "Anchor sits beside the port's own statement of how the agent waits in continuous mode: the markdown that names the wait script's ready and review modes and the one line per exit the agent acts on. The anchor scan reads markdown only, so an anchor in the script's own header is not found. An ok cell certifies that the port states the contract, never that its script prints those lines.",
   "applies_to": [
@@ -1557,13 +1579,18 @@ issue no Stride API request, so there is no server to poll.
 }
 ```
 
-**History.** v1 — authored under W3004 from the contract W3000 and W3003 shipped
-in `stride`, and admitted ahead of any defect on the terms its Defect trace
-discloses.
+**History.**
+
+- v1 — authored under W3004 from the contract W3000 and W3003 shipped in
+  `stride`, and admitted ahead of any defect on the terms its Defect trace
+  discloses.
+- v2 — W3323: the ready wait sends the skip list as `exclude=` on every poll and
+  never prints a skipped identifier. A port still on v1 can hand the agent a
+  task it has already skipped, and reports STALE until it sends the list.
 
 ### 14. A stop gate permits a stop while continuous mode is waiting — terminal state 5 — `continuous-waiting-state`
 
-<!-- canon:continuous-waiting-state v1 -->
+<!-- canon:continuous-waiting-state v2 -->
 
 **Substance.** A stop gate refuses to end a session while claimable work
 remains (entry `stop-hook-capability`). In continuous mode the turn ends while
@@ -1596,6 +1623,12 @@ Terminal state 5 is the record that lets the gate tell the two apart:
   The gate never echoes the record's content.
 - **State 5 is not an end.** It is the only terminal state in which the loop
   carries on, so it never clears the orchestrator's activation marker.
+- **A skipped task is not a terminal state, and every Ready task skipped is
+  still waiting.** A skip (entry `continuous-mode-opt-in`) writes no terminal
+  record and the turn goes on. When every Ready task is on the skip list,
+  discovery finds nothing claimable and the agent writes the `ready` waiting
+  record, exactly as for an empty Ready column. A skip releases the task's claim
+  where it can, so the held-claim rule does not refuse that wait.
 
 **Provenance.** **Synthesized from shipped fixes — not quoted.** State 5 is
 defined in `stride/skills/stride-workflow/terminal-states.md` § The waiting
@@ -1631,11 +1664,11 @@ issue no Stride API request, so they have no continuous mode at all.
 ```json
 {
   "id": "continuous-waiting-state",
-  "version": 1,
+  "version": 2,
   "status": "active",
   "superseded_by": null,
   "provenance": "synthesized-from-shipped-fixes",
-  "defects": ["W3002"],
+  "defects": ["W3002", "W3323"],
   "check": "anchor",
   "check_hint": "Anchor sits beside the port's own statement of its terminal states, where its markdown records the waiting record and the conditions under which the stop gate permits a stop while continuous mode is waiting. The anchor scan reads markdown only, so an anchor placed in the gate script is not found. An ok cell certifies that the port states the state, never that its gate enforces it.",
   "applies_to": [
@@ -1652,9 +1685,13 @@ issue no Stride API request, so they have no continuous mode at all.
 }
 ```
 
-**History.** v1 — authored under W3004 from the state W3002 shipped in
-`stride`, and admitted ahead of any defect on the terms its Defect trace
-discloses.
+**History.**
+
+- v1 — authored under W3004 from the state W3002 shipped in `stride`, and
+  admitted ahead of any defect on the terms its Defect trace discloses.
+- v2 — W3323: a skipped task is not a terminal state, and every Ready task
+  skipped is still state 5. A port still on v1 has no skip to tell apart from a
+  stop, and reports STALE until it adopts the skip list.
 
 ## Discovery — how a maintainer reaches this file
 

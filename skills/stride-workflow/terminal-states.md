@@ -168,7 +168,7 @@ rm -f "$CLAUDE_PROJECT_DIR/.stride/.terminal-state.json"
 
 ## The waiting record (state 5)
 
-<!-- canon:continuous-waiting-state v1 -->
+<!-- canon:continuous-waiting-state v2 -->
 
 In continuous mode the loop never ends at state 1 or 2. Instead the agent
 writes this record and starts `stride-wait.sh` in the background, and the turn
@@ -235,6 +235,27 @@ unset or not identifier-shaped.
 rm -f "$CLAUDE_PROJECT_DIR/.stride/.continuous-waiting"
 ```
 
+## A skipped task is not a terminal state
+
+In continuous mode a task the loop cannot finish is skipped: it goes on the
+session's skip list, the user gets one line, and the turn carries on with the
+next task ([optional-continuous-mode.md](optional-continuous-mode.md) § A task
+the loop cannot finish). A skip writes no record here, keeps the activation
+marker, and is never one of the five states. When every Ready task is on the
+skip list, discovery finds nothing claimable, and the loop is waiting: state 5,
+`mode: "ready"`, exactly as for an empty Ready column.
+
+What still ends a continuous-mode session is the session-wide kind of failure,
+the one that would fail every task and not only the current one:
+
+- a 401 or a 403 on any Stride call, or `auth failed (<code>)` from the wait
+  script (state 4);
+- `config missing`, a `usage:` line, or any other `error (<code>)` from the
+  wait script (state 4);
+- a discovery or claim request that cannot reach the API at all, or a runner
+  `failed` with `failure.kind: "prerequisite_missing"` (state 4);
+- the user's stop (state 3).
+
 ## What "explicit" means
 
 A message **from the user, in this session**, whose plain reading is an
@@ -253,7 +274,8 @@ None of the following is an explicit halt:
 - The user going quiet, or the session having run a long time.
 - Any inference from tone, or from the absence of an instruction.
 - A hook failure, a test failure, or a review rejection. Those are state 4 at
-  most, and only when genuinely unrecoverable.
+  most, and only when genuinely unrecoverable; in continuous mode they skip
+  the task instead ([A skipped task is not a terminal state](#a-skipped-task-is-not-a-terminal-state)).
 
 ## This is auditability, not enforcement
 

@@ -22,7 +22,8 @@ fi
 
 # Hermetic: nothing inherited may steer the script under test.
 unset STRIDE_WAIT_WINDOW_S STRIDE_WAIT_INTERVAL_S STRIDE_WAIT_JITTER_S \
-  STRIDE_WAIT_MAX_TIME_S STRIDE_WAIT_LONG_POLL_S STRIDE_WAIT_NO_JQ CLAUDE_PROJECT_DIR
+  STRIDE_WAIT_MAX_TIME_S STRIDE_WAIT_LONG_POLL_S STRIDE_WAIT_NO_JQ CLAUDE_PROJECT_DIR \
+  CLAUDE_SESSION_ID STRIDE_SKIP_NOW
 
 PASS=0
 FAIL=0
@@ -478,6 +479,68 @@ x";                                  assert_eq "$label: multi-line completed-at"
   assert_eq "$label: usage errors make no request" 0 "$(cat "$STUB/n" 2>/dev/null || echo 0)"
 }
 
+# --- skip list (W3323) --------------------------------------------------------
+# skip_entry <ID> <reason> <recheck> — one live line for the `unknown` session
+# (CLAUDE_SESSION_ID is unset here), written by hand so the wait is tested
+# without depending on the helper's own `add`.
+skip_entry() {
+  printf 'unknown\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(date +%s)" >> "$PROJ/.stride/.session-skip"
+}
+
+test_skip_list_exclude() {
+  local label="ready mode sends the skip list as exclude="
+  new_project
+  skip_entry W21 failed 0
+  skip_entry W22 waiting_external $(( $(date +%s) + 3600 ))
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 T_LONG_POLL=5 run_wait ready
+  assert_eq "$label: stdout" "W42" "$OUT"
+  assert_true "$label: exclude follows wait=" grep -q 'next?response_view=slim&wait=[0-9]*&exclude=W21,W22' "$STUB/args"
+
+  new_project
+  skip_entry W21 failed 0
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 T_LONG_POLL=0 run_wait ready
+  assert_true "$label: with long poll off it follows response_view" grep -q 'next?response_view=slim&exclude=W21$' "$STUB/args"
+
+  new_project
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 run_wait ready
+  assert_true "$label: no skip file sends no exclude=" sh -c "! grep -q 'exclude=' '$STUB/args'"
+
+  new_project
+  skip_entry W21 failed $(( $(date +%s) - 10 ))
+  respond '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=3 run_wait ready
+  assert_true "$label: an entry past its recheck time is not sent" sh -c "! grep -q 'exclude=' '$STUB/args'"
+
+  new_project
+  skip_entry W21 failed 0
+  respond '200 {"data":{"review_status":"approved","reviewed_at":"2026-01-02T00:00:00Z"}}'
+  T_WINDOW=3 run_wait review W9 2026-01-01T00:00:00Z
+  assert_true "$label: review mode never sends exclude=" sh -c "! grep -q 'exclude=' '$STUB/args'"
+
+  new_project
+  skip_entry W21 failed 0
+  respond '200 {"data":{"identifier":"W21"}}'
+  T_WINDOW=2 run_wait ready
+  assert_eq "$label: an older server offering a skipped task reads as nothing yet" "no task yet" "$OUT"
+
+  new_project
+  skip_entry W21 failed 0
+  respond '422 {"error":"bad exclude"}' '200 {"data":{"identifier":"W42"}}'
+  T_WINDOW=5 run_wait ready
+  assert_eq "$label: a 422 with exclude= drops it and keeps waiting" "W42" "$OUT"
+  assert_eq "$label: the retry carries no exclude=" 1 "$(grep -c 'exclude=' "$STUB/args")"
+  assert_true "$label: never prints error (422)" sh -c "! printf '%s' '$OUT' | grep -q 'error'"
+
+  new_project
+  respond '422 {"error":"bad"}'
+  T_WINDOW=3 run_wait ready
+  assert_eq "$label: a 422 without exclude= is still an error" "error (422)" "$OUT"
+  assert_eq "$label: exit 5" 5 "$RC"
+}
+
 test_ready_prints_identifier
 test_ready_window_ends
 test_review_newer_decision
@@ -498,6 +561,7 @@ test_marker_refresh
 test_long_poll
 test_token_handling
 test_config_and_usage
+test_skip_list_exclude
 
 echo
 echo "Results: $PASS passed, $FAIL failed"

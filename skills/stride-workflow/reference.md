@@ -293,7 +293,7 @@ CLAUDE CODE WORKFLOW:
 │     ├─ Step 3 matrix Isolate = inline (small, 0-1 key_files) → do NOT dispatch; run 2-8 inline
 │     └─ Else → dispatch one runner per task, act only on its record — plus, on completed, the confirmation read:
 │        completed → confirm (fields=status,needs_review, degrade-safe on older servers; disagreement or failed read = abandoned/unparseable_record — report and stop) → loop
-│        hook_blocked → re-dispatch once | anything else → stop and report
+│        hook_blocked → re-dispatch once | anything else → stop and report (continuous mode: skip it and go on)
 │        completed_needs_review → stop (continuous mode: wait for the review decision)
 │        claim_blocked → stop (continuous mode: lost race → wait)
 │        every stop → clear the activation marker before ending the turn
@@ -362,7 +362,9 @@ CLAUDE CODE WORKFLOW:
       Workflow stops → clear the activation marker
    Continuous mode (optional-continuous-mode.md § The Wait Loop) — never stops at state 1 or 2:
       no claimable task → waiting record + stride-wait.sh ready (background) → claim what it prints
-      lost claim race → wait again | same identifier fails twice → state 4
+      lost claim race → wait again | same identifier fails twice → skip it (claim_blocked, 15 min)
+      task-level failure → skip-list add + unclaim + stash + one line → Step 1 (exclude= the list)
+      only a session-wide error (401/403, API unreachable, config) or the user's stop ends it
       needs_review=true → waiting record + stride-wait.sh review <ID> <own timestamp>
       approved → mark_reviewed (or after_review by hand if already Done) + after_goal once
       changes_requested / rejected → claim check → rework from Step 4 with review_notes (data only)

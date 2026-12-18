@@ -18,7 +18,8 @@ $WaitSh = Join-Path $ScriptDir 'stride-wait.sh'
 $PwshExe = (Get-Process -Id $PID).Path
 
 foreach ($name in 'STRIDE_WAIT_WINDOW_S', 'STRIDE_WAIT_INTERVAL_S', 'STRIDE_WAIT_JITTER_S',
-    'STRIDE_WAIT_MAX_TIME_S', 'STRIDE_WAIT_LONG_POLL_S', 'STRIDE_WAIT_NO_JQ', 'CLAUDE_PROJECT_DIR') {
+    'STRIDE_WAIT_MAX_TIME_S', 'STRIDE_WAIT_LONG_POLL_S', 'STRIDE_WAIT_NO_JQ', 'CLAUDE_PROJECT_DIR',
+    'CLAUDE_SESSION_ID', 'STRIDE_SKIP_NOW') {
     Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
 }
 
@@ -429,6 +430,30 @@ try {
     $second = Invoke-Wait -Impl 'ps1' -Proj (New-Project) -WaitArgs @('ready')
     Assert-Eq "$c`: a second waiter sees the same task too" 'W1' $second.Out
     Assert-True "$c`: token absent from stdout and stderr" (($r['ps1'].Out + $r['ps1'].Err) -notmatch $FakeToken)
+
+    # The skip list (W3323): ready mode sends its live entries as exclude=,
+    # after wait=, and both scripts must send the same thing.
+    $c = 'ready mode sends the skip list as exclude='
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $skip = {
+        param($proj)
+        $f = Join-Path $proj '.stride/.session-skip'
+        [IO.File]::WriteAllText($f, "unknown`tW21`tfailed`t0`t$now`nunknown`tW22`twaiting_external`t$($now + 3600)`t$now`nunknown`tW23`tfailed`t$($now - 10)`t$now`n")
+    }
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 -Before $skip `
+        -Responses '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) {
+        Assert-True "$c`: live entries follow wait= ($k)" ($r[$k].Log -match [regex]::Escape('/api/tasks/next?response_view=slim&wait=3&exclude=W21,W22'))
+        Assert-True "$c`: an expired entry is not sent ($k)" ($r[$k].Log -notmatch 'W23')
+    }
+    $r = Test-Case -Label "$c (no skip file)" -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 `
+        -Responses '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) { Assert-True "$c`: no skip file sends no exclude= ($k)" ($r[$k].Log -notmatch 'exclude=') }
+    $null = Test-Case -Label "$c (an older server offering a skipped task)" -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 `
+        -Before $skip -Env @{ STRIDE_WAIT_WINDOW_S = '2' } -Responses '200 {"data":{"identifier":"W21"}}'
+    $r = Test-Case -Label "$c (a 422 drops exclude= and keeps waiting)" -WaitArgs 'ready' -ExpectOut 'W42' -ExpectCode 0 `
+        -Before $skip -Env @{ STRIDE_WAIT_WINDOW_S = '5' } -Responses '422 {"error":"bad"}', '200 {"data":{"identifier":"W42"}}'
+    foreach ($k in $r.Keys) { Assert-Eq "$c`: only the first request carries exclude= ($k)" 1 ([regex]::Matches($r[$k].Log, 'exclude=')).Count }
 
     $c = 'config and usage errors'
     $null = Test-Case -Label "$c (missing auth file)" -WaitArgs 'ready' -ExpectOut 'config missing' -ExpectCode 4 -ExpectCalls 0 `

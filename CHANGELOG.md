@@ -23,6 +23,18 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **A session skip list for continuous mode** (W3323). `hooks/stride-skip-list.sh` and its PowerShell twin `stride-skip-list.ps1` keep `.stride/.session-skip`: one tab-separated line per skipped task holding the session id, the identifier (`^[A-Za-z]{1,10}[0-9]{1,10}$`, the server's own `exclude` rule), a reason from a fixed set of seven, a recheck time and the time added. `add` appends one line; `list`, `exclude` and `clear` read or remove it, and reads never rewrite it. An entry counts only for the session that wrote it, and a recheck time, at most a day ahead, puts a task back in play after it. `exclude` prints at most the 50 most recent identifiers, the server's cap. `hooks/test-continuous-skip.sh` covers every branch and runs against both twins.
+
+### Changed
+
+- **A task the loop cannot finish no longer ends continuous mode** (W3323). `failed`, `review_blocked`, `abandoned`, a second `hook_blocked` and `not_implementable`, a second failed claim on one identifier, and the same failures in an inline run now add the task to the skip list, release its claim (never for `abandoned`), set half-done edits aside in a named `git stash`, report one line and go on. A task waiting on something outside the board is skipped with a one-hour recheck. Only a session-wide error (a 401 or 403, an API it cannot reach, missing configuration, `prerequisite_missing`) or the user's stop ends the loop. Step 0 clears the list in every session, and task text can never add, remove or extend an entry. With continuous mode off every disposition is unchanged. `optional-continuous-mode.md`, `optional-dispatcher-mode.md`, `terminal-states.md`, `SKILL.md`, `reference.md`, `platform-other.md`, the command, the README and `docs/PORTING-continuous-mode.md` say so.
+- **Discovery and the ready wait send the skip list as `exclude=`** (W3323). Step 1 adds `&exclude=` to `GET /api/tasks/next` in continuous mode, and `stride-wait.sh` and `stride-wait.ps1` re-read the list on every ready poll, validate it again before it reaches the URL, drop it for the rest of the run on a `422` rather than ending the wait, and never print a skipped identifier, even from an older server that ignores the parameter.
+- **Canon entries `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` are at v2** (W3323). The sibling ports report STALE on all three until they adopt the skip list; `scripts/check-port-canon.sh` was already non-zero on the lite ports' `review-round-cap`.
+
 ## [1.97.0] - 2026-12-18
 
 ### Added

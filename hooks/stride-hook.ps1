@@ -3742,11 +3742,14 @@ function Get-StridePluginVersion {
 }
 
 # The request body, built by hand in the bash twin's fixed key order.
+# (W3273) -Events, optional, is the events list without its brackets, for a
+# step event; the heartbeat passes none and its bytes are unchanged.
 function New-HeartbeatBody {
-    param([string]$ClaimId, [string]$Agent, [string]$Version)
+    param([string]$ClaimId, [string]$Agent, [string]$Version, [string]$Events = '')
+    if (-not $Events) { $Events = '{"step":"heartbeat"}' }
     $b = '{"claim_id":' + $ClaimId
     if ($Agent -cmatch '^[A-Za-z0-9 ._:()/+-]{1,255}\z') { $b += ',"agent_name":"' + $Agent + '"' }
-    $b += ',"events":[{"step":"heartbeat"}]'
+    $b += ',"events":[' + $Events + ']'
     if ($Version) { $b += ',"client":{"plugin":"stride","version":"' + $Version + '"}' }
     return ($b + '}')
 }
@@ -3845,17 +3848,27 @@ function Invoke-HeartbeatNoticeDelivery {
 function Send-StrideHeartbeat {
     param([string]$TaskId, [string]$ClaimId)
     if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    $dir = Join-Path $ProjectDir '.stride'
     $auth = Read-HeartbeatAuth
     if (-not $auth.Url -or -not $auth.Token) { return }
     $cache = Read-HeartbeatCache
     $body = New-HeartbeatBody -ClaimId $ClaimId -Agent $cache.Agent -Version (Get-StridePluginVersion)
+    Invoke-StrideActivityPost -TaskId $TaskId -ClaimId $ClaimId -Body $body -Url $auth.Url -Token $auth.Token
+}
+
+# (W3273) One activity request and its answer, shared by the heartbeat and the
+# step events: the bash twin's stride_heartbeat_send. -Label, optional, is the
+# step a step event reports (claim or complete): its log lines name it, and an
+# accepted step post also refreshes the heartbeat stamp. Never throws.
+function Invoke-StrideActivityPost {
+    param([string]$TaskId, [string]$ClaimId, [string]$Body, [string]$Url, [string]$Token, [string]$Label = '')
+    $dir = Join-Path $ProjectDir '.stride'
+    $who = if ($Label) { "task=$TaskId step=$Label" } else { "task=$TaskId" }
     $code = '000'
     $text = ''
     $transport = ''
     try {
-        $resp = Invoke-WebRequest -Uri ($auth.Url + '/api/tasks/' + $TaskId + '/activity') -Method Post `
-            -Headers @{ Authorization = 'Bearer ' + $auth.Token } -ContentType 'application/json' `
+        $resp = Invoke-WebRequest -Uri ($Url + '/api/tasks/' + $TaskId + '/activity') -Method Post `
+            -Headers @{ Authorization = 'Bearer ' + $Token } -ContentType 'application/json' `
             -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UserAgent $script:StrideHeartbeatUa `
             -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
         $code = ([int]$resp.StatusCode).ToString()
@@ -3889,25 +3902,28 @@ function Send-StrideHeartbeat {
     if ($text -match '"error"\s*:\s*"([a-z_]{1,40})"') { $err = $Matches[1] }
     if ($code -match '^2[0-9][0-9]\z') {
         Remove-Item -Force -LiteralPath (Join-Path $dir '.heartbeat-404') -ErrorAction SilentlyContinue
-        if ($text -notmatch '"directive"\s*:\s*null') { Write-HeartbeatLog "task=$TaskId http=$code directive_ignored" }
+        if ($text -notmatch '"directive"\s*:\s*null') { Write-HeartbeatLog "$who http=$code directive_ignored" }
+        if ($Label) {
+            $null = Write-HeartbeatStamp -Stamp (Join-Path $dir '.heartbeat-last') -Value ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        }
     } elseif ($code -eq '404') {
         $marker = Join-Path $dir '.heartbeat-404'
         if (-not (Test-Path -LiteralPath $marker)) {
             try { [IO.File]::WriteAllText($marker, '') } catch { }
             $e404 = if ($err) { $err } else { 'not_found' }
-            Write-HeartbeatLog "task=$TaskId http=404 error=$e404 (logged once)"
+            Write-HeartbeatLog "$who http=404 error=$e404 (logged once)"
         }
     } elseif ($code -eq '409') {
         # (W3189) The three claim-gone codes also leave a stop notice.
         if (Test-HeartbeatStopCode -Code $err) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
         try { [IO.File]::WriteAllText((Join-Path $dir '.heartbeat-stopped'), "${TaskId}:${ClaimId}`n") } catch { }
         $e409 = if ($err) { $err } else { 'conflict' }
-        Write-HeartbeatLog "task=$TaskId http=409 error=$e409 stopped"
+        Write-HeartbeatLog "$who http=409 error=$e409 stopped"
     } elseif ($transport) {
-        Write-HeartbeatLog "task=$TaskId http=000 error=$transport"
+        Write-HeartbeatLog "$who http=000 error=$transport"
     } else {
         $suffix = if ($err) { " error=$err" } else { '' }
-        Write-HeartbeatLog "task=$TaskId http=$code$suffix"
+        Write-HeartbeatLog "$who http=$code$suffix"
     }
 }
 
@@ -4042,18 +4058,240 @@ function Write-HeartbeatStamp {
 }
 
 # (W3261) Starts this script again as a detached child running $ChildArgs.
+# (W3273) -Name names its output files, so a step child started beside a
+# heartbeat child never shares them.
 function Start-HeartbeatChild {
-    param([string[]]$ChildArgs)
+    param([string[]]$ChildArgs, [string]$Name = 'heartbeat-child')
     $dir = Join-Path $ProjectDir '.stride'
     $sp = @{
         FilePath               = (Get-Process -Id $PID).Path
         ArgumentList           = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
             ('"' + $PSCommandPath + '"')) + $ChildArgs
-        RedirectStandardOutput = (Join-Path $dir '.heartbeat-child.out')
-        RedirectStandardError  = (Join-Path $dir '.heartbeat-child.err')
+        RedirectStandardOutput = (Join-Path $dir ('.' + $Name + '.out'))
+        RedirectStandardError  = (Join-Path $dir ('.' + $Name + '.err'))
     }
     if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
     Start-Process @sp | Out-Null
+}
+
+# (W3273) The workflow_steps names a skipped step event may carry: the steps the
+# server accepts. after_doing and before_review are hook steps, refused until
+# design Phase 8, and one refused event refuses the whole request.
+# The reason codes are $script:StrideStepReasonCodes, the D484 guard's list.
+$script:StrideStepEventNames = @('explorer', 'planner', 'implementation', 'reviewer')
+
+# (W3273) A JSON string literal in jq's escaping, the canon the bash twin gets
+# from jq's tojson: \" \\ \b \f \n \r \t, \u00xx (lowercase) for any other
+# control character and DEL, and every other character as itself.
+function ConvertTo-StrideJsonString {
+    param([string]$Text)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if ($c -eq 34) { [void]$sb.Append('\"') }
+        elseif ($c -eq 92) { [void]$sb.Append('\\') }
+        elseif ($c -eq 8) { [void]$sb.Append('\b') }
+        elseif ($c -eq 12) { [void]$sb.Append('\f') }
+        elseif ($c -eq 10) { [void]$sb.Append('\n') }
+        elseif ($c -eq 13) { [void]$sb.Append('\r') }
+        elseif ($c -eq 9) { [void]$sb.Append('\t') }
+        elseif ($c -lt 32 -or $c -eq 127) { [void]$sb.Append('\u' + $c.ToString('x4')) }
+        else { [void]$sb.Append($ch) }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+# (W3273) The first $Max code points of $Text, as the server counts them and as
+# jq slices: a surrogate pair is one code point, never split.
+function Get-StrideCodePointPrefix {
+    param([string]$Text, [int]$Max)
+    $n = 0
+    $i = 0
+    while ($i -lt $Text.Length -and $n -lt $Max) {
+        if ([char]::IsHighSurrogate($Text[$i]) -and ($i + 1) -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1])) {
+            $i += 2
+        } else {
+            $i += 1
+        }
+        $n++
+    }
+    return $Text.Substring(0, $i)
+}
+
+# (W3273) The workflow_steps entries of completion payload file $Path as
+# @{ Name; Dispatched; Code; Reason } records, each value $null unless it has
+# the right JSON type. PowerShell 7's ConvertFrom-Json turns a string that looks
+# like a date into a [datetime], which would change a reason's bytes, so 7 reads
+# through System.Text.Json; 5.1's ConvertFrom-Json leaves such strings alone.
+function Read-StrideWorkflowSteps {
+    param([string]$Path)
+    $out = New-Object System.Collections.ArrayList
+    $text = [IO.File]::ReadAllText($Path, (New-Object System.Text.UTF8Encoding($false)))
+    if ('System.Text.Json.JsonDocument' -as [type]) {
+        $doc = [System.Text.Json.JsonDocument]::Parse($text)
+        try {
+            $root = $doc.RootElement
+            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return , $out }
+            $ws = $null
+            $found = $false
+            foreach ($p in $root.EnumerateObject()) { if ($p.Name -ceq 'workflow_steps') { $ws = $p.Value; $found = $true } }
+            if (-not $found -or $ws.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return , $out }
+            foreach ($e in $ws.EnumerateArray()) {
+                $rec = @{ IsObject = $false; Name = $null; Dispatched = $null; Code = $null; Reason = $null }
+                if ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    $rec.IsObject = $true
+                    foreach ($p in $e.EnumerateObject()) {
+                        $k = $p.Value.ValueKind
+                        $isStr = ($k -eq [System.Text.Json.JsonValueKind]::String)
+                        switch -CaseSensitive ($p.Name) {
+                            'name' { $rec.Name = if ($isStr) { $p.Value.GetString() } else { $null } }
+                            'dispatched' { $rec.Dispatched = if ($k -eq [System.Text.Json.JsonValueKind]::False) { $false } elseif ($k -eq [System.Text.Json.JsonValueKind]::True) { $true } else { $null } }
+                            'reason_code' { $rec.Code = if ($isStr) { $p.Value.GetString() } else { $null } }
+                            'reason' { $rec.Reason = if ($isStr) { $p.Value.GetString() } else { $null } }
+                        }
+                    }
+                }
+                [void]$out.Add($rec)
+            }
+        } finally { $doc.Dispose() }
+        return , $out
+    }
+    $obj = $text | ConvertFrom-Json
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) { return , $out }
+    $wsProp = $obj.PSObject.Properties | Where-Object { $_.Name -ceq 'workflow_steps' } | Select-Object -Last 1
+    if ($null -eq $wsProp -or $wsProp.Value -isnot [array]) { return , $out }
+    foreach ($e in $wsProp.Value) {
+        $rec = @{ IsObject = $false; Name = $null; Dispatched = $null; Code = $null; Reason = $null }
+        if ($e -is [System.Management.Automation.PSCustomObject]) {
+            $rec.IsObject = $true
+            foreach ($p in $e.PSObject.Properties) {
+                switch -CaseSensitive ($p.Name) {
+                    'name' { $rec.Name = if ($p.Value -is [string]) { $p.Value } else { $null } }
+                    'dispatched' { $rec.Dispatched = if ($p.Value -is [bool]) { $p.Value } else { $null } }
+                    'reason_code' { $rec.Code = if ($p.Value -is [string]) { $p.Value } else { $null } }
+                    'reason' { $rec.Reason = if ($p.Value -is [string]) { $p.Value } else { $null } }
+                }
+            }
+        }
+        [void]$out.Add($rec)
+    }
+    return , $out
+}
+
+# (W3273) The skipped events for completion payload file $Path, joined by
+# commas, or '': the bash twin's stride_step_skipped_events, byte for byte. One
+# per workflow_steps entry with dispatched false whose name is an accepted step,
+# in payload order, at most 19; keys step, state, reason_code (one of the six
+# codes only), reason (a string only, cut to 200 code points).
+function Get-StrideSkippedStepEvents {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $steps = $null
+    try { $steps = Read-StrideWorkflowSteps -Path $Path } catch { return '' }
+    $events = New-Object System.Collections.ArrayList
+    foreach ($r in $steps) {
+        if ($events.Count -ge 19) { break }
+        if (-not $r.IsObject -or $r.Dispatched -ne $false -or $null -eq $r.Dispatched) { continue }
+        if ($null -eq $r.Name -or -not ($script:StrideStepEventNames -ccontains $r.Name)) { continue }
+        $ev = '{"step":"' + $r.Name + '","state":"skipped"'
+        if ($null -ne $r.Code -and ($script:StrideStepReasonCodes -ccontains $r.Code)) { $ev += ',"reason_code":"' + $r.Code + '"' }
+        if ($null -ne $r.Reason) { $ev += ',"reason":' + (ConvertTo-StrideJsonString -Text (Get-StrideCodePointPrefix -Text $r.Reason -Max 200)) }
+        [void]$events.Add($ev + '}')
+    }
+    return ($events -join ',')
+}
+
+# (W3273) Creates the sent marker for step $Step of task $TaskId, claim
+# $ClaimId; $false when it already exists, so of two racing tool calls only one
+# sends the step. CreateNew fails on an existing name, a planted link included.
+function New-StrideStepMarker {
+    param([string]$TaskId, [string]$ClaimId, [string]$Step)
+    try {
+        $dir = Join-Path $ProjectDir '.stride'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $m = Join-Path $dir ('.step-sent.' + $TaskId + '.' + $ClaimId + '.' + $Step)
+        [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        return $true
+    } catch { return $false }
+}
+
+# (W3273) Posts one step event request: the bash twin's stride_step_post, with
+# the same gates in the same order. -Mode bg hands the post to a `step-send`
+# child (only the claim, whose events are fixed); otherwise it is posted here,
+# bounded by the 2-second limit. Never throws.
+function Invoke-StrideStepPost {
+    param([string]$Want, [string]$Step, [string]$Events, [string]$Mode, [string]$WantClaim = '')
+    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
+    if (Test-StrideLiveReportingEnvOff) { return }
+    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
+    $c = Read-HeartbeatCache
+    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    if ($Want -and $Want -cne $c.TaskId) { return }
+    if ($WantClaim -and $WantClaim -cne $c.ClaimId) { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $pair = $c.TaskId + ':' + $c.ClaimId
+    foreach ($f in @('.heartbeat-stopped', '.heartbeat-completed')) {
+        $pf = Join-Path $dir $f
+        if (Test-Path -LiteralPath $pf -PathType Leaf) {
+            $seen = ''
+            try { $seen = ([IO.File]::ReadAllText($pf) -split "`n")[0] } catch { }
+            if ($seen -ceq $pair) { return }
+        }
+    }
+    if (Test-StrideLiveReportingFileOff) { return }
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    if (-not (New-StrideStepMarker -TaskId $c.TaskId -ClaimId $c.ClaimId -Step $Step)) { return }
+    if ($Mode -ceq 'bg') {
+        Start-HeartbeatChild -ChildArgs @('step-send', $c.TaskId, $c.ClaimId, $Step) -Name 'step-child'
+        return
+    }
+    $body = New-HeartbeatBody -ClaimId $c.ClaimId -Agent $c.Agent -Version (Get-StridePluginVersion) -Events $Events
+    Invoke-StrideActivityPost -TaskId $c.TaskId -ClaimId $c.ClaimId -Body $body -Url $auth.Url -Token $auth.Token -Label $Step
+}
+
+# (W3273) The `step-send` child: posts the claim step the parent already
+# gated and marked. Only the claim travels this way, so no free text is ever
+# on a command line. Always returns; never throws.
+function Send-StrideStepChild {
+    param([string]$TaskId, [string]$ClaimId, [string]$Step)
+    if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z' -or $Step -cne 'claim') { return }
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    $cache = Read-HeartbeatCache
+    $body = New-HeartbeatBody -ClaimId $ClaimId -Agent $cache.Agent -Version (Get-StridePluginVersion) `
+        -Events '{"step":"claim","state":"finished"}'
+    Invoke-StrideActivityPost -TaskId $TaskId -ClaimId $ClaimId -Body $body -Url $auth.Url -Token $auth.Token -Label $Step
+}
+
+# (W3273) After a successful claim: {step: claim, state: finished}, in the
+# background. Sent markers of any other task:claim pair are removed first.
+function Invoke-StrideStepClaim {
+    param([string]$TaskId, [string]$ClaimId)
+    if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        $keep = '.step-sent.' + $TaskId + '.' + $ClaimId + '.'
+        foreach ($m in [IO.Directory]::GetFiles($dir, '.step-sent.*')) {
+            if (-not ([IO.Path]::GetFileName($m)).StartsWith($keep, [StringComparison]::Ordinal)) {
+                Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    Invoke-StrideStepPost -Want $TaskId -Step 'claim' -Events '{"step":"claim","state":"finished"}' -Mode 'bg' -WantClaim $ClaimId
+}
+
+# (W3273) Just before a completion goes out, once after_doing passed: complete
+# started and the skipped events from payload file $PayloadFile, in one
+# request, in the foreground so it lands while the claim is still held.
+function Invoke-StrideStepComplete {
+    param([string]$TaskId, [string]$PayloadFile)
+    $events = '{"step":"complete","state":"started"}'
+    $skipped = Get-StrideSkippedStepEvents -Path $PayloadFile
+    if ($skipped) { $events += ',' + $skipped }
+    Invoke-StrideStepPost -Want $TaskId -Step 'complete' -Events $events -Mode 'fg'
 }
 
 # The foreground half: decide, stamp, spawn the child, return. -Activity, the
@@ -4120,6 +4358,13 @@ if ($Phase -eq 'session-signal-send') {
     $ssKey = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
     $ssAct = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
     try { Send-StrideSessionSignal -Key $ssKey -Activity $ssAct } catch { }
+    exit 0
+}
+if ($Phase -eq 'step-send') {
+    $stTask = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
+    $stClaim = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
+    $stStep = if ($args.Count -gt 3) { [string]$args[3] } else { '' }
+    try { Send-StrideStepChild -TaskId $stTask -ClaimId $stClaim -Step $stStep } catch { }
     exit 0
 }
 if ($Phase -eq 'heartbeat-send') {
@@ -8595,6 +8840,14 @@ function Invoke-AfterGoalRouting {
 # $HookName == 'before_review'; best-effort, never fails the hook.
 try { Invoke-SelfHealChangedFilesUpload } catch { }
 
+# (W3273) A successful claim reports {step: claim, state: finished} in the
+# background, before the section runs; only a claim whose own response proved
+# the task identity and carried a claim id. Never fatal, never on stdout.
+if ($Phase -eq 'post' -and $HookName -eq 'before_doing' -and $script:TaskIdentityRefreshed -and
+    $script:TaskClaimId) {
+    try { Invoke-StrideStepClaim -TaskId $script:TaskOwnerId -ClaimId $script:TaskClaimId } catch { }
+}
+
 # --- Execute the primary hook ---
 $primaryRc = Invoke-StrideSection -Section $HookName
 
@@ -8619,6 +8872,18 @@ if ($primaryRc -ne 0) {
     # after a failed primary — so this is the exact shape that shipped before.
     Emit-HookStdout
     exit $primaryRc
+}
+
+# (W3273) The completion is about to go out and after_doing passed: complete
+# started and the skipped events, read from the payload file only. Bounded by
+# the 2-second limit and never fatal. $cpFile is the D484 guard's payload file.
+if ($Phase -eq 'pre' -and $HookName -ceq 'after_doing' -and $StrideRoute.Endpoint -ceq 'complete') {
+    try {
+        $stRouteId = [string]$StrideRoute.TaskId
+        if ($stRouteId -notmatch '^[0-9]{1,18}\z') { $stRouteId = '' }
+        $stFile = if (Get-Variable -Name cpFile -ValueOnly -ErrorAction SilentlyContinue) { [string]$cpFile } else { '' }
+        Invoke-StrideStepComplete -TaskId $stRouteId -PayloadFile $stFile
+    } catch { }
 }
 
 # --- After-goal routing (W505 / mirrors stride-hook.sh W504 / D118 / D119) ---

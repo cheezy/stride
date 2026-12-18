@@ -14902,6 +14902,9 @@ Assert-Eq "52h: a garbage stamp sends" '2' ([string](Wait-G52 2))
 
 # 52i (row 4, hermetic): the claim keeps claim_id for the heartbeat.
 $g52D = New-G52Project 'i'; Remove-Item -Force (Join-Path $g52D '.stride-env-cache')
+# (W3273) The claim step is Group 54's; marking it sent keeps a late post out
+# of the counts that follow.
+[IO.File]::WriteAllText((Join-Path $g52D '.stride/.step-sent.4242.777.claim'), '')
 $g52Resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
 $g52In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $g52Resp } } | ConvertTo-Json -Compress -Depth 5
 $null = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
@@ -14968,6 +14971,9 @@ function Invoke-G52ClaimPost {
     param([string]$Dir, [string[]]$Commands)
     [IO.File]::WriteAllText((Join-Path $Dir '.stride.md'), "## before_doing`n`n``````bash`n" + ($Commands -join "`n") + "`n```````n")
     Remove-Item -Force (Join-Path $Dir '.stride-env-cache') -ErrorAction SilentlyContinue
+    # (W3273) These cases count only heartbeats, so the claim step, which a
+    # claim now also posts, is marked sent already. Group 54 tests the step.
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.step-sent.4242.777.claim'), '')
     $resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
     $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
     return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
@@ -15339,6 +15345,384 @@ Reset-G53
 
 Stop-Job $g53Job -ErrorAction SilentlyContinue
 Remove-Job $g53Job -Force -ErrorAction SilentlyContinue
+
+# ============================================================
+# Test Group 54: W3273 -- claim, complete and skipped step events (PowerShell)
+# ============================================================
+# Mirrors bash Group 86 against its own HttpListener stand-in, and asserts the
+# same literal bodies, so the two twins are tied here as well as by bash 86l,
+# which drives both scripts against one server and compares the bytes.
+Write-Host ""
+Start-SuiteGroup '54' "W3273 claim, complete and skipped step events (PowerShell)"
+
+Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue
+$g54Dir = Join-Path $TmpDir 'w3273'
+New-Item -ItemType Directory -Force -Path $g54Dir | Out-Null
+$g54Utf8 = New-Object System.Text.UTF8Encoding($false)
+
+# The fixtures, byte for byte the ones bash Group 86 writes.
+$g54Steps = '{"completion_summary":"G54SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G54REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"},
+   {"name":"mystery","dispatched":false,"reason":"x"},
+   {"name":"explorer","dispatched":"false","reason":"not a boolean"},
+   "junk"]}'
+# The completion fixture: the same three skips in a payload the D484 guard
+# passes (the fixture above it would refuse, so nothing would be sent).
+$g54Flow = '{"completion_summary":"G54SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason":"G54REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"}]}'
+$g54Skips = '{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G54REASONSENTINEL"}'
+[IO.File]::WriteAllText((Join-Path $g54Dir 'steps.json'), $g54Steps, $g54Utf8)
+[IO.File]::WriteAllText((Join-Path $g54Dir 'canon.json'),
+    '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}', $g54Utf8)
+$g54Canon = '{"step":"planner","state":"skipped","reason":"q\"b\\n\nt\tc\u0001d\u007f/' + [char]0x2028 + [char]0xe9 +
+    '"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}'
+[IO.File]::WriteAllText((Join-Path $g54Dir 'long.json'),
+    ('{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"' + ('\u00e9\ud83d\ude00' * 125) +
+     '"},{"name":"explorer","dispatched":false,"reason":"' + ('a' * 200) +
+     '"},{"name":"reviewer","dispatched":false,"reason":"' + ('b' * 201) + '"}]}'), $g54Utf8)
+$g54Pair = [string][char]0xe9 + [char]::ConvertFromUtf32(0x1F600)
+
+# The unit rows load the functions under test from the hook's own text.
+$g54Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
+foreach ($f in $g54Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($f.Name -in @('New-HeartbeatBody', 'ConvertTo-StrideJsonString', 'Get-StrideCodePointPrefix',
+                      'Read-StrideWorkflowSteps', 'Get-StrideSkippedStepEvents')) {
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+}
+foreach ($a in $g54Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $false)) {
+    if ($a.Left.Extent.Text -in @('$script:StrideStepEventNames', '$script:StrideStepReasonCodes')) {
+        . ([scriptblock]::Create($a.Extent.Text))
+    }
+}
+
+# 54a (matrix: the step body builder): claim finished with the claim id.
+Assert-Eq "54a: the claim step body, in the fixed key order" `
+    '{"claim_id":777,"agent_name":"Claude Opus 5.5","events":[{"step":"claim","state":"finished"}],"client":{"plugin":"stride","version":"1.2.3"}}' `
+    (New-HeartbeatBody -ClaimId '777' -Agent 'Claude Opus 5.5' -Version '1.2.3' -Events '{"step":"claim","state":"finished"}')
+Assert-Eq "54a: the heartbeat body is unchanged" '{"claim_id":777,"events":[{"step":"heartbeat"}]}' `
+    (New-HeartbeatBody -ClaimId '777' -Agent '' -Version '')
+
+# 54b: one skipped event per undispatched accepted step, in payload order.
+Assert-Eq "54b: skips for explorer, planner and reviewer only, unknown codes dropped" $g54Skips `
+    (Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'steps.json'))
+$g54Got = Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'canon.json')
+Assert-Eq "54b: jq's escaping is the canon, a date-like reason kept as written" 'True' ([string]($g54Got -ceq $g54Canon))
+
+# 54c (matrix: Reason cut at 200).
+$g54Long = (Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'long.json'))
+$g54Want = '{"step":"planner","state":"skipped","reason":"' + ($g54Pair * 100) + '"},{"step":"explorer","state":"skipped","reason":"' +
+    ('a' * 200) + '"},{"step":"reviewer","state":"skipped","reason":"' + ('b' * 200) + '"}'
+Assert-Eq "54c: reasons cut to 200 code points, an exact 200 whole, never a pair split" 'True' ([string]($g54Long -ceq $g54Want))
+Assert-Eq "54c: a surrogate pair counts as one code point" "a$g54Pair|a$([char]0xe9)" "$(Get-StrideCodePointPrefix -Text ("a$g54Pair" + 'b') -Max 3)|$(Get-StrideCodePointPrefix -Text ("a$g54Pair" + 'b') -Max 2)"
+$g54Many = '{"workflow_steps":[' + ((0..29 | ForEach-Object { '{"name":"planner","dispatched":false,"reason":"r' + $_ + '"}' }) -join ',') + ']}'
+[IO.File]::WriteAllText((Join-Path $g54Dir 'many.json'), $g54Many, $g54Utf8)
+Assert-Eq "54c: at most 19 skips, so a request holds at most 20 events" '19' `
+    ([string](@((Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'many.json')) -split '\},\{').Count))
+
+# 54d (matrix: No skipped steps).
+foreach ($g54C in @('{"workflow_steps":[]}', '{"workflow_steps":null}', '{"completion_summary":"x"}',
+        '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1},{"name":"planner","dispatched":true,"duration_ms":1},{"name":"implementation","dispatched":true,"duration_ms":1},{"name":"reviewer","dispatched":true,"duration_ms":1},{"name":"after_doing","dispatched":true,"duration_ms":1},{"name":"before_review","dispatched":true,"duration_ms":1}]}',
+        '[1,2]', 'not json')) {
+    [IO.File]::WriteAllText((Join-Path $g54Dir 'empty.json'), $g54C, $g54Utf8)
+    Assert-Eq "54d: no skipped events for $($g54C.Substring(0, [Math]::Min(40, $g54C.Length)))" '' `
+        ([string](Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'empty.json')))
+}
+Assert-Eq "54d: nor for a missing file" '' ([string](Get-StrideSkippedStepEvents -Path (Join-Path $g54Dir 'nowhere.json')))
+
+# The stand-in API, Group 52's: control.txt holds "<status> <sleep> [409 code]".
+$g54Log = Join-Path $g54Dir 'requests.log'
+$g54Ctl = Join-Path $g54Dir 'control.txt'
+$g54Token = 'g54_fake_tok_31f7'
+$g54Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g54Probe.Start(); $g54Port = $g54Probe.LocalEndpoint.Port; $g54Probe.Stop()
+$g54Api = "http://127.0.0.1:$g54Port"
+Set-Content -LiteralPath $g54Ctl -Value '202 0' -NoNewline
+$g54Job = Start-Job -ArgumentList $g54Port, $g54Log, $g54Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    $held = [System.Collections.ArrayList]::new()
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+            if ($req.HttpMethod -eq 'POST' -and $req.Url.AbsolutePath.EndsWith('/activity')) {
+                $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                    ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                    auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes); hex = $hex }
+                Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            }
+            # Only the activity route follows the control file; anything else the
+            # hook sends (the changed-files upload) gets a quick 200.
+            $spec = if ($req.Url.AbsolutePath.EndsWith('/activity')) { (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+' } else { @('200') }
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            # A hanging server never answers, but keeps serving: this listener is
+            # single-threaded, so sleeping here would also hold the hook's other
+            # requests (the changed-files upload) and time the wrong thing.
+            if ($sleep -gt 0) { $null = $held.Add($ctx); continue }
+            $out = switch ($status) {
+                404 { '{"error":"not_found"}' }
+                409 { $c409 = if ($spec.Count -gt 2) { $spec[2] } else { 'claim_released' }; '{"error":"' + $c409 + '"}' }
+                500 { '{"error":"boom"}' }
+                default { '{"accepted":1,"directive":null}' }
+            }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g54Port
+
+$g54Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../.claude-plugin/plugin.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g54Ver = $Matches[1]; break }
+}
+$g54Client = '"client":{"plugin":"stride","version":"' + $g54Ver + '"}'
+$g54Head = '{"claim_id":777,"agent_name":"Claude Opus 5.5","events":['
+$g54ClaimBody = $g54Head + '{"step":"claim","state":"finished"}],' + $g54Client + '}'
+$g54DoneBody = $g54Head + '{"step":"complete","state":"started"},' + $g54Skips + '],' + $g54Client + '}'
+$g54BareBody = $g54Head + '{"step":"complete","state":"started"}],' + $g54Client + '}'
+
+function New-G54Project {
+    param([string]$Name)
+    $d = Join-Path $g54Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n`n``````bash`ntrue`n```````n`n## after_doing`n`n``````bash`necho ran >> after-doing.log`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g54Api```n- **API Token:** ``$g54Token```n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    [IO.File]::WriteAllText((Join-Path $d 'p.json'), $g54Flow, $g54Utf8)
+    return $d
+}
+function Get-G54Count { if (Test-Path -LiteralPath $g54Log) { @(Get-Content -LiteralPath $g54Log).Count } else { 0 } }
+function Wait-G54 {
+    param([int]$N, [int]$Tenths = 80)
+    for ($i = 0; $i -lt $Tenths -and (Get-G54Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G54Count)
+}
+function Get-G54Quiet { Start-Sleep -Milliseconds 2500; return (Get-G54Count) }
+function Get-G54Last {
+    # An absent log (no request) reads as an empty record, so a row fails rather than the run stopping.
+    if (-not (Test-Path -LiteralPath $g54Log)) { return [pscustomobject]@{ method = ''; path = ''; body = ''; auth = ''; ctype = ''; ua = '' } }
+    (@(Get-Content -LiteralPath $g54Log))[-1] | ConvertFrom-Json
+}
+function Reset-G54 { param([string]$Ctl = '202 0') Remove-Item -Force $g54Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g54Ctl -Value $Ctl -NoNewline }
+function Test-G54Path { param([string]$Path) return [string](Test-Path -LiteralPath $Path) }
+function Get-G54ClaimInput {
+    param([string]$Resp = '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}')
+    return (@{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g54Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $Resp } } | ConvertTo-Json -Compress -Depth 5)
+}
+function Invoke-G54Claim {
+    param([string]$Dir)
+    Remove-Item -Force (Join-Path $Dir '.stride-env-cache') -ErrorAction SilentlyContinue
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson (Get-G54ClaimInput) -Phase 'post' -ProjectDir $Dir
+    $sw.Stop(); $r['Ms'] = $sw.ElapsedMilliseconds
+    return $r
+}
+function Get-G54CompleteInput {
+    param([string]$Dir, [string]$Data = '@p.json', [string]$TaskId = '4242')
+    return (@{ session_id = 's'; cwd = $Dir; tool_input = @{ command = "curl -sS -X PATCH `"$g54Api/api/tasks/$TaskId/complete`" -d $Data | tee G54CMDSENTINEL.json" } } | ConvertTo-Json -Compress -Depth 5)
+}
+function Invoke-G54Complete {
+    param([string]$Dir, [string]$Data = '@p.json', [string]$TaskId = '4242')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson (Get-G54CompleteInput -Dir $Dir -Data $Data -TaskId $TaskId) -Phase 'pre' -ProjectDir $Dir
+    $sw.Stop(); $r['Ms'] = $sw.ElapsedMilliseconds
+    $r['N'] = Get-G54Count
+    return $r
+}
+function Assert-G54None {
+    param([string]$Label, [string]$Dir)
+    Assert-Eq "54h: $Label sends nothing" '0|False|False' ("$(Get-G54Quiet)|" +
+        (Test-G54Path (Join-Path $Dir '.stride/.step-sent.4242.777.complete')) + '|' + (Test-G54Path (Join-Path $Dir '.stride/.step-sent.4242.777.claim')))
+}
+
+# 54e (matrix: Claim reported; criterion 1).
+Reset-G54
+$g54D = New-G54Project 'e'
+$g54R = Invoke-G54Claim $g54D
+$g54ClaimFastMs = $g54R.Ms
+Assert-Eq "54e: the claim hook exits 0" '0' ([string]$g54R.ExitCode)
+Assert-Eq "54e: exactly one request" '1' ([string]((Wait-G54 1), (Start-Sleep -Milliseconds 500), (Get-G54Count))[-1])
+$g54L = Get-G54Last
+Assert-Eq "54e: to the task's activity route" 'POST /api/tasks/4242/activity' "$($g54L.method) $($g54L.path)"
+Assert-Eq "54e: claim finished with the new claim id" 'True' ([string]($g54L.body -ceq $g54ClaimBody))
+Assert-Eq "54e: with the token, JSON and the curl-like agent" "Bearer $g54Token|application/json|curl/8.0 (stride-heartbeat)" "$($g54L.auth)|$($g54L.ctype)|$($g54L.ua)"
+Assert-Eq "54e: the sent marker is left" 'True' (Test-G54Path (Join-Path $g54D '.stride/.step-sent.4242.777.claim'))
+for ($i = 0; $i -lt 40 -and -not (Test-Path (Join-Path $g54D '.stride/.heartbeat-last')); $i++) { Start-Sleep -Milliseconds 100 }
+Assert-Eq "54e: an accepted step post refreshes the heartbeat stamp" 'True' (Test-G54Path (Join-Path $g54D '.stride/.heartbeat-last'))
+$null = Invoke-G54Claim $g54D
+Assert-Eq "54e: the same claim answered again sends nothing more" '1' ([string](Get-G54Quiet))
+[IO.File]::WriteAllText((Join-Path $g54D '.stride/.step-sent.4242.555.claim'), '')
+[IO.File]::WriteAllText((Join-Path $g54D '.stride/.step-sent.9.9.complete'), '')
+$null = Invoke-G54Claim $g54D
+Assert-Eq "54e: a claim removes the markers of every other claim" 'False|False|True' ((Test-G54Path (Join-Path $g54D '.stride/.step-sent.4242.555.claim')) + '|' +
+    (Test-G54Path (Join-Path $g54D '.stride/.step-sent.9.9.complete')) + '|' + (Test-G54Path (Join-Path $g54D '.stride/.step-sent.4242.777.claim')))
+
+# 54f (matrix: Complete order; criterion 2).
+Reset-G54
+$g54D = New-G54Project 'f'
+$g54R = Invoke-G54Complete $g54D
+$g54DoneFastMs = $g54R.Ms
+Assert-Eq "54f: the completion hook exits 0" '0' ([string]$g54R.ExitCode)
+Assert-Eq "54f: the request is in before the hook returns" '1' ([string]$g54R.N)
+Assert-Eq "54f: after after_doing ran" 'True' (Test-G54Path (Join-Path $g54D 'after-doing.log'))
+Assert-Eq "54f: complete started, then the skips in payload order" 'True' ([string]((Get-G54Last).body -ceq $g54DoneBody))
+Assert-Eq "54f: the sent marker is left" 'True' (Test-G54Path (Join-Path $g54D '.stride/.step-sent.4242.777.complete'))
+Reset-G54
+$g54D = New-G54Project 'f2'
+$g54R = Invoke-G54Complete $g54D -Data '@-'
+Assert-Eq "54f: a payload that is no file still sends complete started alone" "1|True" "$($g54R.N)|$((Get-G54Last).body -ceq $g54BareBody)"
+Reset-G54
+$g54D = New-G54Project 'f4'
+[IO.File]::WriteAllText((Join-Path $g54D '.stride.md'), "## after_doing`n`n``````bash`nexit 1`n```````n")
+[IO.File]::WriteAllText((Join-Path $g54D 'p.json'), '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1}]}')
+$g54R = Invoke-G54Complete $g54D
+Assert-Eq "54f: a failed after_doing blocks the call and sends nothing" '2|0' "$($g54R.ExitCode)|$(Get-G54Quiet)"
+
+# 54g (matrix: Hanging server; criterion 4).
+Reset-G54 '202 5'
+$g54D = New-G54Project 'g'
+$g54R = Invoke-G54Complete $g54D
+Assert-Eq "54g: a hanging server never fails the completion hook" '0' ([string]$g54R.ExitCode)
+# Measured against 54f's completion with a server that answers, because the
+# hook's own changed-files upload, which this stand-in serves slowly, is in both.
+Assert-Eq "54g: and adds no more than the 2-second limit ($($g54R.Ms) ms against $g54DoneFastMs ms)" 'True' ([string](($g54R.Ms - $g54DoneFastMs) -lt 3500))
+Assert-Contains "54g: the timeout is logged without the body" 'task=4242 step=complete http=000' `
+    ([string](Get-Content -Raw (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue))
+$g54D = New-G54Project 'g2'
+$g54R = Invoke-G54Claim $g54D
+Assert-Eq "54g: the claim posts in the background, so a hanging server never holds it ($($g54R.Ms) ms against $g54ClaimFastMs ms)" '0|True' "$($g54R.ExitCode)|$(($g54R.Ms - $g54ClaimFastMs) -lt 1500)"
+Start-Sleep -Seconds 6
+Reset-G54 '500 0'
+$g54D = New-G54Project 'g3'
+$g54R = Invoke-G54Complete $g54D
+Assert-Eq "54g: a failing server never fails the completion hook" '0' ([string]$g54R.ExitCode)
+Assert-Contains "54g: the failure is logged" 'task=4242 step=complete http=500' `
+    ([string](Get-Content -Raw (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue))
+Assert-Eq "54g: and a refused step post leaves the heartbeat stamp alone" 'False' (Test-G54Path (Join-Path $g54D '.stride/.heartbeat-last'))
+
+# 54h (criterion 3): no post without a claim, auth or reporting.
+Reset-G54
+foreach ($g54Off in @('0', 'false', 'OFF', 'no')) {
+    $g54D = New-G54Project "h-$g54Off"
+    $env:STRIDE_LIVE_REPORTING = $g54Off
+    try { $null = Invoke-G54Claim $g54D; $null = Invoke-G54Complete $g54D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+    Assert-G54None "STRIDE_LIVE_REPORTING=$g54Off (claim and complete)" $g54D
+}
+$g54D = New-G54Project 'h-file'
+[IO.File]::WriteAllText((Join-Path $g54D '.stride.md'), "live_reporting: off`n`n## after_doing`n`n``````bash`ntrue`n```````n")
+$null = Invoke-G54Complete $g54D
+Assert-G54None 'a live_reporting: off line' $g54D
+$g54D = New-G54Project 'h-cid'
+[IO.File]::WriteAllText((Join-Path $g54D '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`n")
+$null = Invoke-G54Complete $g54D
+Assert-G54None 'a cache with no claim id' $g54D
+$g54D = New-G54Project 'h-auth'; Remove-Item -Force (Join-Path $g54D '.stride_auth.md')
+$null = Invoke-G54Claim $g54D; $null = Invoke-G54Complete $g54D
+Assert-G54None 'no .stride_auth.md' $g54D
+$g54D = New-G54Project 'h-http'
+[IO.File]::WriteAllText((Join-Path $g54D '.stride_auth.md'), "- **API URL:** ``http://stride.example.invalid```n- **API Token:** ``$g54Token```n")
+$null = Invoke-G54Complete $g54D
+Assert-G54None 'a plain-http API that is not loopback' $g54D
+$g54D = New-G54Project 'h-other'
+$null = Invoke-G54Complete $g54D -TaskId '999'
+Assert-G54None 'a completion of a task the cache does not name' $g54D
+$g54D = New-G54Project 'h-done'
+[IO.File]::WriteAllText((Join-Path $g54D '.stride/.heartbeat-stopped'), "4242:777`n")
+$null = Invoke-G54Complete $g54D
+Assert-G54None 'a claim a 409 already stopped' $g54D
+$g54D = New-G54Project 'h-old'
+$null = Invoke-HookScript -InputJson (Get-G54ClaimInput '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}') -Phase 'post' -ProjectDir $g54D
+Assert-G54None "an older server's claim (no claim_id)" $g54D
+
+# 54i (criterion 5): a 409 gives the heartbeat's one-time stop notice.
+Reset-G54 '409 0 claim_released'
+$g54D = New-G54Project 'i'
+$g54R = Invoke-G54Complete $g54D
+Assert-Eq "54i: a 409 never fails the completion hook" '0' ([string]$g54R.ExitCode)
+Assert-Eq "54i: it leaves the notice for the pair and the code" "4242:777 claim_released`n" `
+    ([string](Get-Content -Raw (Join-Path $g54D '.stride/.heartbeat-notice') -ErrorAction SilentlyContinue))
+Assert-Eq "54i: and stops the pair" "4242:777`n" ([string](Get-Content -Raw (Join-Path $g54D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue))
+$g54R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g54D
+Assert-Eq "54i: the next tool call gets the heartbeat's stop message" "$g52StopJson`n" ([string]$g54R.Stdout)
+$g54R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g54D
+Assert-Eq "54i: once" '' ([string]$g54R.Stdout)
+Reset-G54 '404 0'
+$g54D = New-G54Project 'i2'
+$null = Invoke-G54Complete $g54D
+Remove-Item -Force (Join-Path $g54D '.stride/.step-sent.4242.777.complete')
+$null = Invoke-G54Complete $g54D
+Assert-Eq "54i: an older server's 404 is logged once" '1' `
+    ([string]@(Get-Content (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'step=complete http=404' }).Count)
+
+# 54j (matrix: Racing tool calls): three completion calls at once send one step.
+Reset-G54
+$g54D = New-G54Project 'j'
+$g54JIn = Get-G54CompleteInput -Dir $g54D
+$g54Procs = foreach ($n in 1..3) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = 'pwsh'
+    $psi.Arguments = "-NoProfile -File `"$HookScript`" pre"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.Environment['CLAUDE_PROJECT_DIR'] = $g54D
+    foreach ($key in @($psi.Environment.Keys)) {
+        if ("$key" -match $script:StrideChildEnvStrip) { $null = $psi.Environment.Remove($key) }
+    }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write($g54JIn)
+    $p.StandardInput.Close()
+    $p
+}
+foreach ($p in $g54Procs) { $null = $p.StandardOutput.ReadToEnd(); $null = $p.StandardError.ReadToEnd(); $p.WaitForExit() }
+Assert-Eq "54j: three racing completion calls send one complete step" '1' ([string](Get-G54Quiet))
+
+# 54k (criterion 7): no command, output or token in a body or a log.
+Reset-G54 '500 0'
+$g54D = New-G54Project 'k'
+$null = Invoke-G54Complete $g54D
+$g54B = [string](Get-G54Last).body
+Assert-Eq "54k: the body has no token, command text or payload field but the steps" 'False|False|False' `
+    "$($g54B.Contains($g54Token))|$($g54B.Contains('G54CMDSENTINEL'))|$($g54B.Contains('G54SUMSENTINEL'))"
+$g54Obj = $g54B | ConvertFrom-Json
+$g54Keys = @($g54Obj.PSObject.Properties.Name | Where-Object { $_ -cnotin @('claim_id', 'agent_name', 'events', 'client') })
+$g54EvKeys = @($g54Obj.events | ForEach-Object { $_.PSObject.Properties.Name } | Where-Object { $_ -cnotin @('step', 'state', 'reason_code', 'reason') })
+Assert-Eq "54k: the body's keys are the report's own" '0|0' "$($g54Keys.Count)|$($g54EvKeys.Count)"
+$g54HbLog = [string](Get-Content -Raw (Join-Path $g54D '.stride/heartbeat.log') -ErrorAction SilentlyContinue)
+Assert-Eq "54k: the log has the failure and never a reason" 'True|False' "$($g54HbLog.Contains('task=4242 step=complete http=500'))|$($g54HbLog.Contains('G54REASONSENTINEL'))"
+Reset-G54
+
+Stop-Job $g54Job -ErrorAction SilentlyContinue
+Remove-Job $g54Job -Force -ErrorAction SilentlyContinue
 
 # ============================================================
 # Test Group 49: W2260 -- per-group timing and the slow-group skip

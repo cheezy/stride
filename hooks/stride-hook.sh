@@ -1028,14 +1028,17 @@ stride_plugin_version() {
 # The request body: compact JSON in a fixed key order, built by hand so the
 # PowerShell twin can produce the same bytes. agent_name and client are left
 # out rather than escaped when their value is outside a JSON-safe charset.
+# (W3273) $4, optional, is the events list without its brackets, for a step
+# event; the heartbeat passes none and its bytes are unchanged.
 stride_heartbeat_body() {
-  local _cid="$1" _agent="$2" _ver="$3" _body
+  local _cid="$1" _agent="$2" _ver="$3" _events="${4:-}" _body
+  [ -n "$_events" ] || _events='{"step":"heartbeat"}'
   _body="{\"claim_id\":$_cid"
   case "$_agent" in
     '' | *[!A-Za-z0-9\ ._:\(\)/+-]*) : ;;
     *) [ "${#_agent}" -le 255 ] && _body="$_body,\"agent_name\":\"$_agent\"" ;;
   esac
-  _body="$_body,\"events\":[{\"step\":\"heartbeat\"}]"
+  _body="$_body,\"events\":[$_events]"
   [ -n "$_ver" ] && _body="$_body,\"client\":{\"plugin\":\"stride\",\"version\":\"$_ver\"}"
   printf '%s}' "$_body"
 }
@@ -1147,10 +1150,14 @@ stride_heartbeat_deliver_notice() {
 
 # The post itself, run in the background by stride_heartbeat_main. The token
 # reaches curl on stdin (-H @-), never in its argv, the stride-wait.sh pattern.
+# (W3273) $6, optional, is the step a step event reports (claim or complete):
+# its log lines name it, and an accepted step post also refreshes the heartbeat
+# stamp, since it proved the claim alive just as a heartbeat would.
 stride_heartbeat_send() {
-  local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5"
-  local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
-  command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "task=$_tid error=curl_missing"; return 0; }
+  local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5" _label="${6:-}"
+  local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err _who _now
+  _who="task=$_tid${_label:+ step=$_label}"
+  command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "$_who error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
   _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
     --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
@@ -1167,13 +1174,20 @@ stride_heartbeat_send() {
       rm -f "$_dir/.heartbeat-404" 2>/dev/null
       # The directive is read and ignored while it is null (design section 14.1).
       grep -qE '"directive"[[:space:]]*:[[:space:]]*null' "$_resp" 2>/dev/null \
-        || stride_heartbeat_log "task=$_tid http=$_code directive_ignored"
+        || stride_heartbeat_log "$_who http=$_code directive_ignored"
+      if [ -n "$_label" ]; then
+        _now=$(date +%s 2>/dev/null)
+        case "$_now" in
+          '' | *[!0-9]*) : ;;
+          *) stride_heartbeat_stamp "$_dir/.heartbeat-last" "$_now" || : ;;
+        esac
+      fi
       ;;
     404)
       # An older server has no activity route: say so once, not every minute.
       if [ ! -f "$_dir/.heartbeat-404" ]; then
         : > "$_dir/.heartbeat-404" 2>/dev/null
-        stride_heartbeat_log "task=$_tid http=404 error=${_err:-not_found} (logged once)"
+        stride_heartbeat_log "$_who http=404 error=${_err:-not_found} (logged once)"
       fi
       ;;
     409)
@@ -1184,10 +1198,10 @@ stride_heartbeat_send() {
       stride_heartbeat_stop_code_notifies "$_err" \
         && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
       printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
-      stride_heartbeat_log "task=$_tid http=409 error=${_err:-conflict} stopped"
+      stride_heartbeat_log "$_who http=409 error=${_err:-conflict} stopped"
       ;;
     *)
-      stride_heartbeat_log "task=$_tid http=$_code curl_exit=$_rc${_err:+ error=$_err}"
+      stride_heartbeat_log "$_who http=$_code curl_exit=$_rc${_err:+ error=$_err}"
       ;;
   esac
   rm -f "$_resp" 2>/dev/null
@@ -1308,6 +1322,126 @@ stride_heartbeat_stamp() {
     return 1
   fi
   return 0
+}
+
+# (W3273) The workflow_steps names a skipped step event may carry: the steps the
+# server accepts. after_doing and before_review are workflow_steps names too,
+# but they are hook steps, which the server refuses until hook outcomes are
+# accepted (design Phase 8), and one refused event refuses the whole request.
+STRIDE_STEP_EVENT_NAMES='["explorer","planner","implementation","reviewer"]'
+
+# (W3273) The skipped events for completion payload file $1, as compact JSON
+# objects joined by commas, or nothing: one per workflow_steps entry with
+# dispatched false whose name is an accepted step, in payload order, at most
+# 19 (with complete started a request holds at most 20). Keys in a fixed order:
+# step, state, reason_code (only one of the six codes), reason (only a string,
+# cut to 200 code points, as the server counts; jq slices a string by code
+# point whatever the locale). jq's escaping is the canon the PowerShell twin
+# writes by hand. A payload that is not valid UTF-8 is outside the canon: jq
+# replaces its bad bytes with U+FFFD, which the twin need not match.
+stride_step_skipped_events() {
+  [ -n "${1:-}" ] && [ -f "$1" ] || return 0
+  [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
+  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" '
+    if type == "object" and (.workflow_steps | type) == "array" then
+      [ .workflow_steps[]
+        | select(type == "object" and .dispatched == false and (.name | type) == "string")
+        | select(.name as $n | ($names | index([$n])) != null)
+        | {step: .name, state: "skipped"}
+          + (if (.reason_code | type) == "string" and ((.reason_code as $c | $codes | index([$c])) != null)
+             then {reason_code: .reason_code} else {} end)
+          + (if (.reason | type) == "string" then {reason: .reason[0:200]} else {} end)
+      ] | .[0:19] | map(tojson) | join(",")
+    else empty end' "$1" 2>/dev/null
+  return 0
+}
+
+# (W3273) Creates the sent marker for step $3 of task $1, claim $2, and fails
+# when it already exists, so of two tool calls racing the same step only one
+# sends it. noclobber opens with O_EXCL, so a planted symlink fails the create
+# rather than being followed. The marker is made after every gate and before
+# the post: a failed post is not retried, as reporting is best effort.
+stride_step_mark() {
+  local _dir="$PROJECT_DIR/.stride"
+  mkdir -p "$_dir" 2>/dev/null || return 1
+  ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
+}
+
+# (W3273) Posts one step event request: step $2 (claim or complete) for task $1,
+# with events $3 (a list without brackets), in the background when $4 is bg and
+# in the foreground otherwise, bounded by the same 2-second curl limit as the
+# heartbeat. $5, optional, is the claim id the caller expects. Every gate the
+# heartbeat has applies, and the task and claim ids come from the env cache: a
+# task id that does not match it, a pair that a 409 stopped or a completion
+# recorded, a missing auth file or an opt-out sends nothing. Never fails.
+stride_step_post() {
+  local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}"
+  local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _agent="" _seen _f _url _tok _body
+  [ -f "$STRIDE_MD" ] || return 0
+  stride_live_reporting_env_off && return 0
+  [ -f "$ENV_CACHE" ] || return 0
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  _agent=${_rest#*$'\n'}
+  _agent=${_agent%%$'\n'*}
+  case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
+  case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
+  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
+  [ -z "$_want" ] || [ "$_want" = "$_tid" ] || return 0
+  [ -z "$_want_cid" ] || [ "$_want_cid" = "$_cid" ] || return 0
+  for _f in .heartbeat-stopped .heartbeat-completed; do
+    if [ -f "$_dir/$_f" ]; then
+      _seen=""
+      { IFS= read -r _seen < "$_dir/$_f"; } 2>/dev/null || :
+      [ "$_seen" = "$_tid:$_cid" ] && return 0
+    fi
+  done
+  stride_live_reporting_file_off && return 0
+  _url=$(stride_heartbeat_auth_url)
+  _tok=$(stride_heartbeat_auth_token)
+  [ -n "$_url" ] && [ -n "$_tok" ] || return 0
+  stride_step_mark "$_tid" "$_cid" "$_step" || return 0
+  _body=$(stride_heartbeat_body "$_cid" "$_agent" "$(stride_plugin_version)" "$_events")
+  if [ "$_mode" = "bg" ]; then
+    # Every fd redirected, as for the heartbeat: a child holding the caller's
+    # stdout would make the caller wait for the post after all.
+    ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" ) < /dev/null > /dev/null 2>&1 &
+  else
+    stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" < /dev/null > /dev/null 2>&1
+  fi
+  return 0
+}
+
+# (W3273) After a successful claim: {step: claim, state: finished}, posted in
+# the background. $1 is the task id and $2 the claim id this claim's own
+# response proved; the env cache must already name the same pair. Sent markers
+# left by any other task:claim pair are removed first, so at most two exist.
+stride_step_post_claim() {
+  local _dir="$PROJECT_DIR/.stride" _m
+  case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
+  for _m in "$_dir"/.step-sent.*; do
+    [ -e "$_m" ] || [ -L "$_m" ] || continue
+    case "$_m" in
+      "$_dir/.step-sent.$1.$2."*) : ;;
+      *) rm -f "$_m" 2>/dev/null ;;
+    esac
+  done
+  stride_step_post "$1" claim '{"step":"claim","state":"finished"}' bg "$2"
+}
+
+# (W3273) Just before a completion goes out, once after_doing has passed:
+# {step: complete, state: started} and the skipped events from payload file $2,
+# in one request, in the foreground so it reaches the server while the claim is
+# still held (a no-review task is Done once the call succeeds, and a post after
+# it would be answered 409 claim_released). $1 is the numeric task id in the
+# completion URL, or empty when the URL carries none.
+stride_step_post_complete() {
+  local _events='{"step":"complete","state":"started"}' _skipped
+  _skipped=$(stride_step_skipped_events "${2:-}")
+  [ -n "$_skipped" ] && _events="$_events,$_skipped"
+  stride_step_post "${1:-}" complete "$_events" fg
 }
 
 # $1, optional, is the hook section running now. Only run_stride_section passes
@@ -8054,6 +8188,15 @@ emit_hook_stdout() {
 # pre-D238 two-document stdout is strictly better than not running the hook —
 # the defect that costs is a parse failure, the one avoided here is a skipped
 # quality gate.
+# (W3273) A successful claim reports {step: claim, state: finished}, posted in
+# the background before the section runs, so a slow `git pull` cannot delay it.
+# Only a claim whose own response proved the task identity and carried a claim
+# id posts it. Never fatal and never on stdout, which is one JSON document.
+if [ "$PHASE" = "post" ] && [ "$HOOK_NAME" = "before_doing" ] \
+   && [ "${TASK_IDENTITY_REFRESHED:-0}" = "1" ] && [ -n "${_claim_id:-}" ]; then
+  stride_step_post_claim "${TASK_OWNER_ID:-}" "$_claim_id" > /dev/null 2>&1 || :
+fi
+
 PRIMARY_JSON_FILE=""
 if mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null; then
   PRIMARY_JSON_FILE=$(mktemp "$PROJECT_DIR/.stride/.primary-section-out.XXXXXX" 2>/dev/null) || PRIMARY_JSON_FILE=""
@@ -8115,6 +8258,16 @@ if [ "$PRIMARY_RC" -ne 0 ]; then
   # model, so it is the shape agents and hook-diagnostician actually read.
   emit_hook_stdout "$PRIMARY_JSON"
   exit "$PRIMARY_RC"
+fi
+
+# (W3273) The completion is about to go out and after_doing passed: report
+# {step: complete, state: started} and one skipped event per undispatched
+# accepted step, read from the payload file only (names, reason codes and
+# reasons; never a command or its output). Bounded by the 2-second limit and
+# never fatal: whatever the post does, the hook still exits 0 below.
+if [ "$PHASE" = "pre" ] && [ "$HOOK_NAME" = "after_doing" ] && [ "$STRIDE_ROUTE_ENDPOINT" = "complete" ]; then
+  # _cp_file is the payload file the D484 guard above already resolved.
+  stride_step_post_complete "${STRIDE_ROUTE_TASK_ID:-}" "${_cp_file:-}" > /dev/null 2>&1 || :
 fi
 
 # --- After-goal routing (W504 / D118 / D119) ---

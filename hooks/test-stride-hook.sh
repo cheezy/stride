@@ -21657,6 +21657,8 @@ G84PY
   # --- 84i (matrix row 4, hermetic): the claim keeps claim_id for the heartbeat ---
   g84_reset
   G84_D=$(g84_proj i); rm -f "$G84_D/.stride-env-cache"
+  # (W3273) Only the heartbeat is counted here; the claim step is Group 86's.
+  : > "$G84_D/.stride/.step-sent.4242.777.claim"
   _g84_claim_cmd="curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json"
   _g84_resp='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
   jq -nc --arg c "$_g84_claim_cmd" --arg r "$_g84_resp" \
@@ -21778,6 +21780,9 @@ print("ok")' 2>/dev/null || echo bad
     local _script="${3:-$HOOK_SCRIPT}" _in
     printf '%s\n' "$2" > "$1/.stride.md"
     rm -f "$1/.stride-env-cache"
+    # (W3273) A claim now also posts its claim step; these cases count only
+    # heartbeats, so the step is marked sent already. Group 86 tests the step.
+    : > "$1/.stride/.step-sent.4242.777.claim"
     _in=$(jq -nc --arg c "curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json" \
       --arg r '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}' \
       '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}')
@@ -22279,6 +22284,372 @@ G85MD
 
   kill "$G85_SRV_PID" 2>/dev/null
   wait "$G85_SRV_PID" 2>/dev/null
+fi
+# ============================================================
+# Test Group 86: W3273 -- claim, complete and skipped step events (bash)
+# ============================================================
+# After a successful claim the hook posts {step: claim, state: finished}, and
+# just before a completion goes out (after_doing passed) it posts {step:
+# complete, state: started} plus one skipped event per undispatched accepted
+# step, to POST /api/tasks/:id/activity. Driven against Group 84's stand-in
+# API. stride-hook.ps1's suite holds the same rows (Group 54) and asserts the
+# same literal bodies. It sits before Group 78, which must stay last.
+echo ""
+suite_group_begin 86 "W3273 claim, complete and skipped step events (bash)"
+
+unset CLAUDE_SESSION_ID
+G86_DIR="$TMPDIR_TEST/w3273"
+mkdir -p "$G86_DIR"
+
+# The fixture every runtime reads: two accepted skips (one with a reason code,
+# one without), a dispatched step, a reason code outside the list (dropped), the
+# two hook steps (left out: the server refuses them until Phase 8), an unknown
+# name, a dispatched that is not a boolean and an entry that is not an object.
+cat > "$G86_DIR/steps.json" <<'G86STEPS'
+{"completion_summary":"G86SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"},
+   {"name":"mystery","dispatched":false,"reason":"x"},
+   {"name":"explorer","dispatched":"false","reason":"not a boolean"},
+   "junk"]}
+G86STEPS
+# The completion fixture: the same three skips in a payload the D484 guard
+# passes (the fixture above it would refuse, so nothing would be sent).
+cat > "$G86_DIR/flow.json" <<'G86FLOW'
+{"completion_summary":"G86SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"}]}
+G86FLOW
+G86_SKIPS='{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G86REASONSENTINEL"}'
+# The escape canon: quote, backslash, newline, tab, U+0001, DEL, slash, U+2028
+# and e-acute, and a reason that looks like a date (PowerShell 7 would read it
+# as a [datetime] through ConvertFrom-Json).
+printf '%s' '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}' > "$G86_DIR/canon.json"
+G86_CANON=$(printf '{"step":"planner","state":"skipped","reason":"q\\"b\\\\n\\nt\\tc\\u0001d\\u007f/\342\200\250\303\251"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}')
+# 250 code points, half of them outside the Basic Multilingual Plane.
+python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*125},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*201}]}))' > "$G86_DIR/long.json" 2>/dev/null
+
+# g86_unit <function and args> -- runs a hook function with the hook sourced.
+g86_unit() {
+  (
+    # shellcheck source=/dev/null
+    . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+    "$@"
+  )
+}
+
+if ! command -v jq > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1; then
+  echo "  SKIP: 86a-86d: jq or python3 missing"
+else
+  # --- 86a (matrix: the step body builder): claim finished with the claim id ---
+  assert_eq "86a: the claim step body, in the fixed key order" \
+    '{"claim_id":777,"agent_name":"Claude Opus 5.5","events":[{"step":"claim","state":"finished"}],"client":{"plugin":"stride","version":"1.2.3"}}' \
+    "$(g86_unit stride_heartbeat_body 777 'Claude Opus 5.5' 1.2.3 '{"step":"claim","state":"finished"}')"
+  assert_eq "86a: the heartbeat body is unchanged" \
+    '{"claim_id":777,"events":[{"step":"heartbeat"}]}' "$(g86_unit stride_heartbeat_body 777 '' '')"
+
+  # --- 86b: one skipped event per undispatched accepted step, in payload order ---
+  assert_eq "86b: skips for explorer, planner and reviewer only, unknown codes dropped" \
+    "$G86_SKIPS" "$(g86_unit stride_step_skipped_events "$G86_DIR/steps.json")"
+  assert_eq "86b: jq's escaping is the canon" "$G86_CANON" \
+    "$(g86_unit stride_step_skipped_events "$G86_DIR/canon.json")"
+
+  # --- 86c (matrix: Reason cut at 200) ---
+  _g86_long=$(g86_unit stride_step_skipped_events "$G86_DIR/long.json")
+  assert_eq "86c: the reasons are cut to 200 code points, never split mid-pair" "200 200 200" \
+    "$(printf '[%s]' "$_g86_long" | jq -r 'map(.reason | length) | map(tostring) | join(" ")')"
+  assert_eq "86c: the cut keeps the first 200 code points" "yes" \
+    "$(printf '[%s]' "$_g86_long" | jq -r --slurpfile src "$G86_DIR/long.json" \
+        'if .[0].reason == ($src[0].workflow_steps[0].reason[0:200]) and .[2].reason == ("b" * 200) then "yes" else "no" end')"
+  assert_eq "86c: an exact 200 is sent whole" "$(printf 'a%.0s' $(seq 1 200))" \
+    "$(printf '[%s]' "$_g86_long" | jq -r '.[1].reason')"
+  _g86_many=$(jq -nc '{workflow_steps: [range(0; 30) | {name: "planner", dispatched: false, reason: "r\(.)"}]}')
+  printf '%s' "$_g86_many" > "$G86_DIR/many.json"
+  assert_eq "86c: at most 19 skips, so a request holds at most 20 events" "19" \
+    "$(printf '[%s]' "$(g86_unit stride_step_skipped_events "$G86_DIR/many.json")" | jq 'length')"
+
+  # --- 86d (matrix: No skipped steps) ---
+  for _g86_c in '{"workflow_steps":[]}' '{"workflow_steps":null}' '{"completion_summary":"x"}' \
+      '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1},{"name":"planner","dispatched":true,"duration_ms":1},{"name":"implementation","dispatched":true,"duration_ms":1},{"name":"reviewer","dispatched":true,"duration_ms":1},{"name":"after_doing","dispatched":true,"duration_ms":1},{"name":"before_review","dispatched":true,"duration_ms":1}]}' \
+      '[1,2]' 'not json'; do
+    printf '%s' "$_g86_c" > "$G86_DIR/empty.json"
+    assert_eq "86d: no skipped events for $(printf '%s' "$_g86_c" | cut -c1-40)" "" \
+      "$(g86_unit stride_step_skipped_events "$G86_DIR/empty.json")"
+  done
+  assert_eq "86d: nor for a missing file" "" "$(g86_unit stride_step_skipped_events "$G86_DIR/nowhere.json")"
+fi
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G84_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: 86e-86l: python3, curl, jq or Group 84's stand-in server missing"
+else
+  G84_SRV="$G86_DIR/srv"
+  G84_LOG="$G86_DIR/requests.log"
+  mkdir -p "$G84_SRV/api/tasks/4242"
+  rm -f "$G86_DIR/port"
+  python3 "$G84_DIR/srv.py" "$G84_SRV" "$G86_DIR/port" "$G84_LOG" > /dev/null 2>&1 &
+  G86_SRV_PID=$!
+  for _g86_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G86_DIR/port" ] && break
+    sleep 0.25
+  done
+  G84_API="http://127.0.0.1:$(cat "$G86_DIR/port" 2>/dev/null)"
+  G84_ACT="$G84_SRV/api/tasks/4242/activity"
+  G86_CLIENT='"client":{"plugin":"stride","version":"'"$G84_VER"'"}'
+  G86_HEAD='{"claim_id":777,"agent_name":"Claude Opus 5.5","events":['
+  G86_CLAIM_BODY="$G86_HEAD"'{"step":"claim","state":"finished"}],'"$G86_CLIENT"'}'
+  G86_DONE_BODY="$G86_HEAD"'{"step":"complete","state":"started"},'"$G86_SKIPS"'],'"$G86_CLIENT"'}'
+  G86_BARE_BODY="$G86_HEAD"'{"step":"complete","state":"started"}],'"$G86_CLIENT"'}'
+  G86_ENV=""
+
+  # g86_proj <name> -> g84_proj's claimed task 4242 / claim 777, with an
+  # after_doing section that records that it ran.
+  g86_proj() {
+    local _d
+    _d=$(g84_proj "86-$1")
+    printf '## before_doing\n\n```bash\ntrue\n```\n\n## after_doing\n\n```bash\necho ran >> "$CLAUDE_PROJECT_DIR/after-doing.log"\n```\n' > "$_d/.stride.md"
+    cp "$G86_DIR/flow.json" "$_d/p.json"
+    printf '%s' "$_d"
+  }
+  # g86_claim <project> [script] -- a claim's PostToolUse with claim_id 777.
+  g86_claim() {
+    local _script="${2:-$HOOK_SCRIPT}" _in
+    rm -f "$1/.stride-env-cache"
+    _in=$(jq -nc --arg c "curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json" \
+      --arg r '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}' \
+      '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}')
+    _t0=$(g84_now_ms)
+    case "$_script" in
+      *.ps1) printf '%s' "$_in" | env $G86_ENV CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$_script" post > /dev/null 2>&1 ;;
+      *) printf '%s' "$_in" | env $G86_ENV CLAUDE_PROJECT_DIR="$1" bash "$_script" post > /dev/null 2>&1 ;;
+    esac
+    G86_RC=$?
+    G86_MS=$(( $(g84_now_ms) - _t0 ))
+  }
+  # g86_complete <project> [script] [payload arg] [task id] -- the PreToolUse
+  # of a completion call. Sets G86_RC, G86_MS and G86_N, the request count the
+  # moment the hook returned.
+  g86_complete() {
+    local _script="${2:-$HOOK_SCRIPT}" _in _t0
+    _in=$(jq -nc --arg c "curl -sS -X PATCH \"$G84_API/api/tasks/${4:-4242}/complete\" -d ${3:-@p.json} | tee G86CMDSENTINEL.json" \
+      --arg w "$1" '{session_id:"s",cwd:$w,tool_input:{command:$c}}')
+    _t0=$(g84_now_ms)
+    case "$_script" in
+      *.ps1) printf '%s' "$_in" | env $G86_ENV CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$_script" pre > /dev/null 2>&1 ;;
+      *) printf '%s' "$_in" | env $G86_ENV CLAUDE_PROJECT_DIR="$1" bash "$_script" pre > /dev/null 2>&1 ;;
+    esac
+    G86_RC=$?
+    G86_MS=$(( $(g84_now_ms) - _t0 ))
+    G86_N=$(g84_count)
+  }
+  g86_has() { [ -e "$1" ] && echo yes || echo no; }
+  # g86_in <haystack> <needle> -> yes or no
+  g86_in() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
+
+  # --- 86e (matrix: Claim reported; criterion 1) ---
+  g84_reset
+  G86_D=$(g86_proj e)
+  g86_claim "$G86_D"
+  assert_eq "86e: the claim hook exits 0" "0" "$G86_RC"
+  assert_eq "86e: exactly one request" "1" "$(g84_wait 1 > /dev/null; sleep 0.3; g84_count)"
+  assert_eq "86e: to the task's activity route" "POST /api/tasks/4242/activity" "$(g84_last '.method + " " + .path')"
+  assert_eq "86e: claim finished with the new claim id" "$G86_CLAIM_BODY" "$(g84_last .body)"
+  assert_eq "86e: with the token, JSON and the curl-like agent" \
+    "Bearer $G84_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g84_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "86e: the sent marker is left" "yes" "$(g86_has "$G86_D/.stride/.step-sent.4242.777.claim")"
+  assert_eq "86e: an accepted step post refreshes the heartbeat stamp" "yes" \
+    "$(g84_file "$G86_D/.stride/.heartbeat-last")"
+  g86_claim "$G86_D"
+  assert_eq "86e: the same claim answered again sends nothing more" "1" "$(g84_quiet)"
+  : > "$G86_D/.stride/.step-sent.4242.555.claim"
+  : > "$G86_D/.stride/.step-sent.9.9.complete"
+  g86_claim "$G86_D"
+  assert_eq "86e: a claim removes the markers of every other claim" "no|no|yes" \
+    "$(g86_has "$G86_D/.stride/.step-sent.4242.555.claim")|$(g86_has "$G86_D/.stride/.step-sent.9.9.complete")|$(g86_has "$G86_D/.stride/.step-sent.4242.777.claim")"
+
+  # --- 86f (matrix: Complete order; criterion 2) ---
+  g84_reset
+  G86_D=$(g86_proj f)
+  g86_complete "$G86_D"
+  assert_eq "86f: the completion hook exits 0" "0" "$G86_RC"
+  assert_eq "86f: the request is in before the hook returns" "1" "$G86_N"
+  assert_eq "86f: after after_doing ran" "yes" "$(g86_has "$G86_D/after-doing.log")"
+  assert_eq "86f: complete started, then the skips in payload order" "$G86_DONE_BODY" "$(g84_last .body)"
+  assert_eq "86f: the sent marker is left" "yes" "$(g86_has "$G86_D/.stride/.step-sent.4242.777.complete")"
+  g84_reset
+  G86_D=$(g86_proj f2)
+  g86_complete "$G86_D" "$HOOK_SCRIPT" "@-"
+  assert_eq "86f: a payload that is no file still sends complete started alone" "1|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
+  g84_reset
+  G86_D=$(g86_proj f3)
+  printf '{"workflow_steps":[]}' > "$G86_D/p.json"
+  g86_complete "$G86_D"
+  assert_eq "86f: an empty workflow_steps sends complete started alone" "1|$G86_BARE_BODY" "$G86_N|$(g84_last .body)"
+  g84_reset
+  G86_D=$(g86_proj f4)
+  printf '{"workflow_steps":[{"name":"explorer","dispatched":true,"duration_ms":1}]}' > "$G86_D/p.json"
+  printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G86_D/.stride.md"
+  g86_complete "$G86_D"
+  assert_eq "86f: a failed after_doing blocks the call and sends nothing" "2|0" "$G86_RC|$(g84_quiet)"
+
+  # --- 86g (matrix: Hanging server; criterion 4) ---
+  g84_reset
+  echo 5 > "$G84_ACT.sleep"
+  G86_D=$(g86_proj g)
+  g86_complete "$G86_D"
+  assert_eq "86g: a hanging server never fails the completion hook" "0" "$G86_RC"
+  assert_eq "86g: and never holds it past the 2-second limit" "yes" "$([ "$G86_MS" -lt 4000 ] && echo yes || echo "no (${G86_MS} ms)")"
+  assert_contains "86g: the timeout is logged without the body" "task=4242 step=complete http=000" \
+    "$(cat "$G86_D/.stride/heartbeat.log" 2>/dev/null)"
+  G86_D=$(g86_proj g2)
+  g86_claim "$G86_D"
+  _g86_claim_ms=$G86_MS
+  assert_eq "86g: the claim posts in the background, so a hanging server never holds it" "0|yes" \
+    "$G86_RC|$([ "$_g86_claim_ms" -lt 2000 ] && echo yes || echo "no (${_g86_claim_ms} ms)")"
+  rm -f "$G84_ACT.sleep"
+  g84_reset
+  echo 500 > "$G84_ACT.status"
+  G86_D=$(g86_proj g3)
+  g86_complete "$G86_D"
+  assert_eq "86g: a failing server never fails the completion hook" "0" "$G86_RC"
+  assert_contains "86g: the failure is logged" "task=4242 step=complete http=500" \
+    "$(cat "$G86_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "86g: and a refused step post leaves the heartbeat stamp alone" "no" \
+    "$(g86_has "$G86_D/.stride/.heartbeat-last")"
+  rm -f "$G84_ACT.status"
+
+  # --- 86h (criterion 3): no post without a claim, auth or reporting ---
+  g86_none() { # $1 label, $2 project -> no request and no marker
+    assert_eq "86h: $1 sends nothing" "0|no|no" \
+      "$(g84_quiet)|$(g86_has "$2/.stride/.step-sent.4242.777.complete")|$(g86_has "$2/.stride/.step-sent.4242.777.claim")"
+  }
+  for _g86_off in 0 false OFF no; do
+    g84_reset; G86_D=$(g86_proj h-$_g86_off); G86_ENV="STRIDE_LIVE_REPORTING=$_g86_off"
+    g86_claim "$G86_D"; g86_complete "$G86_D"
+    G86_ENV=""
+    g86_none "STRIDE_LIVE_REPORTING=$_g86_off (claim and complete)" "$G86_D"
+  done
+  g84_reset; G86_D=$(g86_proj h-file)
+  printf 'live_reporting: off\n\n## after_doing\n\n```bash\ntrue\n```\n' > "$G86_D/.stride.md"
+  g86_complete "$G86_D"
+  g86_none "a live_reporting: off line" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-cid)
+  printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\n" > "$G86_D/.stride-env-cache"
+  g86_complete "$G86_D"
+  g86_none "a cache with no claim id" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-auth); rm -f "$G86_D/.stride_auth.md"
+  g86_claim "$G86_D"; g86_complete "$G86_D"
+  g86_none "no .stride_auth.md" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-http)
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G84_TOKEN" > "$G86_D/.stride_auth.md"
+  g86_complete "$G86_D"
+  g86_none "a plain-http API that is not loopback" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-other)
+  g86_complete "$G86_D" "$HOOK_SCRIPT" "@p.json" 999
+  g86_none "a completion of a task the cache does not name" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-done)
+  printf '4242:777\n' > "$G86_D/.stride/.heartbeat-stopped"
+  g86_complete "$G86_D"
+  g86_none "a claim a 409 already stopped" "$G86_D"
+  g84_reset; G86_D=$(g86_proj h-old)
+  g86_claim "$G86_D" > /dev/null
+  rm -f "$G86_D/.stride/.step-sent.4242.777.claim"; g84_reset
+  jq -nc --arg c "curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json" \
+    --arg r '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}' \
+    '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+    | CLAUDE_PROJECT_DIR="$G86_D" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  g86_none "an older server's claim (no claim_id)" "$G86_D"
+
+  # --- 86i (criterion 5): a 409 gives the heartbeat's one-time stop notice ---
+  g84_reset
+  G86_D=$(g86_proj i); g84_409 claim_released
+  g86_complete "$G86_D"
+  assert_eq "86i: a 409 never fails the completion hook" "0" "$G86_RC"
+  assert_eq "86i: it leaves the notice for the pair and the code" "4242:777 claim_released" \
+    "$(cat "$G86_D/.stride/.heartbeat-notice" 2>/dev/null)"
+  assert_eq "86i: and stops the pair" "4242:777" "$(cat "$G86_D/.stride/.heartbeat-stopped" 2>/dev/null)"
+  g84_run "$G86_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "86i: the next tool call gets the stop message" "$G84_STOP_JSON" "$G84_OUT"
+  g84_run "$G86_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "86i: once" "" "$G84_OUT"
+  g84_reset
+  echo 404 > "$G84_ACT.status"
+  G86_D=$(g86_proj i2)
+  g86_complete "$G86_D"
+  rm -f "$G86_D/.stride/.step-sent.4242.777.complete"
+  g86_complete "$G86_D"
+  assert_eq "86i: an older server's 404 is logged once" "1" \
+    "$(grep -c 'step=complete http=404' "$G86_D/.stride/heartbeat.log" 2>/dev/null)"
+  rm -f "$G84_ACT.status" "$G84_ACT.body"
+
+  # --- 86j (matrix: Racing tool calls) ---
+  g84_reset
+  G86_D=$(g86_proj j)
+  # (wait names its pids: a bare wait would also wait on the stand-in server.)
+  g86_claim "$G86_D" & _g86_p1=$!; g86_claim "$G86_D" & _g86_p2=$!; g86_claim "$G86_D" & _g86_p3=$!
+  wait "$_g86_p1" "$_g86_p2" "$_g86_p3"
+  assert_eq "86j: three racing claim calls send one claim step" "1" "$(g84_wait 1 > /dev/null; sleep 1; g84_count)"
+  g84_reset
+  g86_complete "$G86_D" & _g86_p1=$!; g86_complete "$G86_D" & _g86_p2=$!; g86_complete "$G86_D" & _g86_p3=$!
+  wait "$_g86_p1" "$_g86_p2" "$_g86_p3"
+  assert_eq "86j: three racing completion calls send one complete step" "1" "$(g84_quiet)"
+
+  # --- 86k (criterion 7): no command, output or token in a body or a log ---
+  g84_reset
+  echo 500 > "$G84_ACT.status"
+  G86_D=$(g86_proj k)
+  g86_complete "$G86_D"
+  _g86_req=$(g84_last .body)
+  assert_eq "86k: the body has no token, command text or payload field but the steps" "no|no|no" \
+    "$(g86_in "$_g86_req" "$G84_TOKEN")|$(g86_in "$_g86_req" G86CMDSENTINEL)|$(g86_in "$_g86_req" G86SUMSENTINEL)"
+  assert_eq "86k: the body's keys are the report's own" "true" \
+    "$(printf '%s' "$_g86_req" | jq '(keys - ["agent_name","claim_id","client","events"]) == [] and ([.events[] | keys[]] - ["reason","reason_code","state","step"]) == []')"
+  assert_eq "86k: the log never holds a reason" "no" \
+    "$(grep -q G86REASONSENTINEL "$G86_D/.stride/heartbeat.log" 2>/dev/null && echo yes || echo no)"
+  assert_eq "86k: and the log has the failure" "yes" \
+    "$(grep -q 'task=4242 step=complete http=500' "$G86_D/.stride/heartbeat.log" 2>/dev/null && echo yes || echo no)"
+  rm -f "$G84_ACT.status"
+
+  # --- 86l (matrix: Identical bytes across runtimes; criterion 6) ---
+  if command -v pwsh > /dev/null 2>&1; then
+    _g86_cmp='[.method, .path, .ctype, .ua, .auth, .hex] | join("|")'
+    g84_reset
+    G86_D=$(g86_proj l)
+    g86_claim "$G86_D"
+    g84_wait 1 > /dev/null
+    rm -f "$G86_D/.stride/.step-sent.4242.777.claim"
+    g86_claim "$G86_D" "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "86l: the PowerShell twin's claim exits 0 and posts" "0|2" "$G86_RC|$(g84_wait 2 100)"
+    assert_eq "86l: the claim requests match byte for byte" \
+      "$(sed -n 1p "$G84_LOG" | jq -r "$_g86_cmp")" "$(sed -n 2p "$G84_LOG" | jq -r "$_g86_cmp")"
+    assert_eq "86l: and the PowerShell claim body is the literal one" "$G86_CLAIM_BODY" "$(sed -n 2p "$G84_LOG" | jq -r .body)"
+    for _g86_fx in flow canon long many; do
+      g84_reset
+      G86_D=$(g86_proj "l-$_g86_fx"); cp "$G86_DIR/$_g86_fx.json" "$G86_D/p.json"
+      g86_complete "$G86_D"
+      rm -f "$G86_D/.stride/.step-sent.4242.777.complete"
+      g86_complete "$G86_D" "$SCRIPT_DIR/stride-hook.ps1"
+      assert_eq "86l: the $_g86_fx completion: both exit 0 and post before returning" "0|2" "$G86_RC|$G86_N"
+      assert_eq "86l: the $_g86_fx completion requests match byte for byte" \
+        "$(sed -n 1p "$G84_LOG" | jq -r "$_g86_cmp")" "$(sed -n 2p "$G84_LOG" | jq -r "$_g86_cmp")"
+    done
+    assert_eq "86l: and the last PowerShell body carries the 19 skips" "20" "$(sed -n 2p "$G84_LOG" | jq '.body | fromjson | .events | length')"
+  else
+    echo "  SKIP: 86l: pwsh missing -- the cross-script comparison needs it"
+  fi
+
+  kill "$G86_SRV_PID" 2>/dev/null
+  wait "$G86_SRV_PID" 2>/dev/null
 fi
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip

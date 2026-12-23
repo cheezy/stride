@@ -100,7 +100,7 @@ Use BEFORE calling `POST /api/tasks` to create any Stride task or defect.
 - [ ] `what` - Specific feature or change
 - [ ] `where_context` - UI location or code area
 - [ ] `key_files` - Array of objects with file_path, note, position
-- [ ] `dependencies` - Array of task identifiers (e.g., `["W47", "W48"]`) or indices for new tasks
+- [ ] `dependencies` - Array of task identifiers (e.g., `["W47", "W48"]`), or indices for tasks nested in the same goal create
 - [ ] `verification_steps` - Array of objects (NOT strings!)
 - [ ] `testing_strategy` - Object with `unit_tests`, `integration_tests`, `manual_tests` as arrays
 - [ ] `security_considerations` - Array of strings (security implications to address)
@@ -141,7 +141,7 @@ Use BEFORE calling `POST /api/tasks` to create any Stride task or defect.
 
 ## Dependencies Pattern
 
-**Rule: Use indices for NEW tasks, identifiers for EXISTING tasks**
+**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**
 
 **For existing tasks** (already in system):
 ```json

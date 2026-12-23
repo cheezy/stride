@@ -360,17 +360,17 @@ Rationale; the rule is this line.
 
 ### Branch A: Goal / Large Undecomposed Task
 
-When the resolved row's **Decompose** column says YES (today: goal type, `large` complexity with no child tasks, or a 25+ hour estimate — read the column, not this gloss):
+When the resolved row's **Decompose** column says YES (today: goal type, `large` with no child tasks, or 25+ hours — read the column, not this gloss):
 
-1. **Claude Code:** Dispatch `stride:task-decomposer` agent with the task's title, description, acceptance_criteria, key_files, where_context, and patterns_to_follow
-2. **Other environments:** Analyze the scope, break it into subtasks, and create them via `POST /api/tasks/batch`, or `parent_goal` if the goal exists
-3. After child tasks are created, claim the first child task and re-enter this workflow at Step 1
+1. **Claude Code:** Dispatch `stride:task-decomposer` with the title, description, acceptance_criteria, key_files, where_context and patterns_to_follow; it creates nothing. **Elsewhere:** break it down yourself
+2. Create the children. New goal: `POST /api/tasks/batch`. Existing goal: never send a goal object, which creates a second goal; send one `parent_goal` create per child (`stride-creating-tasks`)
+3. Claim the first child once it is in Ready, and re-enter at Step 1
 
 **Do NOT implement goals directly. Decompose first.**
 
 ### Branch B: the resolved row says Skip for Explore, Plan and Review
 
-Skip exploration, planning, and review. Proceed directly to Step 4 (Implementation).
+Go straight to Step 4 (Implementation).
 
 ### Branch C: every other row
 

@@ -442,7 +442,7 @@ A rich context bundle is a head start on the goal and its task breakdown — not
 
 ## Implementation Workflow
 
-1. **Decide goal vs. flat** - Is this 25+ hours with related tasks?
+1. **Decide goal vs. flat** - Does the goal already exist? Then stop here and add each task with `parent_goal` (see "Add a task to an existing goal when" above). Otherwise, is this 25+ hours with related tasks?
 2. **Choose endpoint** - Single goal (POST /api/tasks) or batch (POST /api/tasks/batch)?
 3. **Structure goal** - Include goal-level fields (title, type, complexity, description)
 4. **Plan nested tasks** - Break down into logical tasks with dependencies
@@ -456,6 +456,7 @@ A rich context bundle is a head start on the goal and its task breakdown — not
 
 ```
 GOAL CREATION DECISION:
+├─ Goal already exists? → POST /api/tasks per task with parent_goal, NOT a new goal
 ├─ 25+ hours total? → Create Goal
 ├─ Multiple related tasks? → Create Goal
 ├─ Dependencies between tasks? → Create Goal

@@ -23786,6 +23786,7 @@ G90_CT=$(cat "$G90_ROOT/skills/stride-creating-tasks/SKILL.md")
 G90_GO=$(cat "$G90_ROOT/skills/stride-creating-goals/SKILL.md")
 G90_WF=$(cat "$G90_ROOT/skills/stride-workflow/SKILL.md")
 G90_SUB=$(cat "$G90_ROOT/skills/stride-subagent-workflow/SKILL.md")
+G90_EN=$(cat "$G90_ROOT/skills/stride-enriching-tasks/SKILL.md")
 
 # 90a: stride-creating-tasks holds the contract.
 assert_contains "90a: creating-tasks sends the identifier and never parent_id" \
@@ -23814,6 +23815,17 @@ assert_contains "90b6: and replaces the decomposer's index dependencies" \
   'in dependency order, replacing each array index in `dependencies` with the identifier the earlier response returned' "$G90_SUB"
 assert_eq "90b7: no agent or skill suggests a goal inside a goal" "" \
   "$(grep -rliF --include='*.md' -- 'create sub-goals' "$G90_ROOT/skills" "$G90_ROOT/agents" "$G90_ROOT/commands" "$G90_ROOT/README.md")"
+
+assert_contains "90b8: the workflow fills an existing goal, whoever decomposed it" \
+  'Existing goal: never send a goal object, which creates a second goal; send one `parent_goal` create per child' "$G90_WF"
+assert_contains "90b9: the decomposer creates nothing" 'patterns_to_follow; it creates nothing.' "$G90_WF"
+assert_contains "90b10: creating-goals' workflow asks first whether the goal exists" 'Does the goal already exist? Then stop here' "$G90_GO"
+assert_contains "90b11: and so does its decision card" 'Goal already exists? → POST /api/tasks per task with parent_goal, NOT a new goal' "$G90_GO"
+assert_contains "90b12: an enriched task can join an existing goal" \
+  'add `parent_goal` with the goal'"'"'s identifier to the enriched fields before you send them' "$G90_EN"
+assert_contains "90b13: the dependency rule limits indices to one goal create" \
+  '**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**' "$G90_CT"
+assert_contains "90b14: and so does the field checklist" 'or indices for tasks nested in the same goal create' "$G90_CT"
 
 # 90c: no skill, agent, command, README or doc states the old limit.
 for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \

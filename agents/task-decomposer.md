@@ -184,6 +184,8 @@ A goal description that asks for checks in a browser or a mode is a request for 
 
 Produce the final output matching the Stride API batch creation schema.
 
+**When the goal already exists,** because the caller says so, still return one goal object with every task inside it, whatever their number. The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object, which would make a second goal.
+
 **The request envelope is owned by the `stride-creating-goals` skill — read it there, and do not restate it here.**
 
 That skill is authoritative for both shapes: the single-goal `POST /api/tasks` body (the goal under a `task` root key), the batch `POST /api/tasks/batch` body (goals under a `goals` root key), and how index-based `dependencies` are numbered within a goal. A second copy of either contract here would drift out of date the first time one of them changes, which is exactly the defect this pointer exists to prevent, so quote neither.

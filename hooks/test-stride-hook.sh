@@ -23834,7 +23834,7 @@ assert_eq "90b7: no agent or skill suggests a goal inside a goal" "" \
 
 assert_contains "90b8: the workflow fills an existing goal, whoever decomposed it" \
   'Existing goal (or the task'"'"'s own): one `parent_goal` create per child (`stride-creating-tasks`), never a goal object, which makes a second goal' "$G90_WF"
-assert_contains "90b9: the decomposer creates nothing" 'patterns_to_follow; it creates nothing.' "$G90_WF"
+assert_contains "90b9: the decomposer creates nothing" 'patterns_to_follow and whether the goal exists; it creates nothing.' "$G90_WF"
 assert_contains "90b10: creating-goals' workflow asks first whether the goal exists" 'Does the goal already exist? Then stop here' "$G90_GO"
 assert_contains "90b11: and so does its decision card" 'Goal already exists? → POST /api/tasks per task with parent_goal, NOT a new goal' "$G90_GO"
 assert_contains "90b12: an enriched task can join an existing goal" \
@@ -23846,6 +23846,12 @@ assert_contains "90b15: the children of a task that already has a goal join that
   'A claimed task with a `parent_id` already has a goal, and its children join that goal' "$G90_SUB"
 assert_contains "90b16: the 8-task cap never sends an existing goal's tasks elsewhere" \
   'tasks that belong to a goal that already exists all stay in it' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
+assert_contains "90b17: Phase 0 tells the decomposer whether the goal exists" \
+  '- Whether the goal already exists (a claimed goal, or a claimed task with a `parent_id`)' "$G90_SUB"
+assert_contains "90b18: the decomposer knows an existing goal's object is never sent" \
+  'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
+assert_contains "90b19: Phase 0 does not skip a large work or defect task" \
+  '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G90_SUB"
 
 # 90c: no skill, agent, command, README or doc states the old limit.
 for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \

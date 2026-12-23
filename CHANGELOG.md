@@ -37,6 +37,7 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 - `stride-creating-goals` told the agent to use array indices for any task of a goal; it now says inside one goal create, and identifiers for a task added later. The quick reference in `stride-workflow` now creates the children before claiming the first, and `stride-subagent-workflow` no longer reads as skipping decomposition for a small or medium goal (W3313).
 - `task-decomposer` names a dependency on any task outside its own output, including one already in the existing goal, by identifier; it knew only array indices within the goal. The remaining index lines in `stride-creating-goals` say "one goal create" too (W3313).
 - **The decomposer no longer suggests sub-goals** (W3313). A goal cannot contain another goal, and the server refuses one, so `task-decomposer` now says to create separate goals when a new one would need more than 8 tasks, and to keep the tasks of an existing goal in it.
+- The `stride-wait.sh` test for a window shorter than one interval uses a three-second window. With one second, a clock tick on a busy machine could end the wait before its second poll and fail the test. The script is unchanged.
 
 ## [1.100.1] - 2026-12-23
 

@@ -23833,7 +23833,7 @@ assert_eq "90b7: no agent or skill suggests a goal inside a goal" "" \
   "$(grep -rliF --include='*.md' -- 'create sub-goals' "$G90_ROOT/skills" "$G90_ROOT/agents" "$G90_ROOT/commands" "$G90_ROOT/README.md")"
 
 assert_contains "90b8: the workflow fills an existing goal, whoever decomposed it" \
-  'Existing goal: never send a goal object, which creates a second goal; send one `parent_goal` create per child' "$G90_WF"
+  'Existing goal (or the task'"'"'s own): one `parent_goal` create per child (`stride-creating-tasks`), never a goal object, which makes a second goal' "$G90_WF"
 assert_contains "90b9: the decomposer creates nothing" 'patterns_to_follow; it creates nothing.' "$G90_WF"
 assert_contains "90b10: creating-goals' workflow asks first whether the goal exists" 'Does the goal already exist? Then stop here' "$G90_GO"
 assert_contains "90b11: and so does its decision card" 'Goal already exists? → POST /api/tasks per task with parent_goal, NOT a new goal' "$G90_GO"
@@ -23842,6 +23842,10 @@ assert_contains "90b12: an enriched task can join an existing goal" \
 assert_contains "90b13: the dependency rule limits indices to one goal create" \
   '**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**' "$G90_CT"
 assert_contains "90b14: and so does the field checklist" 'or indices for tasks nested in the same goal create' "$G90_CT"
+assert_contains "90b15: the children of a task that already has a goal join that goal" \
+  'A claimed task with a `parent_id` already has a goal, and its children join that goal' "$G90_SUB"
+assert_contains "90b16: the 8-task cap never sends an existing goal's tasks elsewhere" \
+  'tasks that belong to a goal that already exists all stay in it' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
 
 # 90c: no skill, agent, command, README or doc states the old limit.
 for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \

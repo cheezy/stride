@@ -31,8 +31,8 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ### Fixed
 
-- **An existing goal is filled, not duplicated** (W3313). Four places could still put the work in the wrong goal or send a request the server refuses. The decomposition step in `stride-workflow` now has its own step for creating the children, because the decomposer returns a goal object that would create a second goal. `stride-enriching-tasks` says to add `parent_goal` before sending, the workflow and decision card in `stride-creating-goals` ask first whether the goal exists, and `stride-creating-tasks` allows array indices only inside one goal create.
-- **The decomposer no longer suggests sub-goals** (W3313). A goal cannot contain another goal, and the server refuses one, so `task-decomposer` now says to create separate goals when one would need more than 8 tasks.
+- **An existing goal is filled, not duplicated** (W3313). Four places could still put the work in the wrong goal or send a request the server refuses. The decomposition step in `stride-workflow` now has its own step for creating the children, because the decomposer returns a goal object that would create a second goal. The children of a task that already belongs to a goal join that goal. `stride-enriching-tasks` says to add `parent_goal` before sending, the workflow and decision card in `stride-creating-goals` ask first whether the goal exists, and `stride-creating-tasks` allows array indices only inside one goal create.
+- **The decomposer no longer suggests sub-goals** (W3313). A goal cannot contain another goal, and the server refuses one, so `task-decomposer` now says to create separate goals when a new one would need more than 8 tasks, and to keep the tasks of an existing goal in it.
 
 ## [1.100.1] - 2026-12-23
 

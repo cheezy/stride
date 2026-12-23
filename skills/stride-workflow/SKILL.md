@@ -363,7 +363,7 @@ Rationale; the rule is this line.
 When the resolved row's **Decompose** column says YES (today: goal type, `large` with no child tasks, or 25+ hours — read the column, not this gloss):
 
 1. **Claude Code:** Dispatch `stride:task-decomposer` with the title, description, acceptance_criteria, key_files, where_context and patterns_to_follow; it creates nothing. **Elsewhere:** break it down yourself
-2. Create the children. New goal: `POST /api/tasks/batch`. Existing goal: never send a goal object, which creates a second goal; send one `parent_goal` create per child (`stride-creating-tasks`)
+2. Create the children. New goal: `POST /api/tasks/batch`. Existing goal (or the task's own): one `parent_goal` create per child (`stride-creating-tasks`), never a goal object, which makes a second goal
 3. Claim the first child once it is in Ready, and re-enter at Step 1
 
 **Do NOT implement goals directly. Decompose first.**

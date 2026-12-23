@@ -135,7 +135,7 @@ List sibling modules in the same directory as `key_files`. Find the closest anal
 
 Map each `key_file` to its corresponding test file (e.g., `lib/foo.ex` → `test/foo_test.exs`). Read existing tests to learn helper modules, factories, and assertion style. Generate `unit_tests`, `integration_tests`, `manual_tests`, `edge_cases`, and `coverage_target`.
 
-**Write `manual_tests` and `edge_cases` by the two rules in `stride-creating-tasks` § testing_strategy:** each manual test is a risk charter (a target plus the information to discover, never a click script), and a UI or HTTP feature's edge cases consider each change-risk lens whose trigger matches, named and never copied. `agents/task-enricher.md` Step 3 carries both rules in full; this walkthrough follows them.
+**Write `manual_tests` and `edge_cases` by the three rules in `stride-creating-tasks` § testing_strategy:** each manual test is a risk charter (a target plus the information to discover, never a click script), a UI or HTTP feature's edge cases consider each change-risk lens whose trigger matches, named and never copied, and edge cases are unit tests, never sessions. Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown. Every `edge_cases` entry therefore has a matching `unit_tests` entry. `agents/task-enricher.md` Step 3 carries these rules in full; this walkthrough follows them.
 
 **`behaviour_test_matrix` (built here):** Project the behaviours the change must satisfy onto a `behaviour_test_matrix` — an array of rows, each pairing one behaviour with the real test that covers it — by mapping the `unit_tests` / `integration_tests` / `manual_tests` / `edge_cases` you just derived onto the **7 fixed categories**. If you produced test cases above, emit the matrix: that is the normal outcome. It is **not** one of the five review_queue-scored fields, so a legitimately absent matrix is never an empty pill — but omit it only when the task has no testable behaviour at all (a pure copy, docs, or config change), never just because some categories don't apply (that is what `na_reason` is for), and never emit filler rows:
 
@@ -292,9 +292,9 @@ The following shows a defect task after enrichment. `title`, `type`, and `descri
     {"step_type": "manual", "step_text": "Open a task with comments and verify timestamps appear next to each comment", "expected_result": "Each comment shows a human-readable timestamp", "position": 2}
   ],
   "testing_strategy": {
-    "unit_tests": ["Test comment render includes inserted_at timestamp"],
+    "unit_tests": ["Test comment render includes inserted_at timestamp", "Test a comment created just now shows its time", "Test a comment from a previous year shows the full date", "Test the timestamp in each shipped locale", "Test a second open view shows a new comment's timestamp"],
     "integration_tests": ["Test task detail view displays comments with timestamps"],
-    "manual_tests": ["Explore comment timestamps on old and new comments to discover where the shown time disagrees with when the comment was posted"],
+    "manual_tests": ["Explore comment timestamps as readers in different time zones to discover where the shown time disagrees with when the comment was posted"],
     "edge_cases": ["Comment created just now", "Comment from previous year (shows full date)", "Every Locale: timestamps in each shipped locale", "Who Else Is Watching: a second open view of the task when a comment is posted"],
     "coverage_target": "100% for comment timestamp rendering"
   },

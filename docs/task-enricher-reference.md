@@ -100,7 +100,9 @@ When the human provides just a title like "Add search":
 ✅ "unit_tests": [
      "Test paginated query returns exactly page_size results",
      "Test paginated query with offset skips correct number of records",
-     "Test paginated query with empty result set returns []"
+     "Test paginated query with empty result set returns []",
+     "Test a task created elsewhere while page 2 is open is not skipped",
+     "Test HEAD on a paginated URL matches GET"
    ]
 
 ❌ "manual_tests": ["Open the devtools Network tab and click Next"]
@@ -183,13 +185,18 @@ A fully-populated enriched-task object. It illustrates the field shapes the body
     "unit_tests": [
       "Test paginated query returns correct page size",
       "Test page parameter defaults to 1",
-      "Test out-of-range page returns empty list"
+      "Test out-of-range page returns empty list",
+      "Test an empty task list renders no page controls",
+      "Test exactly 25 tasks render one page",
+      "Test an invalid page parameter falls back to page 1",
+      "Test a task created or deleted elsewhere refreshes page 2",
+      "Test page labels and counts in each shipped locale"
     ],
     "integration_tests": [
       "Test full pagination flow: load page, click next, verify new results"
     ],
     "manual_tests": [
-      "Explore the paginated task list with 0, 1, 25 and 100+ tasks to discover off-by-one pages, missing controls and counts that disagree with the list"
+      "Explore the paginated task list while tasks are added, moved and filtered to discover pages that skip or repeat tasks and counts that disagree with the list"
     ],
     "edge_cases": [
       "Empty task list (0 tasks)",

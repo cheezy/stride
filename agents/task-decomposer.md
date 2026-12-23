@@ -148,7 +148,7 @@ Every decomposed task MUST include all fields required by stride-creating-tasks:
 | `key_files` | Yes | Files THIS task modifies (no overlap with sibling tasks) |
 | `dependencies` | Yes | Array indices [0, 1, 2] within the goal |
 | `verification_steps` | Yes | Array of objects with step_type, step_text, position |
-| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc.; manual tests as charters and lens-driven edge cases (below) |
+| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc.; manual tests as charters, and lens-driven edge cases each with a matching unit test (below) |
 | `security_considerations` | Yes | Array of strings (security implications to address, or an explicit "None — …" reason) |
 | `acceptance_criteria` | Yes | Newline-separated string |
 | `patterns_to_follow` | Yes | Newline-separated string |
@@ -160,7 +160,7 @@ A decomposed task MAY also carry an optional free-form `technical_details` objec
 
 **Emit it by default — all seven categories or nothing.** Every child task with testable behaviour carries a `behaviour_test_matrix`, the same rule `agents/task-enricher.md` follows: whenever the task's `testing_strategy` names a unit or integration test, emit a complete seven-category `behaviour_test_matrix` on that child, one row for every fixed category, each naming a real test or waived with `na_reason`. "Some categories don't apply here" is **not** a reason to omit the field — waive those rows and emit the rest. Never pad with filler rows either. `stride-creating-tasks` owns the row shape and is authoritative if it and this paragraph ever disagree.
 
-When `testing_strategy` lists only `manual_tests`, emit the matrix if those checks exercise behaviour the change adds or alters — each row's `test_name` then names one of those `manual_tests` entries and its `type` is `"manual"` — and omit it, stating why, if they only proof-read docs, copy or config.
+When `testing_strategy` lists only `manual_tests`, emit the matrix if those checks exercise behaviour the change adds or alters — each row's `test_name` then names one of those `manual_tests` entries and its `type` is `"manual"`, except that a `Boundary` or `Null / empty` row is an edge case: it names a unit test, added to `unit_tests`, or is waived — and omit it, stating why, if they only proof-read docs, copy or config.
 
 **Omit it only for a task with no testable behaviour** — a pure docs, copy or config change — and say why in one sentence of its `description`, for example `No behaviour_test_matrix: docs-only change with no testable behaviour.` An omission with no stated reason reads as an oversight.
 
@@ -170,11 +170,13 @@ When `testing_strategy` lists only `manual_tests`, emit the matrix if those chec
 
 Row text is stored and later rendered, so never record secrets or credentials in `behaviour`, `test_name`, or `na_reason`. You read project files while decomposing: never copy a credential-shaped string from them into row text — describe the behaviour instead.
 
-**Write every child's `manual_tests` and `edge_cases` by these two rules**, the same ones `stride-creating-tasks` states:
+**Write every child's `manual_tests` and `edge_cases` by these three rules**, the same ones `stride-creating-tasks` states:
 
 **Charter-ready manual tests (the default).** Write each `manual_tests` entry as a risk charter: a **target** plus the **information to discover** ("Explore <target> to discover <information>"), not a click script of steps, tools, browsers or modes. When the `stride-exploratory-testing` plugin is installed, each entry is run as an exploratory **charter** (see `stride-workflow` Step 5.5), and a script such as "open the devtools Network tab" or "check it in light and dark mode" becomes a visual charter that is handed back rather than explored. This is authoring guidance only: the `testing_strategy` shape, the API's validation and the review_queue empty-pill gate are unchanged, `manual_tests` entries are not longer-required, and terse entries still validate. A task with no manual tests needs none; a docs-only or backend-only task charters its own target (a document, a function, an endpoint).
 
 **Lens-driven edge cases (UI or HTTP features).** For a UI or HTTP feature, write `edge_cases` after considering each change-risk lens whose *When it applies* trigger matches the change, and name the lens in the entry: **Change the Rights** (rights changed mid-session), **Shadow Decision** (client and server deciding the same thing), **Who Else Is Watching** (which views refresh), **Pull the Rug** (the parent deleted underneath), **Every Surface** (every surface that renders the entity), **Every Locale** (every shipped locale) and **Developer Guidebook** (docs drift), plus, for web/HTTP targets only, **Other Verbs** (other HTTP verbs) and **After the Headers** (failure after the headers are sent). Skip a lens whose trigger does not match; a backend-only or docs-only task keeps its ordinary edge cases, though Developer Guidebook may still match its docs drift. The lenses live in the `stride-exploratory-testing` plugin's heuristics skill (`stride-exploratory-testing/skills/heuristics/SKILL.md`), which is their only catalog: name them, never copy their text. The rights and failure lenses mean testing your own system under authorization, on test data you created, and none of this changes who may authorize an exploratory target.
+
+**Edge cases are unit tests, never sessions.** Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown. Give every `edge_cases` entry a matching `unit_tests` entry that names the test covering it; no entry ever becomes an exploratory charter. A risk you cannot state as a known condition with an expected result is an unknown: write it as a `manual_tests` charter instead, and never restate an edge case in a `manual_tests` entry. When an in-process test cannot see the condition, the unit test starts a real local server; it still never becomes a session. The `testing_strategy` shape and its validation are unchanged.
 
 A goal description that asks for checks in a browser or a mode is a request for coverage, not a script to copy: turn each into a charter for the child whose change it covers. `docs/task-decomposer-reference.md` has a worked before/after.
 

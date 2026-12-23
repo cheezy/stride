@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [1.100.0] - 2026-12-23
+
+### Changed
+
+- **Edge cases are unit tests, never exploratory sessions (W3346).** Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown. Step 5.5 and its Phase 3.5 mirror ran edge cases as sessions, which cost time and left no repeatable check. They now run only when `manual_tests` is non-empty, and charters come only from the manual tests and the change-risk lenses. Step 4 requires a unit test for every `edge_cases` entry, named on an `Edge case:` line in `completion_notes`; the task reviewer raises a testing finding for an entry without one; and the authoring rules pair each entry with a `unit_tests` entry. A manual test or lens charter that only restates an edge case is left to that entry's unit test, and a manual-only task's `Boundary` and `Null / empty` matrix rows name unit tests. The charter-generator is sent no edge cases, and edge-case output from an older one is ignored. The authorization and allowed-hosts gate is unchanged. Pairs with `stride-exploratory-testing` 0.7.0; upgrade the two together. Hook-test Group 89 pins the rule.
+
 ## [1.99.0] - 2026-12-18
 
 ### Added

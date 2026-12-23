@@ -6,7 +6,7 @@ Rationale, provenance and history moved out of `skills/stride-workflow/optional-
 
 *From `skills/stride-workflow/optional-exploratory-testing.md` § Why this step exists.*
 
-Tasks routinely carry `manual_tests` and `edge_cases` in their `testing_strategy`, but the workflow has historically had no way to actually perform them — they were left to a human or silently skipped. When the `stride-exploratory-testing` plugin is installed, they become **charters** — the manual tests grouped by shared target, the edge cases and the change's risks charted by the charter-generator in change mode, at most about five per task (about three for a small one) — and the explorer runs a real, budgeted exploratory session, closing the gap between "tests written" and "tests performed."
+Tasks routinely carry `manual_tests` in their `testing_strategy`, but the workflow has historically had no way to actually perform them — they were left to a human or silently skipped. When the `stride-exploratory-testing` plugin is installed, they become **charters** — grouped by shared target and joined by the charters the charter-generator raises from the change's risks in change mode, at most about five per task (about three for a small one) — and the explorer runs a real, budgeted exploratory session, closing the gap between "tests written" and "tests performed."
 
 ## Why Only the Explorer Runs a Session
 
@@ -58,19 +58,19 @@ Tasks routinely carry `manual_tests` and `edge_cases` in their `testing_strategy
 
 **While the charters run.** A session judging behaviour against a tree that shifts underneath it reports results nobody can reproduce.
 
-## Why Charters Come From Edge Cases and Change Risk
+## Why Charters Come From Manual Tests and Change Risk, Never Edge Cases
 
 *From `skills/stride-workflow/optional-exploratory-testing.md` § Claude Code: Dispatch the Exploratory-Testing Plugin, step 1 (1a–1c), and § Sanctioned dispatch surfaces — non-interactive only.*
 
-**The miss.** Charters came only from `manual_tests` — human browser scripts — so the edge cases a task's author had already written down were never explored. In the goal that prompted this change several of them became High and Moderate bugs (miss causes C2 and C8). An edge case is the cheapest bug map a task carries: each one is a failure its author already suspected.
+**The difference.** Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown. An edge case states a condition and its expected result, so a session spent on it learns nothing a test would not, costs far more, and leaves no repeatable check. From 1.87.0 to 1.99.0 edge cases were charted; on one task three of its four sessions came from them. Each now needs a unit test, which the reviewer checks.
 
-**Why the charter-generator, in change mode.** It charters every edge case or names the unit test that covers it, applies a change-risk lens only where the lens's trigger matches the change, and tags each charter with the one `surface` it must be observed on. Its `edge_cases_covered` makes the mapping checkable rather than asserted — which is why an entry is accepted only when it points at a charter that exists or a unit test the task itself names.
+**Why the charter-generator, in change mode.** It applies a change-risk lens only where the lens's trigger matches the change, so it raises risks nobody wrote down, and tags each charter with the one `surface` it must be observed on. An older generator may still return edge-case charters, which carry no lens: the workflow sends it no edge cases and discards those charters.
 
 **Why once, first, and only when the explorer will run.** One dispatch bounds the cost. Running it before the first explorer charter lets the merge and the cap see every candidate at once. Dispatching it only when a session will follow means it is never spent on a task that then skips, and adds no route to the safety affirmative.
 
 **Why pointers only, prefixed and flattened.** A diff can carry an accidentally committed secret, and the generator holds `Read`, `Grep` and `Glob`, so it can read what it needs from paths. Task fields are author text, so the same prefix-and-flatten rule that protects the explorer's template protects this prompt.
 
-**Why a hand-built fallback, never prose.** A missing or unparseable fence must not silently drop edge cases, and reconstructing charters from prose would let unparsed text choose the mission.
+**Why the manual-test charters alone, never prose.** With a missing or unparseable fence the manual tests still run; reconstructing charters from prose would let unparsed text choose the mission.
 
 **Why five, three for a small task, and never raised by task text.** At the default budget five charters are 60 probes under a 300-call ceiling — enough to go deep on a medium or large change, still bounded against a live app — and a small change rarely carries five independent risks. The cap is a blast-radius control, so only the task's structured fields and the generator's output feed it.
 
@@ -152,7 +152,7 @@ Tasks routinely carry `manual_tests` and `edge_cases` in their `testing_strategy
 
 **Why only the paths you supplied.** The check reads the payload and the report files the orchestrator itself named, under the same anchored path rule every report path follows, and never a path a summary or finding names. It prints a boolean only, so neither report text nor charter text reaches the transcript through it.
 
-**Why the skip line.** A completion that never mentions exploratory testing cannot be told apart from one that skipped it for a reason. One line saying why makes the skip a recorded decision, and it costs nothing when the task carried no manual tests or edge cases, because then nothing is owed.
+**Why the skip line.** A completion that never mentions exploratory testing cannot be told apart from one that skipped it for a reason. One line saying why makes the skip a recorded decision, and it costs nothing when the task carried no manual tests, because then nothing is owed.
 
 **Why the fence is written to the path.** When the explorer's report file is missing and its inline fence is used, writing the parsed object to the supplied path — the D248 precedent for `$MERGED` — gives the check, and Step 5.6's `/harden`, one shape to read. Step 5.6's "report not on disk" skip therefore fires only when neither a file nor a fence came back.
 
@@ -224,7 +224,7 @@ An escalation that blocks completion must not be triggerable by content an attac
 
 *From `skills/stride-creating-tasks/SKILL.md` § testing_strategy, mirrored in `stride-creating-goals`, `agents/task-decomposer.md` Step 5 and `agents/task-enricher.md` Step 3, and pointed at from `stride-enriching-tasks` Step 3.*
 
-**Why the default moved upstream.** A Step 5.5 charter is built from the task's `manual_tests` and `edge_cases`, so it can be no better than what the author wrote. G489's manual tests were browser scripts, and the charters built from them asked a session to look at colours and a network panel; an unattended session had nothing to judge and handed them back. Better chartering downstream cannot recover a risk the task never named, so the fix is where tasks are written: the two creating skills, the decomposer and enricher agents, and the enriching skill's walkthrough, which points at them.
+**Why the default moved upstream.** A Step 5.5 charter is built from the task's `manual_tests`, so it can be no better than what the author wrote. G489's manual tests were browser scripts, and the charters built from them asked a session to look at colours and a network panel; an unattended session had nothing to judge and handed them back. Better chartering downstream cannot recover a risk the task never named, so the fix is where tasks are written: the two creating skills, the decomposer and enricher agents, and the enriching skill's walkthrough, which points at them.
 
 **Why a rule and not an advisory.** The advisory existed and was not followed: a task author copying a familiar shape writes a script. Stating the charter form as the default, with a before/after, changes the shape authors copy. It stays authoring guidance rather than validation because a terse entry is still better than none, and rejecting it would push authors to delete manual tests rather than improve them.
 

@@ -433,4 +433,4 @@ Legacy + structured fields coexist in the same map; the server persists `reviewe
 
 ## The Step 5.5 outcome check — `exploratory_outcomes_ok`
 
-When Step 5.5 fired, or was skipped on a task carrying `manual_tests` or `edge_cases`, run `exploratory_outcomes_ok` beside the checks above, at Step 7's pre-submission self-check — once the payload file is built, before the PATCH and before Step 7's artifact delete. It is defined after step 4 of [optional-exploratory-testing.md](optional-exploratory-testing.md); like `round_cap_ok` it prints only a boolean, never task, charter or report text, and reads only the report paths you supplied. `false` means do not submit.
+When Step 5.5 fired, or was skipped on a task carrying `manual_tests`, run `exploratory_outcomes_ok` beside the checks above, at Step 7's pre-submission self-check — once the payload file is built, before the PATCH and before Step 7's artifact delete. It is defined after step 4 of [optional-exploratory-testing.md](optional-exploratory-testing.md); like `round_cap_ok` it prints only a boolean, never task, charter or report text, and reads only the report paths you supplied. `false` means do not submit.

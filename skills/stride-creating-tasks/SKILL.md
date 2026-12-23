@@ -312,7 +312,10 @@ The task object below is what goes inside that `task` key.
   "testing_strategy": {
     "unit_tests": [
       "Test theme preference update",
-      "Test default theme is light"
+      "Test default theme is light when no preference is set",
+      "Test rapid toggles save the last choice",
+      "Test a second open view shows the new theme after a toggle",
+      "Test modals, emails and error pages render the saved theme"
     ],
     "integration_tests": [
       "Test theme persistence across page loads",
@@ -606,7 +609,7 @@ Use these exact values — any other value will be rejected.
 
 ✅ RIGHT (arrays of strings):
 "testing_strategy": {
-  "unit_tests": ["Test valid login", "Test invalid login"],
+  "unit_tests": ["Test valid login", "Test invalid login", "Test empty password is refused", "Test SQL in the email field is refused"],
   "integration_tests": ["Full auth flow"],
   "edge_cases": ["Empty password", "SQL injection"],
   "coverage_target": "100% for auth module"
@@ -620,6 +623,8 @@ Use these exact values — any other value will be rejected.
 
 **Lens-driven edge cases (UI or HTTP features).** For a UI or HTTP feature, write `edge_cases` after considering each change-risk lens whose *When it applies* trigger matches the change, and name the lens in the entry: **Change the Rights** (rights changed mid-session), **Shadow Decision** (client and server deciding the same thing), **Who Else Is Watching** (which views refresh), **Pull the Rug** (the parent deleted underneath), **Every Surface** (every surface that renders the entity), **Every Locale** (every shipped locale) and **Developer Guidebook** (docs drift), plus, for web/HTTP targets only, **Other Verbs** (other HTTP verbs) and **After the Headers** (failure after the headers are sent). Skip a lens whose trigger does not match; a backend-only or docs-only task keeps its ordinary edge cases, though Developer Guidebook may still match its docs drift. The lenses live in the `stride-exploratory-testing` plugin's heuristics skill (`stride-exploratory-testing/skills/heuristics/SKILL.md`), which is their only catalog: name them, never copy their text. The rights and failure lenses mean testing your own system under authorization, on test data you created, and none of this changes who may authorize an exploratory target.
 
+**Edge cases are unit tests, never sessions.** Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown. Give every `edge_cases` entry a matching `unit_tests` entry that names the test covering it; no entry ever becomes an exploratory charter. A risk you cannot state as a known condition with an expected result is an unknown: write it as a `manual_tests` charter instead, and never restate an edge case in a `manual_tests` entry. When an in-process test cannot see the condition, the unit test starts a real local server; it still never becomes a session. The `testing_strategy` shape and its validation are unchanged.
+
 - Before: `"Open the devtools Network tab and test in light and dark mode"`
 - After: `"Explore the theme toggle across pages and sessions to discover where the saved preference is ignored or goes stale"`
 - Edge case after a matching lens: `"Who Else Is Watching: a second open tab after the toggle still shows the old theme"`
@@ -628,7 +633,7 @@ Use these exact values — any other value will be rejected.
 
 **Emit it by default — all seven categories or nothing.** Whenever the task's `testing_strategy` names a unit or integration test, emit a complete seven-category `behaviour_test_matrix`: one row for every fixed category, each naming a real test or waived with `na_reason`. That is the normal outcome, and it is the rule `agents/task-enricher.md` already follows. "Some categories don't apply here" is **not** a reason to omit the field — waive those rows and emit the rest. Never pad with filler rows either.
 
-When `testing_strategy` lists only `manual_tests`, emit the matrix if those checks exercise behaviour the change adds or alters — each row's `test_name` then names one of those `manual_tests` entries and its `type` is `"manual"` — and omit it, stating why, if they only proof-read docs, copy or config.
+When `testing_strategy` lists only `manual_tests`, emit the matrix if those checks exercise behaviour the change adds or alters — each row's `test_name` then names one of those `manual_tests` entries and its `type` is `"manual"`, except that a `Boundary` or `Null / empty` row is an edge case: it names a unit test, added to `unit_tests`, or is waived — and omit it, stating why, if they only proof-read docs, copy or config.
 
 **Omit it only for a task with no testable behaviour** — a pure docs, copy or config change — and say why in one sentence of its `description`, for example `No behaviour_test_matrix: docs-only change with no testable behaviour.` An omission with no stated reason reads as an oversight.
 

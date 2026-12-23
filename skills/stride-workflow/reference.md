@@ -126,7 +126,7 @@ STEP 5: Code Review (Decision Matrix)
                             deep security-considerations gate (security_considerations
                             + plugin, no reviewer precondition; non-Claude-Code -->
                             skip it), then CONTINUE TO STEP 5.5 (not Step 6):
-                            5.5 likewise gates on manual_tests/edge_cases + plugin only,
+                            5.5 likewise gates on manual_tests + plugin only,
                             never on review
   Otherwise:
     [Claude Code] Evaluate the SAME deep security-considerations gate first —
@@ -159,12 +159,12 @@ STEP 5: Code Review (Decision Matrix)
   |
   v
 STEP 5.5: Manual & Exploratory Testing (Optional, Gated)
-  manual_tests and edge_cases empty OR plugin not available OR non-Claude-Code? --> Skip to Step 6 (no failure)
-  Otherwise (Claude Code + plugin available + non-empty manual_tests or edge_cases):
+  manual_tests empty OR plugin not available OR non-Claude-Code? --> Skip to Step 6 (no failure)
+  Otherwise (Claude Code + plugin available + non-empty manual_tests):
     [Claude Code] Dispatch the read-only charter-generator once (change mode), then the
                   stride-exploratory-testing:explorer AGENT (the only session surface --
                   never /explore, /pair, or the plugin's router skill), charters from
-                  manual_tests + edge cases (~5; ~3 small), capture findings (safety boundary preserved)
+                  manual_tests + change risk (~5; ~3 small), capture findings (safety boundary preserved)
     Pass charter + ONE environment-context block: app reach, the user's authorized/non-prod
                   affirmative (no affirmative --> do not dispatch), tools, seed-data pointers,
                   and an explicit session budget in the INSTALLED agent's unit
@@ -229,7 +229,7 @@ STEP 7: Complete
     a structured review block was parsed; Shape 2 skips and Source C carry no verdict
     and pass -- never hand-write a verdict to satisfy it
   Step 5.5 fired? --> exploratory_outcomes_ok must print true (skipped on a task with
-    manual tests or edge cases --> one 'Exploratory testing skipped:' line)
+    manual tests --> one 'Exploratory testing skipped:' line)
   PATCH /api/tasks/:id/complete with ALL required fields
     (pipe only into tee -- the Step 2 curl rule applies here too)
   |
@@ -317,16 +317,16 @@ CLAUDE CODE WORKFLOW:
 │     │                         security gate (security_considerations + plugin,
 │     │                         no reviewer precondition), then continue to 5.5
 │     │                         (NOT Step 6 — 5.5 likewise gates on manual_tests
-│     │                         /edge_cases + plugin, never on review)
+│     │                         + plugin, never on review)
 │     └─ Otherwise → Dispatch task-reviewer, fix issues, then evaluate the SAME deep-security
 │                     gate — it fires on both branches (malformed/absent verdicts → fail
 │                     closed: keep the prose verdict, never downgrade to passed; after a
 │                     flagged round the next round drops deep_security_review)
 ├─ 5.5 Manual & Exploratory Testing (optional, gated):
-│     ├─ manual_tests and edge_cases empty OR plugin unavailable → Skip to Step 6 (no failure)
+│     ├─ manual_tests empty OR plugin unavailable → Skip to Step 6 (no failure)
 │     ├─ Plugin available → charter-generator once (change mode), then the
 │     │                     stride-exploratory-testing:explorer AGENT for sessions, manual_tests
-│     │                     + edge cases as charters (never a command, never the router skill)
+│     │                     + change risk as charters (never a command, never the router skill)
 │     │                     Pass charter + one env-context block incl. an explicit budget;
 │     │                     no authorized/non-prod affirmative from the user → do not dispatch
 │     │                     auth-gated charter, no accounts and no harness → not performed,
@@ -361,7 +361,7 @@ CLAUDE CODE WORKFLOW:
 ├─ 7. Complete: run the mandatory pre-submission self-check FIRST (must pass; the not_assessed
 │     check is scoped to parsed-block payloads — never hand-write a verdict to satisfy it), then
 │     PATCH /api/tasks/:id/complete with ALL fields; Step 5.5 fired → exploratory_outcomes_ok
-│     must print true (skipped with manual tests/edge cases → one skip line)
+│     must print true (skipped with manual tests → one skip line)
 └─ 8. Loop: needs_review=false → after_review auto-fires, loop to Step 1 | needs_review=true →
       STOP (changes requested → re-enter at Step 4). Last child of a goal → verify the push
       landed (the grace worker does NOT push). Repeat every HANDED BACK: line to the user.

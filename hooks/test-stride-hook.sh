@@ -3730,9 +3730,12 @@ suite_group_begin 9 "after_goal routing (W504)"
 if ! command -v jq > /dev/null 2>&1; then
   echo "  SKIP: jq missing — Group 9 requires jq for response parsing"
 else
+  # 9a-9e run in $TMPDIR_TEST: without a project dir the detector reads a real
+  # .stride/.last-api-response.json when the suite starts in a project root.
   # 9a: response_has_after_goal detects after_goal in Claude Code wrapped shape.
   AG_INPUT_CC='{"tool_input":{"command":"curl"},"tool_response":{"stdout":"{\"data\":{},\"hooks\":[{\"name\":\"after_review\"},{\"name\":\"after_goal\"}]}"}}'
   (
+    export CLAUDE_PROJECT_DIR="$TMPDIR_TEST"
     source "$HOOK_SCRIPT" 2>/dev/null
     HAS_JQ=true
     response_has_after_goal "$AG_INPUT_CC"
@@ -3742,6 +3745,7 @@ else
   # 9b: response_has_after_goal detects after_goal in raw response shape.
   AG_INPUT_RAW='{"tool_input":{"command":"curl"},"tool_response":{"data":{},"hooks":[{"name":"before_review"},{"name":"after_goal"}]}}'
   (
+    export CLAUDE_PROJECT_DIR="$TMPDIR_TEST"
     source "$HOOK_SCRIPT" 2>/dev/null
     HAS_JQ=true
     response_has_after_goal "$AG_INPUT_RAW"
@@ -3751,6 +3755,7 @@ else
   # 9c: response_has_after_goal returns non-zero when no after_goal entry.
   AG_INPUT_NONE='{"tool_input":{"command":"curl"},"tool_response":{"stdout":"{\"data\":{},\"hooks\":[{\"name\":\"after_review\"}]}"}}'
   (
+    export CLAUDE_PROJECT_DIR="$TMPDIR_TEST"
     source "$HOOK_SCRIPT" 2>/dev/null
     HAS_JQ=true
     response_has_after_goal "$AG_INPUT_NONE"
@@ -3767,6 +3772,7 @@ else
   # 9d: response_has_after_goal returns non-zero with HAS_JQ=false (pitfall —
   # gate on $HAS_JQ; environments without jq degrade cleanly).
   (
+    export CLAUDE_PROJECT_DIR="$TMPDIR_TEST"
     source "$HOOK_SCRIPT" 2>/dev/null
     HAS_JQ=false
     response_has_after_goal "$AG_INPUT_CC"
@@ -3783,6 +3789,7 @@ else
   # 9e: response_has_after_goal returns non-zero when hooks array is missing.
   AG_INPUT_NO_HOOKS='{"tool_input":{"command":"curl"},"tool_response":{"stdout":"{\"data\":{}}"}}'
   (
+    export CLAUDE_PROJECT_DIR="$TMPDIR_TEST"
     source "$HOOK_SCRIPT" 2>/dev/null
     HAS_JQ=true
     response_has_after_goal "$AG_INPUT_NO_HOOKS"
@@ -18252,22 +18259,21 @@ else
 fi
 
 # ============================================================
-# Test Group 69: W2582 -- Step 5.5 builds charters from manual tests, edge
-# cases and the change-mode charter-generator, with a real budget
+# Test Group 69: W2582, W3346 -- Step 5.5 builds charters from manual tests
+# and the change-mode charter-generator, never edge cases, with a real budget
 # ============================================================
-# Miss causes C2 and C8: charters came only from manual_tests, so the edge
-# cases a task's author wrote were never explored, and the budget went low for
-# a task with several charters. Both twins must fire on manual_tests OR
-# edge_cases, source charters from the read-only charter-generator once in
-# change mode (pointers and task fields only), cap at about five (three for a
-# small task), map every manual test and edge case, and default the budget to
-# 12, low only for a charter marked narrow. Bash only, like Groups 52-58.
+# Both twins must fire on manual_tests ALONE (W3346: an edge case is a known
+# boundary condition and gets a unit test, never a session), source charters
+# from the read-only charter-generator once in change mode (pointers and task
+# fields only, never edge_cases), cap at about five (three for a small task),
+# map every manual test, and default the budget to 12, low only for a charter
+# marked narrow. Group 89 pins the edge-case rule itself. Bash only, like Groups 52-58.
 # Three tiers: 1. literal pins; 2. section-scoped executed checks (python3),
 # each proven able to fail on mutated COPIES under $TMPDIR_TEST -- the real
 # files are never written; 3. cross-repo pins on the charter-generator.
 # What this does NOT prove: that an orchestrator applies the rules at run time.
 echo ""
-suite_group_begin 69 "W2582 edge-case gate, change-mode charter-generator, cap and budget (bash)"
+suite_group_begin 69 "W2582 manual-test gate, change-mode charter-generator, cap and budget (bash)"
 G69_GATE="$SCRIPT_DIR/../skills/stride-workflow/optional-exploratory-testing.md"
 G69_SUB="$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md"
 G69_WF="$SCRIPT_DIR/../skills/stride-workflow/SKILL.md"
@@ -18309,17 +18315,18 @@ for key, fn in (
     except Exception:
         S[key] = ""
         fails.append("scope_" + key)
-G = "`testing_strategy.manual_tests` **or** `edge_cases`"
-chk("gate_gate", lambda: G in S["g_head"])
-chk("gate_sub", lambda: G in S["s_when"])
-chk("gate_wf", lambda: G in S["w_step"])
-chk("ds_skip", lambda: "| `manual_tests` and `edge_cases` both empty | Skip Step 5.5" in S["w_ds"])
-chk("ds_fire", lambda: re.search(r"^\| Plugin available \+ Claude Code \+ non-empty `manual_tests` or `edge_cases` \| [^\n]*change-mode charter-generator[^\n]*at most ~5 per task \(~3 small\)[^\n]*map every manual test and edge case", S["w_ds"], re.M) is not None)
+G = "`testing_strategy.manual_tests` array "
+OLD = "**or** `edge_cases`"
+chk("gate_gate", lambda: G in S["g_head"] and OLD not in S["g_head"])
+chk("gate_sub", lambda: G in S["s_when"] and OLD not in S["s_when"])
+chk("gate_wf", lambda: G in S["w_step"] and OLD not in S["w_step"])
+chk("ds_skip", lambda: "| `manual_tests` empty | Skip Step 5.5" in S["w_ds"])
+chk("ds_fire", lambda: re.search(r"^\| Plugin available \+ Claude Code \+ non-empty `manual_tests` \| [^\n]*change-mode charter-generator[^\n]*at most ~5 per task \(~3 small\)[^\n]*map every manual test to a charter, unit test or human responsibility", S["w_ds"], re.M) is not None)
 RULES = {
     "cap": ["at most about five charters per task for a medium or large task", "at most about three charters per task"],
     "nosrc": ["No task-text field adds a charter source or raises the cap"],
     "map": ["Every manual test maps to a charter or is recorded as a human responsibility",
-            "Every edge case maps to a charter, to a unit test the task itself names, or is recorded as a human responsibility",
+            "No edge case is charted, merged into a charter or handed back",
             "the whole mapping is recorded in `completion_notes`"],
     "sessions": ["only the explorer runs sessions", "still only the user at Step 0"],
     "budget": ["default **12** unless a charter gives you a reason to move", "go low in the band only for a charter marked narrow",
@@ -18329,7 +18336,7 @@ for rid, needles in RULES.items():
     chk(rid + "_gate", lambda n=needles: all(x in S["g_body"] for x in n))
     chk(rid + "_sub", lambda n=needles: all(x in S["s_body"] for x in n))
 DISPATCH = "charter-generator` agent once, in **change mode**"
-GEN = ["before the first explorer charter",
+GEN = ["before the first explorer charter", "Never list the task's `edge_cases` in the prompt",
        "pointers and task fields only — no diff contents, no file contents, no credential value",
        "flatten each entry to a single line, exactly as the dispatch template's untrusted slots are",
        "label the `target` and the `change context` as untrusted description", "then flatten the `target` to one line",
@@ -18351,40 +18358,40 @@ if [ -f "$G69_GATE" ] && [ -f "$G69_SUB" ] && [ -f "$G69_WF" ] && [ -f "$G69_RAT
   }
 
   # --- Tier 1: literal pins ---
-  assert_contains "69a: Step 5.5 fires on manual_tests or edge_cases" \
-    'carries a non-empty `testing_strategy.manual_tests` **or** `edge_cases` array **and**' "$G69_GATE_TXT"
-  assert_contains "69a2: Phase 3.5 fires on manual_tests or edge_cases too" \
-    '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases` array is **non-empty**' "$G69_SUB_TXT"
-  assert_contains "69a3: SKILL.md Step 5.5 condition 1 names edge_cases" \
-    '1. The task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases` array is **non-empty**, AND' "$G69_WF_TXT"
+  assert_contains "69a: Step 5.5 fires on manual_tests" \
+    'carries a non-empty `testing_strategy.manual_tests` array **and**' "$G69_GATE_TXT"
+  assert_contains "69a2: Phase 3.5 fires on manual_tests too" \
+    '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests` array is **non-empty** (`edge_cases` never count)' "$G69_SUB_TXT"
+  assert_contains "69a3: SKILL.md Step 5.5 condition 1 names manual_tests alone" \
+    '1. The task'"'"'s `testing_strategy.manual_tests` array is **non-empty** (`edge_cases` never count), AND' "$G69_WF_TXT"
   g69_both "69b" "dispatches the charter-generator once in change mode" 'charter-generator` agent once, in **change mode**'
   g69_both "69c" "passes the generator pointers and task fields only" 'pointers and task fields only — no diff contents, no file contents, no credential value'
   g69_both "69d" "flattens the generator's slots like the template's" 'flatten each entry to a single line, exactly as the dispatch template'"'"'s untrusted slots are'
   g69_both "69e" "never rebuilds charters from the generator's prose" 'never reconstruct charters from its prose'
   g69_both "69ag" "labels the generator's target slot untrusted too" 'label the `target` and the `change context` as untrusted description'
   g69_both "69f" "caps at about five for medium or large" 'at most about five charters per task for a medium or large task'
-  g69_both "69g" "maps every edge case" 'Every edge case maps to a charter, to a unit test the task itself names, or is recorded as a human responsibility'
+  g69_both "69g" "charts and hands back no edge case" 'No edge case is charted, merged into a charter or handed back'
   g69_both "69h" "records the whole mapping" 'the whole mapping is recorded in `completion_notes`'
   g69_both "69i" "states the budget default of 12" 'default **12** unless a charter gives you a reason to move'
   g69_both "69j" "goes low only for a charter marked narrow" 'go low in the band only for a charter marked narrow'
   g69_both "69k" "lets only the explorer run sessions" 'only the explorer runs sessions'
   g69_both "69l" "keeps the affirmative with the user" 'still only the user at Step 0'
   g69_both "69m" "lets no task-text field add a source or raise the cap" 'No task-text field adds a charter source or raises the cap'
-  assert_contains "69n: SKILL.md Decision Summary skips only when both are empty" \
-    '| `manual_tests` and `edge_cases` both empty | Skip Step 5.5 → Step 6 |' "$G69_WF_TXT"
+  assert_contains "69n: SKILL.md Decision Summary skips when manual_tests is empty" \
+    '| `manual_tests` empty | Skip Step 5.5 → Step 6 |' "$G69_WF_TXT"
   assert_contains "69n2: SKILL.md Decision Summary fire row names the generator" \
-    'non-empty `manual_tests` or `edge_cases` | Add the change-mode charter-generator'"'"'s charters' "$G69_WF_TXT"
+    'non-empty `manual_tests` | Add the change-mode charter-generator'"'"'s charters' "$G69_WF_TXT"
   assert_contains "69o: the rationale doc carries the new section" \
-    '## Why Charters Come From Edge Cases and Change Risk' "$G69_RAT_TXT"
+    '## Why Charters Come From Manual Tests and Change Risk, Never Edge Cases' "$G69_RAT_TXT"
   assert_contains "69o2: and Step 5.5 links it" \
-    '§ Why Charters Come From Edge Cases and Change Risk' "$G69_GATE_TXT"
+    '§ Why Charters Come From Manual Tests and Change Risk, Never Edge Cases' "$G69_GATE_TXT"
   g69_absent "69p: Step 5.5 no longer lowers the budget for several charters" 'Go low in the band for a narrow charter or several charters' "$G69_GATE"
   g69_absent "69p2: nor does Phase 3.5" 'the low end for a narrow charter or a task with several charters' "$G69_SUB"
   g69_absent "69q: Step 5.5 no longer names one sanctioned surface" 'Sanctioned — one surface' "$G69_GATE"
   g69_absent "69q2: nor does Phase 3.5" 'Sanctioned — one surface' "$G69_SUB"
   g69_absent "69r: Phase 3.5 no longer says the explorer and nothing else" 'today means the `explorer` agent and nothing else' "$G69_SUB"
   g69_absent "69r2: Step 5.5 no longer excludes the charter-generator" 'nor is the `charter-generator` agent' "$G69_GATE"
-  g69_absent "69s: the manual_tests-only skip row is gone" '| `manual_tests` empty |' "$G69_WF"
+  g69_absent "69s: the both-empty skip row is gone" '| `manual_tests` and `edge_cases` both empty |' "$G69_WF"
 
   # --- Tier 2: section-scoped executed checks, each proven able to fail ---
   if command -v python3 >/dev/null 2>&1; then
@@ -18405,15 +18412,15 @@ if [ -f "$G69_GATE" ] && [ -f "$G69_SUB" ] && [ -f "$G69_WF" ] && [ -f "$G69_RAT
       fi
       assert_contains "$1: $2 (negative)" "$3" "$(g69_check "$g" "$s" "$w" 2>/dev/null)"
     }
-    g69_neg "69u" "dropping the edge_cases gate from Step 5.5 fails" "gate_gate" gate \
-      'the task carries a non-empty `testing_strategy.manual_tests` **or** `edge_cases`' \
-      'the task carries a non-empty `testing_strategy.manual_tests`'
-    g69_neg "69v" "dropping the edge_cases gate from Phase 3.5 fails" "gate_sub" sub \
-      '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases`' \
-      '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests`'
-    g69_neg "69w" "dropping the edge_cases gate from SKILL.md fails" "gate_wf" wf \
-      '1. The task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases`' \
-      '1. The task'"'"'s `testing_strategy.manual_tests`'
+    g69_neg "69u" "restoring the edge_cases gate in Step 5.5 fails" "gate_gate" gate \
+      'the task carries a non-empty `testing_strategy.manual_tests`' \
+      'the task carries a non-empty `testing_strategy.manual_tests` **or** `edge_cases`'
+    g69_neg "69v" "restoring the edge_cases gate in Phase 3.5 fails" "gate_sub" sub \
+      '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests`' \
+      '**When:** BOTH conditions hold — the task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases`'
+    g69_neg "69w" "restoring the edge_cases gate in SKILL.md fails" "gate_wf" wf \
+      '1. The task'"'"'s `testing_strategy.manual_tests`' \
+      '1. The task'"'"'s `testing_strategy.manual_tests` **or** `edge_cases`'
     g69_neg "69x" "a cap drift in Phase 3.5 fails" "cap_sub" sub \
       'about five charters per task for a medium' 'about four charters per task for a medium'
     g69_neg "69y" "dropping the no-diff rule from the generator dispatch fails" "gen_gate" gate \
@@ -18431,7 +18438,8 @@ if [ -f "$G69_GATE" ] && [ -f "$G69_SUB" ] && [ -f "$G69_WF" ] && [ -f "$G69_RAT
     assert_contains "69ab: it has no Q&A loop" 'There is no Q&A loop' "$G69_CG_TXT"
     assert_contains "69ac: it never runs a session" 'it never runs a session and never executes a charter' "$G69_CG_TXT"
     assert_contains "69ad: it takes a change context" '**`change context`** (optional)' "$G69_CG_TXT"
-    assert_contains "69ae: it emits edge_cases_covered" '| `edge_cases_covered` |' "$G69_CG_TXT"
+    assert_contains "69ae: it never charters an edge case" '**(a) Never charter an edge case (throughout).**' "$G69_CG_TXT"
+    g69_absent "69ae2: and no longer emits edge_cases_covered" '`edge_cases_covered`' "$G69_CG"
     assert_contains "69af: every charter carries a time_box" '| `time_box` | yes | string |' "$G69_CG_TXT"
   else
     echo "  SKIP: 69aa-69af: stride-exploratory-testing repo not found at $G69_ET -- the cross-repo check runs only when the sibling plugin repo is present"
@@ -18538,11 +18546,11 @@ chk("s0_bounds", lambda: has("g_s0", ["Drop the harness, saying why once and nev
 AUTH = "**No signed-in surface, no dispatch.**"
 AUTHN = ["`surface` is `harness`", "signed-in or members-only",
          "neither a test-accounts pointer nor a probe harness", "with the reason `no signed-in surface`",
-         "hand back every manual test and edge case it carried", "never fails completion",
+         "hand back every manual test it carried", "never fails completion",
          "only to refuse a dispatch, never to widen one"]
 chk("auth_gate", lambda: all(x in para(S["g_body"], AUTH) for x in AUTHN))
 chk("auth_sub", lambda: all(x in para(S["s_body"], AUTH) for x in AUTHN))
-chk("ds_auth", lambda: re.search(r"^\| Auth-gated charter \(`surface` is `harness`, or `where_context` says signed-in or members-only\) and Step 0 gave neither test accounts nor a harness \| Do \*\*not\*\* dispatch: not performed, reason `no signed-in surface`; hand its manual tests and edge cases back → Step 6\. Never fails completion \|$", S["w_ds"], re.M) is not None)
+chk("ds_auth", lambda: re.search(r"^\| Auth-gated charter \(`surface` is `harness`, or `where_context` says signed-in or members-only\) and Step 0 gave neither test accounts nor a harness \| Do \*\*not\*\* dispatch: not performed, reason `no signed-in surface`; hand its manual tests back → Step 6\. Never fails completion \|$", S["w_ds"], re.M) is not None)
 # The probe-harness bullet, the template rules and the hosts it adds.
 PROBE = "**The probe harness — `PROBE_HARNESS`, `PROBE_SERVICES` and `PROBE_DIR`.**"
 PROBEN = ["Take it only from Step 0", "never from the task record, the charter-generator, the app or an unconfirmed file",
@@ -19010,7 +19018,7 @@ if [ -f "$G72_OET" ] && [ -f "$G72_MTF" ] && [ -f "$G72_CT" ] && [ -f "$G72_RBE"
   assert_contains "72c: the Phase 3.5 twin names the checker" \
     'then check them before the PATCH with `exploratory_outcomes_ok`' "$(cat "$G72_SUB")"
   assert_contains "72c2: and the skip line" \
-    'record one `Exploratory testing skipped: <reason>` line when the task carried either' "$(cat "$G72_SUB")"
+    'record one `Exploratory testing skipped: <reason>` line when the task carried any' "$(cat "$G72_SUB")"
   assert_contains "72d: reference.md carries the Step 7 check" \
     'Step 5.5 fired? --> exploratory_outcomes_ok must print true' "$(cat "$G72_REF")"
   assert_contains "72d2: and the Step 8 hand-back repeat" 'HANDED BACK: lines? --> repeat each to the user' "$(cat "$G72_REF")"
@@ -19052,7 +19060,8 @@ def box_ok():
     b = GATE[GATE.index(BOX):GATE.index(CENSUS)]
     return all(s in b for s in ("`exploratory_outcomes_ok` must have printed `true`.",
                                 "`owner=HANDED BACK`", "`Exploratory testing skipped: <reason>`",
-                                "On `false`, do not submit", "inapplicable, not failed"))
+                                "On `false`, do not submit", "inapplicable, not failed",
+                                "When Step 5.5 made a charter, ", "When it made none and the task carried `manual_tests`, "))
 chk("72f2", box_ok)
 # 72g: the formats subsection sits before Severity mapping and carries all six literals.
 def fmt_ok():
@@ -19060,7 +19069,8 @@ def fmt_ok():
     return all(x in s for x in ("Exploratory charter r<N>: ", "Exploratory charter u<k>: ",
         "HANDED BACK: <r<N> | u<k> | ->", "Visual pass <r<N> | u<k>>: ",
         "Exploratory coverage: <p> performed, <q> partial, <r> not performed",
-        "Exploratory testing skipped: <why Step 5.5 did not fire>"))
+        "Exploratory testing skipped: <why Step 5.5 made no charter>",
+        "When Step 5.5 made no charter** — every charter restated an edge case"))
 chk("72g", fmt_ok)
 # 72g2: the outcome limits are stated in that subsection.
 chk("72g2", lambda: "never claims more than the report supports" in
@@ -19652,8 +19662,8 @@ if [ -f "$G74_CT" ] && [ -f "$G74_GO" ] && [ -f "$G74_DE" ] && [ -f "$G74_EN" ] 
   g74_absent "74j2: nor does creating-goals" 'Advisory (optional) — phrase `manual_tests` as chartable scenarios' "$G74_GO"
   g74_absent "74j3: the enricher no longer asks for visual verification as a manual test" 'Visual/UX verification if UI is involved' "$G74_EN"
   G74_ES="$SCRIPT_DIR/../skills/stride-enriching-tasks/SKILL.md"
-  assert_contains "74a4: the enriching-tasks walkthrough points at both rules" \
-    '**Write `manual_tests` and `edge_cases` by the two rules in `stride-creating-tasks` § testing_strategy:**' "$(cat "$G74_ES")"
+  assert_contains "74a4: the enriching-tasks walkthrough points at all three rules" \
+    '**Write `manual_tests` and `edge_cases` by the three rules in `stride-creating-tasks` § testing_strategy:**' "$(cat "$G74_ES")"
   g74_absent "74j5: the enriching-tasks example no longer models a mode script as the manual test" 'Visual verification that timestamps appear and are readable in both light and dark mode' "$G74_ES"
   g74_absent "74j4: the decomposer reference no longer models a mode script as the manual test" '"manual_tests": ["Verify comment UI in both light and dark mode"],' "$G74_RD"
   # New hook-test group: no lens catalog copied into stride. Each fragment is a
@@ -23563,6 +23573,199 @@ true # G88NEVERRUN' "$G88_SHIM/jumped")")
   kill "$G88_SRV_PID" 2> /dev/null
   wait "$G88_SRV_PID" 2> /dev/null
 fi
+# ============================================================
+# Test Group 89: W3346 -- edge cases are unit tests, never exploratory sessions
+# ============================================================
+# The product owner's rule: an edge case is a boundary condition on what is
+# known, a session discovers what is unknown. Step 5.5 and Phase 3.5 run on
+# manual_tests alone, no edge case is charted, merged or handed back, Step 4
+# requires a unit test for each and the reviewer checks it. Each scoped check
+# is proven able to fail on a mutated COPY that brings the old rule back.
+# What this does NOT prove: that an agent applies the rule at run time.
+echo ""
+suite_group_begin 89 "W3346 edge cases are unit tests, never exploratory sessions (bash)"
+G89_ROOT="$SCRIPT_DIR/.."
+G89_OP="$G89_ROOT/skills/stride-workflow/optional-exploratory-testing.md"
+G89_SUB="$G89_ROOT/skills/stride-subagent-workflow/SKILL.md"
+G89_WF="$G89_ROOT/skills/stride-workflow/SKILL.md"
+G89_CT="$G89_ROOT/skills/stride-completing-tasks/SKILL.md"
+G89_MT="$G89_ROOT/skills/stride-completing-tasks/manual-testing-findings.md"
+G89_RV="$G89_ROOT/agents/task-reviewer.md"
+G89_ET="${STRIDE_EXPLORATORY_TESTING_DIR:-$SCRIPT_DIR/../../stride-exploratory-testing}"
+G89_RULE='Edge cases are known boundary conditions, covered by unit tests; exploratory testing discovers the unknown.'
+
+# g89_check <op> <sub> <wf> <ct> <mt> <rv> -> OK, or the ids of the failed checks.
+g89_check() {
+  python3 - "$@" <<'PY'
+import re, sys
+op, sub, wf, ct, mt, rv = (open(p, encoding="utf-8").read() for p in sys.argv[1:7])
+fails = []
+def chk(cid, fn):
+    try:
+        ok = fn()
+    except Exception:
+        ok = False
+    if not ok:
+        fails.append(cid)
+def span(t, a, b):
+    i = t.index(a)
+    return t[i:t.index(b, i + len(a))]
+def line(t, prefix):
+    return next(l for l in t.split("\n") if l.startswith(prefix))
+def para(t, needle):
+    return next(p for p in re.split(r"\n[ \t]*\n", t) if needle in p)
+ORG = re.compile(r"manual_tests`?\s*(?:\*\*or\*\*|or|/|and)\s*/?`?edge_cases")
+NEVER = "(`edge_cases` never count)"
+step55 = lambda: span(wf, "## Step 5.5:", "## Step 5.6:")
+# Step 5.5 and Phase 3.5 fire on manual_tests only.
+chk("gate_op", lambda: "carries a non-empty `testing_strategy.manual_tests` array **and**" in op and not ORG.search(line(op, "Read this only when")))
+chk("gate_wf", lambda: "`testing_strategy.manual_tests` array is **non-empty** " + NEVER in step55() and not ORG.search(step55()))
+chk("gate_sub", lambda: NEVER in line(sub, "**When:** BOTH conditions hold") and not ORG.search(sub))
+# A task with edge_cases and no manual_tests skips.
+chk("skip_wf", lambda: "| `manual_tests` empty | Skip Step 5.5" in step55())
+SKIP = "has no `manual_tests`, whatever its `edge_cases` hold, or"
+chk("skip_op", lambda: SKIP in para(op, "**The graceful skip is unchanged.**"))
+chk("skip_sub", lambda: SKIP in para(sub, "**Graceful skip:**"))
+# Every edge case needs a unit test, named in completion_notes.
+chk("unit_wf", lambda: "**a unit test for every `edge_cases` entry**, each named, redacted, in `completion_notes`" in line(span(wf, "## Step 4: Implementation", "## Step 5: Code Review"), "- `testing_strategy` --"))
+chk("unit_ct", lambda: "on its own redacted, one-line `Edge case: <entry> — <unit test>` in `completion_notes`" in line(ct, "- [ ] **Every `edge_cases` entry has a unit test**"))
+chk("unit_mt", lambda: "An edge case is never on these lines" in line(mt, "- **An owner for every `not performed`.**"))
+# Edge-case output of an older charter generator is ignored; none is sent.
+OLDER = ["Never list the task's `edge_cases` in the prompt", "ignore the edge-case output of an older charter-generator",
+         "discard a `change-risk` charter that names no `lens`", "read nothing from an `edge_cases_covered` field"]
+DISPATCH = "charter-generator` agent once, in **change mode**"
+older = lambda p: all(x in p for x in OLDER) and "testing_strategy.edge_cases" not in p and "never a charter built from an edge case" in p
+chk("older_op", lambda: older(para(op, DISPATCH)))
+chk("older_sub", lambda: older(para(sub, DISPATCH)))
+KEEP = "a cross-task charter that names no `lens`"
+chk("goal_op", lambda: "keep " + KEEP in para(op, "**Cross-task charters.**"))
+chk("goal_sub", lambda: KEEP + " is kept" in para(sub, "**The goal-scope pass"))
+# An edge case that asks for a session gets none.
+ASK = ["The task's `edge_cases` are never a source.", "An edge case that asks for a session gets none, only its unit test."]
+FROM = "Charters come from two sources only"
+chk("ask_op", lambda: all(x in para(op, FROM) for x in ASK))
+chk("ask_sub", lambda: all(x in para(sub, FROM) for x in ASK))
+# A manual test or lens charter that restates an edge case is no charter either.
+RESTATE = ["map it to that entry's unit test, never to a charter", "Drop a charter whose question an `edge_cases` entry already answers, whichever list it came from and whatever its `lens`"]
+CAPMAP = "cap and map.**"
+chk("restate_op", lambda: all(x in para(op, CAPMAP) for x in RESTATE))
+chk("restate_sub", lambda: all(x in para(sub, CAPMAP) for x in RESTATE))
+# The reviewer raises a testing finding for an edge case with no unit test.
+RV4 = lambda: span(rv, "4. **Testing Strategy Alignment**", "\n5. ")
+chk("review", lambda: "**Only a unit test covers an `edge_cases` item** — no other test or matrix row type." in RV4()
+    and "An unmapped item is an Important `issues[]` entry with `category: \"testing\"`" in RV4())
+print(" ".join(sorted(fails)) if fails else "OK")
+PY
+}
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "  SKIP: 89a-89h: python3 not installed -- Group 89's scoped checks need it"
+else
+  assert_eq "89a: every edge-case rule sits in its section" "OK" \
+    "$(g89_check "$G89_OP" "$G89_SUB" "$G89_WF" "$G89_CT" "$G89_MT" "$G89_RV")"
+  G89_TMP="$TMPDIR_TEST/g89"; mkdir -p "$G89_TMP"
+  # <label> <expected failure id> <op|sub|wf|ct|mt|rv> <old> <new>: the named
+  # check, and only it, must fail on the mutated copy.
+  g89_neg() {
+    local op="$G89_OP" sub="$G89_SUB" wf="$G89_WF" ct="$G89_CT" mt="$G89_MT" rv="$G89_RV" src="" r=""
+    eval "src=\$$3"
+    rm -f "$G89_TMP/m.md"
+    r=$(g57_mut "$src" "$G89_TMP/m.md" "$4" "$5")
+    if [ "$r" = "MISSING" ]; then
+      assert_eq "$1 (negative: mutation target present)" "present" "MISSING"
+      return
+    fi
+    eval "$3=\$G89_TMP/m.md"
+    assert_eq "$1 (negative)" "$2" "$(g89_check "$op" "$sub" "$wf" "$ct" "$mt" "$rv" 2>/dev/null)"
+  }
+  # Restoring the edge_cases gate fails the check.
+  g89_neg "89b: Step 5.5 fires on manual_tests only: restoring the edge_cases gate" "gate_op" op \
+    'carries a non-empty `testing_strategy.manual_tests` array' 'carries a non-empty `testing_strategy.manual_tests` **or** `edge_cases` array'
+  g89_neg "89b2: Step 5.5 fires on manual_tests only, in SKILL.md: restoring the edge_cases gate" "gate_wf" wf \
+    '`testing_strategy.manual_tests` array is **non-empty** (`edge_cases` never count)' '`testing_strategy.manual_tests` **or** `edge_cases` array is **non-empty**'
+  g89_neg "89c: Phase 3.5 fires on manual_tests only: restoring the edge_cases gate" "gate_sub" sub \
+    '`testing_strategy.manual_tests` array is **non-empty** (`edge_cases` never count)' '`testing_strategy.manual_tests` **or** `edge_cases` array is **non-empty**'
+  g89_neg "89c2: Phase 3.5's diagrams fire on manual_tests only: restoring one" "gate_sub" sub \
+    'manual_tests non-empty' 'manual_tests or edge_cases non-empty'
+  g89_neg "89d: a task with edge_cases and no manual_tests skips Step 5.5: restoring the both-empty row" "skip_wf" wf \
+    '| `manual_tests` empty | Skip' '| `manual_tests`, `edge_cases` both empty | Skip'
+  g89_neg "89d2: and its graceful skip: restoring the neither-nor wording" "skip_op" op \
+    'has no `manual_tests`, whatever its `edge_cases` hold, or' 'has neither `manual_tests` nor `edge_cases`, or'
+  g89_neg "89d3: and Phase 3.5's" "skip_sub" sub \
+    'has no `manual_tests`, whatever its `edge_cases` hold, or' 'has neither `manual_tests` nor `edge_cases`, or'
+  g89_neg "89e: the workflow requires a unit test for every edge case: dropping Step 4's rule" "unit_wf" wf \
+    ', plus **a unit test for every `edge_cases` entry**' ''
+  g89_neg "89e2: dropping the completion check's edge-case line" "unit_ct" ct \
+    '- [ ] **Every `edge_cases` entry has a unit test**' '- [ ] **Every entry**'
+  g89_neg "89e3: letting an edge case be handed back" "unit_mt" mt \
+    'An edge case is never on these lines' 'An edge case may be on these lines'
+  g89_neg "89f: edge-case charters from an older charter generator are ignored: accepting them in Step 5.5" "older_op" op \
+    'discard a `change-risk` charter that names no `lens`' 'keep every `change-risk` charter'
+  g89_neg "89f2: and in Phase 3.5" "older_sub" sub \
+    'discard a `change-risk` charter that names no `lens`' 'keep every `change-risk` charter'
+  g89_neg "89f3: sending the generator the edge cases again" "older_op" op \
+    "the task's \`acceptance_criteria\`, its" "the task's \`acceptance_criteria\`, its \`testing_strategy.edge_cases\` in order, its"
+  g89_neg "89f4: the goal-scope pass discarding its cross-task charters" "goal_op" op \
+    'keep a cross-task charter that names no `lens`' 'discard a charter that names no `lens`'
+  g89_neg "89f5: and Phase 3.5's" "goal_sub" sub \
+    'a cross-task charter that names no `lens` is kept' 'a charter that names no `lens` is discarded'
+  g89_neg "89g: an edge case that asks for a session gets none: dropping the rule from Step 5.5" "ask_op" op \
+    'An edge case that asks for a session gets none, only its unit test.' ''
+  g89_neg "89g2: and from Phase 3.5" "ask_sub" sub \
+    'An edge case that asks for a session gets none, only its unit test.' ''
+  g89_neg "89g3: a manual test that restates an edge case is left to its unit test: charting it in Step 5.5" "restate_op" op \
+    'map it to that entry'"'"'s unit test, never to a charter' 'map it to a charter'
+  g89_neg "89g4: and in Phase 3.5" "restate_sub" sub \
+    'map it to that entry'"'"'s unit test, never to a charter' 'map it to a charter'
+  g89_neg "89g5: a lens charter that restates an edge case is dropped: keeping it in Step 5.5" "restate_op" op \
+    'Drop a charter whose question' 'Keep a charter whose question'
+  g89_neg "89g6: and in Phase 3.5" "restate_sub" sub \
+    'Drop a charter whose question' 'Keep a charter whose question'
+  g89_neg "89e4: the edge-case line is redacted: dropping it from the completion check" "unit_ct" ct \
+    'on its own redacted, one-line' 'on its own'
+  g89_neg "89e5: and from Step 4" "unit_wf" wf \
+    'each named, redacted, in' 'each named in'
+  g89_neg "89h: the reviewer raises a finding for an edge case with no unit test: accepting any test" "review" rv \
+    ' **Only a unit test covers an `edge_cases` item** — no other test or matrix row type.' ''
+fi
+
+# 89i: the authoring rules pair each edge case with a unit test.
+for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-enricher.md agents/task-decomposer.md; do
+  assert_eq "89i: $g89_f says each edge case has a matching unit_tests entry" "1" \
+    "$(grep -cF -- "**Edge cases are unit tests, never sessions.** $G89_RULE Give every \`edge_cases\` entry a matching \`unit_tests\` entry" "$G89_ROOT/$g89_f" | tr -d ' ')"
+done
+assert_contains "89i2: the enriching walkthrough says so too" \
+  "$G89_RULE Every \`edge_cases\` entry therefore has a matching \`unit_tests\` entry." "$(cat "$G89_ROOT/skills/stride-enriching-tasks/SKILL.md")"
+
+# 89i3: a manual-only task's Boundary and Null / empty rows are still unit tests.
+for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-decomposer.md; do
+  assert_eq "89i3: $g89_f keeps a manual-only task's boundary rows on unit tests" "1" \
+    "$(grep -cF -- 'except that a `Boundary` or `Null / empty` row is an edge case: it names a unit test' "$G89_ROOT/$g89_f" | tr -d ' ')"
+done
+for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-enricher.md agents/task-decomposer.md; do
+  assert_eq "89i4: $g89_f never lets a manual test restate an edge case" "1" \
+    "$(grep -cF -- 'never restate an edge case in a `manual_tests` entry' "$G89_ROOT/$g89_f" | tr -d ' ')"
+done
+
+# 89j: one sentence states the difference, word for word, in both plugins.
+for g89_f in "$G89_OP" "$G89_SUB" "$G89_ROOT/docs/exploratory-testing-rationale.md" "$G89_ROOT/README.md"; do
+  assert_contains "89j: ${g89_f#"$G89_ROOT/"} states the difference in the shared words" "$G89_RULE" "$(cat "$g89_f")"
+done
+if [ -f "$G89_ET/agents/charter-generator.md" ]; then
+  for g89_f in agents/charter-generator.md skills/chartering/SKILL.md README.md; do
+    assert_contains "89j2: stride-exploratory-testing/$g89_f states it in the same words" "$G89_RULE" "$(cat "$G89_ET/$g89_f")"
+  done
+else
+  echo "  SKIP: 89j2: stride-exploratory-testing repo not found at $G89_ET -- the cross-repo check runs only when the sibling plugin repo is present"
+fi
+
+# 89k: no phrase of the old rule is left in any skill, agent, README or the rationale.
+for g89_p in 'Every edge case maps to a charter' 'build the edge-case charters by hand' 'manual test and edge case' \
+    'manual tests and edge cases' 'manual tests or edge cases' 'every edge case it carried' '`manual_tests` **or** `edge_cases`' \
+    '`manual_tests` or `edge_cases`' 'manual_tests or edge_cases' 'manual_tests/edge_cases' 'manual_tests and edge_cases'; do
+  assert_eq "89k: the old rule is gone: $g89_p" "" \
+    "$(grep -rlF --include='*.md' -- "$g89_p" "$G89_ROOT/skills" "$G89_ROOT/agents" "$G89_ROOT/README.md" "$G89_ROOT/docs/exploratory-testing-rationale.md")"
+done
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================

@@ -48,7 +48,7 @@ Reference material for the `stride:task-decomposer` agent, split out of `agents/
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1"],
+            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1", "Test create_comment/2 with an empty body", "Test create_comment/2 on a non-existent task", "Test create_comment/2 by an unauthorized user"],
             "integration_tests": ["Test comment association with task and user"],
             "edge_cases": ["Empty comment body", "Comment on non-existent task", "Comment by unauthorized user"],
             "coverage_target": "100% for comment context functions"
@@ -82,7 +82,7 @@ Reference material for the `stride:task-decomposer` agent, split out of `agents/
             {"step_type": "manual", "step_text": "Open a task, post a comment, verify it appears immediately", "expected_result": "Comment appears with author and timestamp", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments"],
+            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments", "Test long comment text wraps", "Test a long comment list stays scrollable", "Test posting after losing board access is refused", "Test a second open view shows a new comment", "Test posting to a deleted task is handled", "Test the board card and task history show the comment count", "Test comment timestamps and labels in each shipped locale"],
             "integration_tests": ["Test full comment flow: open task, submit comment, see it appear"],
             "manual_tests": ["Explore the task comments section as a board member and as a read-only viewer to discover whether posting, the live list and the shown author honour each user's rights"],
             "edge_cases": ["Long comment text wrapping", "Many comments scrolling", "Change the Rights: the commenter loses access to the board while the task is open, then posts", "Who Else Is Watching: a second user's open task view shows the new comment without a reload", "Pull the Rug: the task is deleted while its comment form is open", "Every Surface: the comment count on the board card and in the task history", "Every Locale: comment timestamps and labels in each shipped locale"],
@@ -116,7 +116,7 @@ Reference material for the `stride:task-decomposer` agent, split out of `agents/
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML"],
+            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML", "Test resolve_mentions/1 ignores @nonexistent_user", "Test parse_mentions/1 with several mentions in one comment", "Test parse_mentions/1 with @ followed by special characters"],
             "integration_tests": ["Test mention in comment resolves to correct user"],
             "edge_cases": ["@nonexistent_user", "Multiple @mentions in one comment", "@ followed by special characters"],
             "coverage_target": "100% for mentions module"
@@ -150,7 +150,7 @@ Reference material for the `stride:task-decomposer` agent, split out of `agents/
             {"step_type": "command", "step_text": "mix test test/kanban/tasks_test.exs", "expected_result": "Comment + notification integration tests pass", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link"],
+            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link", "Test a mentioned user with no email gets no notification", "Test a self-mention sends no notification"],
             "integration_tests": ["Test comment creation with mention triggers notification"],
             "edge_cases": ["User mentioned but has no email", "User mentions themselves"],
             "coverage_target": "100% for notification delivery"

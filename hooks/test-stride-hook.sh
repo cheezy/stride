@@ -21547,8 +21547,16 @@ G84PY
   G84_D=$(g84_proj b); g84_stamp "$G84_D" -30
   g84_run "$G84_D"
   assert_eq "84b: 30 seconds after the last post sends nothing" "0" "$(g84_quiet)"
-  g84_stamp "$G84_D" -60
-  g84_run "$G84_D"
+  # Exactly 60 s is a one-second window: retry until the clock does not tick
+  # between writing the stamp and the hook reading it, so a slow machine
+  # cannot turn the boundary case into a 61-second one.
+  for _g84_try in 1 2 3 4 5; do
+    : > "$G84_LOG"
+    _g84_t0=$(date +%s); printf '%s\n' "$(( _g84_t0 - 60 ))" > "$G84_D/.stride/.heartbeat-last"
+    g84_run "$G84_D"
+    [ "$(date +%s)" = "$_g84_t0" ] && break
+    sleep 1
+  done
   assert_eq "84b: exactly 60 seconds is not over 60, so nothing" "0" "$(g84_quiet)"
   assert_eq "84b: the exit is 0 when nothing is due" "0" "$G84_RC"
 
@@ -22069,7 +22077,15 @@ else
     "$([ -f "$G85_D/.stride/.heartbeat-last" ] && echo yes || echo no)"
   g84_run "$G85_D"; g84_run "$G85_D" "$HOOK_SCRIPT" heartbeat-post
   assert_eq "85a: nothing more within 60 seconds" "1" "$(g84_quiet)"
-  g85_sstamp "$G85_D" -60; g84_run "$G85_D"
+  # The same one-second window as 84b. A try the clock ticked in may have
+  # posted, so each try starts again from the one POST logged so far.
+  for _g85_try in 1 2 3 4 5; do
+    _g85_first=$(head -n 1 "$G84_LOG"); printf '%s\n' "$_g85_first" > "$G84_LOG"
+    _g85_t0=$(date +%s); printf '%s\n' "$(( _g85_t0 - 60 ))" > "$G85_D/.stride/.session-signal-last"
+    g84_run "$G85_D"
+    [ "$(date +%s)" = "$_g85_t0" ] && break
+    sleep 1
+  done
   assert_eq "85a: exactly 60 seconds is not over 60" "1" "$(g84_quiet)"
   g85_sstamp "$G85_D" -61; g84_run "$G85_D"
   assert_eq "85a: over 60 seconds sends again" "2" "$(g84_wait 2)"

@@ -23627,8 +23627,8 @@ SKIP = "has no `manual_tests`, whatever its `edge_cases` hold, or"
 chk("skip_op", lambda: SKIP in para(op, "**The graceful skip is unchanged.**"))
 chk("skip_sub", lambda: SKIP in para(sub, "**Graceful skip:**"))
 # Every edge case needs a unit test, named in completion_notes.
-chk("unit_wf", lambda: "**a unit test for every `edge_cases` entry**, each named, redacted, in `completion_notes`" in line(span(wf, "## Step 4: Implementation", "## Step 5: Code Review"), "- `testing_strategy` --"))
-chk("unit_ct", lambda: "on its own redacted, one-line `Edge case: <entry> — <unit test>` in `completion_notes`" in line(ct, "- [ ] **Every `edge_cases` entry has a unit test**"))
+chk("unit_wf", lambda: "**a unit test for every `edge_cases` entry**, each named, redacted, in `completion_notes`; no credential in a test" in line(span(wf, "## Step 4: Implementation", "## Step 5: Code Review"), "- `testing_strategy` --"))
+chk("unit_ct", lambda: "has a unit test**, not a skipped one, on its own redacted, one-line `Edge case: <entry> — <unit test>` in `completion_notes`" in line(ct, "- [ ] **Every `edge_cases` entry has a unit test**"))
 chk("unit_mt", lambda: "An edge case is never on these lines" in line(mt, "- **An owner for every `not performed`.**"))
 # Edge-case output of an older charter generator is ignored; none is sent.
 OLDER = ["Never list the task's `edge_cases` in the prompt", "ignore the edge-case output of an older charter-generator",
@@ -23652,7 +23652,7 @@ chk("restate_op", lambda: all(x in para(op, CAPMAP) for x in RESTATE))
 chk("restate_sub", lambda: all(x in para(sub, CAPMAP) for x in RESTATE))
 # The reviewer raises a testing finding for an edge case with no unit test.
 RV4 = lambda: span(rv, "4. **Testing Strategy Alignment**", "\n5. ")
-chk("review", lambda: "**Only a unit test covers an `edge_cases` item** — no other test or matrix row type." in RV4()
+chk("review", lambda: "**Only an unskipped unit test covers an `edge_cases` item** — no other test or row type." in RV4()
     and "An unmapped item is an Important `issues[]` entry with `category: \"testing\"`" in RV4())
 print(" ".join(sorted(fails)) if fails else "OK")
 PY
@@ -23725,8 +23725,12 @@ else
     'on its own redacted, one-line' 'on its own'
   g89_neg "89e5: and from Step 4" "unit_wf" wf \
     'each named, redacted, in' 'each named in'
+  g89_neg "89e6: a test never holds a credential an entry names: dropping it from Step 4" "unit_wf" wf \
+    '; no credential in a test' ''
   g89_neg "89h: the reviewer raises a finding for an edge case with no unit test: accepting any test" "review" rv \
-    ' **Only a unit test covers an `edge_cases` item** — no other test or matrix row type.' ''
+    ' **Only an unskipped unit test covers an `edge_cases` item** — no other test or row type.' ''
+  g89_neg "89h2: letting a skipped test cover an edge case" "review" rv 'Only an unskipped unit test' 'Only a unit test'
+  g89_neg "89h3: and in the completion check" "unit_ct" ct ', not a skipped one, on its own' ', on its own'
 fi
 
 # 89i: the authoring rules pair each edge case with a unit test.
@@ -23740,11 +23744,16 @@ assert_contains "89i2: the enriching walkthrough says so too" \
 # 89i3: a manual-only task's Boundary and Null / empty rows are still unit tests.
 for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-decomposer.md; do
   assert_eq "89i3: $g89_f keeps a manual-only task's boundary rows on unit tests" "1" \
-    "$(grep -cF -- 'except that a `Boundary` or `Null / empty` row is an edge case: it names a unit test' "$G89_ROOT/$g89_f" | tr -d ' ')"
+    "$(grep -cF -- 'except that a `Boundary` or `Null / empty` row is an edge case: it names a unit test, added to `unit_tests`, or, only when the change has no such condition, is waived' "$G89_ROOT/$g89_f" | tr -d ' ')"
 done
 for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-enricher.md agents/task-decomposer.md; do
   assert_eq "89i4: $g89_f never lets a manual test restate an edge case" "1" \
     "$(grep -cF -- 'never restate an edge case in a `manual_tests` entry' "$G89_ROOT/$g89_f" | tr -d ' ')"
+done
+
+for g89_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-enricher.md agents/task-decomposer.md; do
+  assert_eq "89i5: $g89_f says what counts as a unit test" "1" \
+    "$(grep -cF -- 'no entry ever becomes an exploratory charter. A unit test here is any automated test of that one condition.' "$G89_ROOT/$g89_f" | tr -d ' ')"
 done
 
 # 89j: one sentence states the difference, word for word, in both plugins.

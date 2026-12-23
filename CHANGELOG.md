@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Fixed
+
+- **Two ways an edge case could still pass with no test behind it** (W3346). A skipped test no longer covers an `edge_cases` item, in the reviewer's step 4 and in the check before completion. When a task lists only `manual_tests`, a `Boundary` or `Null / empty` matrix row may be waived only when the change has no such condition. The creating skills, the enricher and the decomposer also say what counts as a unit test here: any automated test of that one condition. Step 4 keeps credentials out of these tests, and the decomposer's example no longer lists edge cases a unit test cannot see. Test Group 89 checks the rules.
+
 ## [1.100.0] - 2026-12-23
 
 ### Changed

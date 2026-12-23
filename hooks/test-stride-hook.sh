@@ -23859,6 +23859,14 @@ assert_contains "90b23: Phase 0 does not skip a small or medium goal" \
   'any `small` or `medium` work or defect task without a 25+ hour estimate' "$G90_SUB"
 assert_contains "90b24: the quick reference creates the children before claiming one" \
   'Dispatch task-decomposer → Create children → Claim first child' "$(cat "$G90_ROOT/skills/stride-workflow/reference.md")"
+assert_contains "90b25: the decomposer names a task outside its output by identifier" \
+  'Array indices [0, 1, 2] for tasks in this output, existing identifiers for any other task' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
+assert_contains "90b26: including one already in the existing goal" \
+  'outside this output**, including one already in the existing goal, using its identifier' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
+assert_contains "90b27: creating-goals opens with the same index rule" \
+  'Dependencies between tasks nested in one goal create use array indices' "$G90_GO"
+assert_contains "90b28: so does its reason for indices" 'Within one goal create, use position indices' "$G90_GO"
+assert_contains "90b29: so does its workflow" 'Use indices [0, 1, 2] within one goal create' "$G90_GO"
 
 # 90c: no skill, agent, command, README or doc states the old limit.
 for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \

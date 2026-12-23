@@ -144,7 +144,7 @@ The decomposer will return an ordered list of child tasks with:
 **Skip decomposition when:**
 - Task type is `work` or `defect` (already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate
 - Goal already has child tasks (already decomposed)
-- The resolved matrix row says Skip in the decomposer column (today: any `small` or `medium` task without a 25+ hour estimate)
+- The resolved matrix row says Skip in the decomposer column (today: any `small` or `medium` work or defect task without a 25+ hour estimate)
 
 ## Phase 1: Exploration (After Claim, Before Coding)
 

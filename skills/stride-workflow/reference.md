@@ -43,7 +43,7 @@ The `name` field must be one of these six values. Do not invent new names — co
 
 ### Goal type tasks
 - Goals are decomposed, not implemented directly
-- The decomposer creates child tasks -- claim and work those individually
+- The decomposer returns the child tasks and you create them -- claim and work those individually
 - Each child task follows this full workflow independently
 
 ### Skills update required
@@ -308,7 +308,7 @@ CLAUDE CODE WORKFLOW:
 │     │   transformer pipe silently empties changed_files / marks the base unproven
 │     └─ Claim failed (Backlog/claimed/blocked) → terminal STOP, report; NEVER build unclaimed work
 ├─ 3. Explore (check decision matrix):
-│     ├─ Goal/large undecomposed → Dispatch task-decomposer → Claim children
+│     ├─ Goal/large undecomposed → Dispatch task-decomposer → Create children → Claim first child
 │     ├─ Row says Skip for Explore/Plan/Review → Skip to Step 4
 │     └─ Otherwise → Dispatch task-explorer (+ Plan agent if the matrix's Plan column says YES)
 ├─ 4. Implement: Write code using explorer/plan output

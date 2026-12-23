@@ -23852,6 +23852,13 @@ assert_contains "90b18: the decomposer knows an existing goal's object is never 
   'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$G90_ROOT/agents/task-decomposer.md")"
 assert_contains "90b19: Phase 0 does not skip a large work or defect task" \
   '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G90_SUB"
+assert_contains "90b20: creating-goals uses indices only inside one goal create" '### Within one goal create (use array indices):' "$G90_GO"
+assert_contains "90b21: and identifiers for a task added later" 'A task added later with `parent_goal` uses identifiers instead:' "$G90_GO"
+assert_contains "90b22: its decision card agrees" 'Within one goal create → Use indices [0, 1, 2]' "$G90_GO"
+assert_contains "90b23: Phase 0 does not skip a small or medium goal" \
+  'any `small` or `medium` work or defect task without a 25+ hour estimate' "$G90_SUB"
+assert_contains "90b24: the quick reference creates the children before claiming one" \
+  'Dispatch task-decomposer → Create children → Claim first child' "$(cat "$G90_ROOT/skills/stride-workflow/reference.md")"
 
 # 90c: no skill, agent, command, README or doc states the old limit.
 for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \

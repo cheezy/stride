@@ -99,6 +99,11 @@ Use BEFORE calling:
 - **Single issue/fix** - One problem, one solution
 - **Standalone work** - Doesn't require coordination
 
+### Add a task to an existing goal when:
+- **The goal already exists** - Later work that belongs to an open goal is one `POST /api/tasks` per task with `parent_goal` set to the goal's identifier, not a new goal. See "Adding a Task to an Existing Goal" in `stride-creating-tasks` for the rules.
+
+The batch endpoint cannot do this: it ignores `parent_goal`, and its nested tasks always join the goal they are created with. `parent_goal` cannot be sent when creating a goal either.
+
 ## Batch Endpoint Critical Format
 
 **CRITICAL:** Root key must be `"goals"`, NOT `"tasks"`

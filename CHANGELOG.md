@@ -23,6 +23,16 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **`parent_goal`: add a task to an existing goal** (W3313). `stride-creating-tasks` documents the `task.parent_goal` field of `POST /api/tasks`: the identifier of an open goal on the token's board, on a `work` or `defect` create only, with the `422` reasons and what to do about each. The assignee is not inherited, and `parent_id` is never sent. An older server ignores the field, so the skill says to check `parent_id` in the response. `stride-creating-goals`, the decomposition steps in `stride-subagent-workflow` and the limitations note in `stride-workflow` point to it. An existing task still cannot be moved to another goal or deleted through the API. No canon entry changed. Hook-test Group 90 checks the text.
+
+### Fixed
+
+- **The decomposer no longer suggests sub-goals** (W3313). A goal cannot contain another goal, and the server refuses one, so `task-decomposer` now says to create separate goals when one would need more than 8 tasks.
+
 ## [1.100.1] - 2026-12-23
 
 ### Fixed

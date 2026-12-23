@@ -23776,6 +23776,57 @@ for g89_p in 'Every edge case maps to a charter' 'build the edge-case charters b
     "$(grep -rlF --include='*.md' -- "$g89_p" "$G89_ROOT/skills" "$G89_ROOT/agents" "$G89_ROOT/README.md" "$G89_ROOT/docs/exploratory-testing-rationale.md")"
 done
 # ============================================================
+# Test Group 90: W3313 -- the skills agree on adding a task to an existing goal
+# ============================================================
+echo ""
+suite_group_begin 90 "W3313 parent_goal on task creation"
+
+G90_ROOT="$SCRIPT_DIR/.."
+G90_CT=$(cat "$G90_ROOT/skills/stride-creating-tasks/SKILL.md")
+G90_GO=$(cat "$G90_ROOT/skills/stride-creating-goals/SKILL.md")
+G90_WF=$(cat "$G90_ROOT/skills/stride-workflow/SKILL.md")
+G90_SUB=$(cat "$G90_ROOT/skills/stride-subagent-workflow/SKILL.md")
+
+# 90a: stride-creating-tasks holds the contract.
+assert_contains "90a: creating-tasks sends the identifier and never parent_id" \
+  '**Send the identifier, never a database id, and never send `parent_id`.**' "$G90_CT"
+assert_contains "90a2: only an open goal on the same board" '**The goal must be open and on the same board:**' "$G90_CT"
+assert_contains "90a3: not on a goal create" 'Never send it when creating a goal' "$G90_CT"
+assert_contains "90a4: the assignee is not inherited" "**The goal's assignee is not inherited.**" "$G90_CT"
+assert_contains "90a5: a refused value creates nothing" 'returns `422` under `errors.parent_goal`, and nothing is created.' "$G90_CT"
+assert_contains "90a6: an older server's silent null is checked for" '**Check `parent_id` in the `201` response.**' "$G90_CT"
+assert_contains "90a7: the field table lists it" '| `parent_goal` | string | Identifier of an open goal on this board' "$G90_CT"
+assert_contains "90a8: several new tasks depend on each other by identifier, never by index" \
+  'send them in dependency order and use the identifier each response returns.' "$G90_CT"
+
+# 90b: the other skills point to it and keep the limits it does not lift.
+assert_contains "90b: the workflow note lets a new task join an open goal" \
+  'A new task can join an open goal at creation: send `parent_goal` (`stride-creating-tasks`), never `parent_id`.' "$G90_WF"
+assert_contains "90b2: and still says no reparenting and no DELETE" \
+  '**Tasks cannot be reparented, and there is no DELETE endpoint.**' "$G90_WF"
+assert_contains "90b3: creating-goals points to parent_goal for later work" \
+  '`POST /api/tasks` per task with `parent_goal` set to the goal'"'"'s identifier, not a new goal' "$G90_GO"
+assert_contains "90b4: and says the batch endpoint ignores it" 'it ignores `parent_goal`' "$G90_GO"
+assert_contains "90b5: decomposing an existing goal uses it" \
+  'one `POST /api/tasks` per child with `parent_goal` set to the goal'"'"'s identifier' "$G90_SUB"
+
+assert_contains "90b6: and replaces the decomposer's index dependencies" \
+  'in dependency order, replacing each array index in `dependencies` with the identifier the earlier response returned' "$G90_SUB"
+assert_eq "90b7: no agent or skill suggests a goal inside a goal" "" \
+  "$(grep -rliF --include='*.md' -- 'create sub-goals' "$G90_ROOT/skills" "$G90_ROOT/agents" "$G90_ROOT/commands" "$G90_ROOT/README.md")"
+
+# 90c: no skill, agent, command, README or doc states the old limit.
+for g90_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' \
+    'cannot add a task to an existing goal' 'silently ignores `parent_id`' 'cannot attach a task to an existing goal'; do
+  assert_eq "90c: the old limit is gone: $g90_p" "" \
+    "$(grep -rliF --include='*.md' -- "$g90_p" "$G90_ROOT/skills" "$G90_ROOT/agents" "$G90_ROOT/commands" "$G90_ROOT/docs" "$G90_ROOT/README.md")"
+done
+
+# 90d: no example sends a parent_id field.
+assert_eq "90d: no creating skill shows a parent_id key in a request" "0" \
+  "$(printf '%s\n%s\n' "$G90_CT" "$G90_GO" | grep -cE '"parent_id"[[:space:]]*:')"
+
+# ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip
 # ============================================================
 # Cheap by design: it exercises the helpers directly and never re-runs the

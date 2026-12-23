@@ -21381,7 +21381,7 @@ else
   # 83i: the gate's own truth table, sourced. Absent and empty are NOT false.
   # g83_gate <flag|UNSET> [cache TASK_ID] [target task]; both ids default 42.
   g83_gate() {
-    ( source "$HOOK_SCRIPT" 2>/dev/null || true
+    ( source "$HOOK_SCRIPT" "" 2>/dev/null || true  # "": not our own $1 as its phase
       if [ "$1" = "UNSET" ]; then unset TASK_NEEDS_REVIEW; else TASK_NEEDS_REVIEW="$1"; fi
       TASK_ID="${2-42}"
       task_skips_diff_upload "${3-42}" && echo skip || echo upload )

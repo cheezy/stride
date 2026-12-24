@@ -15499,7 +15499,9 @@ $g54Job = Start-Job -ArgumentList $g54Port, $g54Log, $g54Ctl -ScriptBlock {
             }
             # Only the activity route follows the control file; anything else the
             # hook sends (the changed-files upload) gets a quick 200.
-            $spec = if ($req.Url.AbsolutePath.EndsWith('/activity')) { (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+' } else { @('200') }
+            # @() outside the if: an if unrolls a one-item array to its string,
+            # so $spec[0] was the character 2 and the upload got no answer.
+            $spec = @(if ($req.Url.AbsolutePath.EndsWith('/activity')) { (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+' } else { '200' })
             $status = [int]$spec[0]
             $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
             # A hanging server never answers, but keeps serving: this listener is
@@ -15914,10 +15916,14 @@ Assert-Eq "55h: started and finished, no marker" '2|0' ("$(Get-G54Quiet)|" +
 Reset-G54
 $g55D = New-G54Project 'g55i'
 $g55Fast = (Invoke-G55Agent $g55D 'pre' 'Plan' 'toolu_i0').Ms
+# Each dispatch posts in the background: wait for the post before the reset, or
+# it lands in the next test's log.
+$null = Wait-G54 1
 Reset-G54 '202 5'
 $g55R = Invoke-G55Agent $g55D 'pre' 'Plan' 'toolu_i1'
 Assert-Eq "55i: exit 0, silent, and no slower than an answered one by 1.5 s ($($g55R.Ms) ms against $g55Fast ms)" '0||True' (
     "$($g55R.ExitCode)|$($g55R.Stdout.Trim())|$(($g55R.Ms - $g55Fast) -lt 1500)")
+$null = Wait-G54 1
 Reset-G54
 
 # 55j: a claim removes the stamps of every other claim.

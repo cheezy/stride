@@ -21992,6 +21992,210 @@ true
   assert_eq "84t: the guide names both heartbeat phases" "1|1" \
     "$(grep -c 'stride-hook.sh heartbeat-post' "$G84_DOC" | awk '{print ($1>0)}')|$(grep -c 'stride-hook.sh heartbeat`' "$G84_DOC" | awk '{print ($1>0)}')"
 
+  # --- 84u-84z (D511): the claim id survives other text in the output ---
+  # Every case is one claim against a fresh project. g84_mixed keeps the env
+  # cache, the task files, the exit code, stdout and stderr of the last claim.
+  g84_reset
+  G84_REPLY='{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
+  G84_REPLY_OLD='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+  G84_LISTING=$'total 8\n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json\n"odd name {.txt'
+  g84_mixed() { # $1=project name, $2=stdout, $3=a saved response, $4=cached claim id, $5=hook script
+    G84_D=$(g84_proj "$1"); rm -f "$G84_D/.stride-env-cache"
+    : > "$G84_D/.stride/.step-sent.4242.777.claim"
+    [ -z "${3:-}" ] || printf '%s' "$3" > "$G84_D/.stride/.last-api-response.json"
+    [ -z "${4:-}" ] || printf "TASK_ID='4242'\nTASK_CLAIM_ID='%s'\n" "$4" > "$G84_D/.stride-env-cache"
+    local _run=(bash "$HOOK_SCRIPT")
+    case "${5:-}" in *.ps1) _run=(pwsh -NoProfile -File "$5") ;; esac
+    jq -nc --arg c "curl -sS -X POST $G84_API/api/tasks/claim -d @c.json | tee r.json" --arg r "$2" \
+      '{session_id:"s",tool_input:{command:$c},tool_response:{stdout:$r}}' > "$G84_DIR/mixed.in"
+    G84_MOUT=$(CLAUDE_PROJECT_DIR="$G84_D" "${_run[@]}" post < "$G84_DIR/mixed.in" 2> "$G84_DIR/mixed.err")
+    G84_RC=$?
+    G84_MERR=$(cat "$G84_DIR/mixed.err")
+    G84_CACHE=$(cat "$G84_D/.stride-env-cache" 2>/dev/null)
+    G84_TASKS=$(cd "$G84_D/.stride" && ls -d .task-* 2>/dev/null | tr '\n' ' ')
+  }
+  # yes when stdout is one JSON document that carries the warning, and stderr
+  # repeats it exactly when the hook failed; no when neither stream has it.
+  g84_warned() {
+    local _w
+    _w=$(printf '%s' "$G84_MOUT" | jq -rs 'if length == 1 then .[0] else {} end
+      | select(.systemMessage != null and .systemMessage == .hookSpecificOutput.additionalContext
+               and .hookSpecificOutput.hookEventName == "PostToolUse") | .systemMessage' 2>/dev/null)
+    case "$G84_RC|$_w|$(printf '%s' "$G84_MERR" | grep -c '^stride-hook: Stride: the hook could not save a claim id')" in
+      "0|Stride: the hook could not save a claim id"*"|0" | "2|Stride: the hook could not save a claim id"*"|1") echo yes ;;
+      "$G84_RC||0") case "$G84_MOUT" in *"could not save a claim id"*) echo partly ;; *) echo no ;; esac ;;
+      *) echo partly ;;
+      *) echo no ;;
+    esac
+  }
+  g84_saved() { # $1=label: the claim id, the task and the task file are all saved, with no warning
+    assert_eq "$1 saves the claim id, the task and the task file" \
+      "0|TASK_ID='4242' TASK_CLAIM_ID='777' |.task-W9001.json |no" \
+      "$G84_RC|$(printf '%s\n' "$G84_CACHE" | grep -E '^TASK_(CLAIM_)?ID=' | tr '\n' ' ')|$G84_TASKS|$(g84_warned)"
+  }
+  g84_lost() { # $1=label: no claim id, no task file, one warning
+    assert_eq "$1 saves no claim id or task file, and warns" "0|no||yes" \
+      "$G84_RC|$(printf '%s\n' "$G84_CACHE" | grep -q '^TASK_CLAIM_ID=' && echo yes || echo no)|$G84_TASKS|$(g84_warned)"
+  }
+
+  # 84u: other text around the reply (the W3360 shape is the listing before it).
+  g84_mixed u1 "$G84_REPLY"
+  g84_saved "84u: a reply on its own"
+  G84_CLEAN_CACHE="$G84_CACHE"
+  G84_CLEAN_TASK=$(cat "$G84_D/.stride/.task-W9001.json")
+  g84_mixed u2 "$G84_LISTING"$'\n'"$G84_REPLY"
+  g84_saved "84u: a directory listing before the reply"
+  assert_eq "84u: with the same env cache and task file as the reply on its own" \
+    "$G84_CLEAN_CACHE|$G84_CLEAN_TASK" "$G84_CACHE|$(cat "$G84_D/.stride/.task-W9001.json")"
+  rm -f "$G84_D/.stride/.heartbeat-last"; g84_reset
+  g84_run "$G84_D"
+  assert_eq "84u: and the next tool call posts a heartbeat for that claim" "/api/tasks/4242/activity 777" \
+    "$(g84_wait 1 > /dev/null; g84_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+  rm -f "$G84_D/.stride-env-cache" "$G84_D/.stride/.step-sent.4242.777.claim"; g84_reset
+  CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" post < "$G84_DIR/mixed.in" > /dev/null 2>&1
+  assert_eq "84u: and its claim step event is sent" "claim 777" \
+    "$(g84_wait 1 > /dev/null; g84_last '.body | fromjson | .events[0].step + " " + (.claim_id | tostring)')"
+  g84_mixed u3 "$G84_REPLY"$'\ndone "ok" {\n'
+  g84_saved "84u: text after the reply"
+  g84_mixed u4 "Reply: ${G84_REPLY}200"
+  g84_saved "84u: text on the reply's own line"
+  g84_mixed u5 "$(printf 'x\n%s\nend' "$(printf '%s' "$G84_REPLY" | jq .)")"
+  g84_saved "84u: an indented reply between two lines"
+  g84_mixed u6 '{"ok":true}'$'\n[1,2]\n{"data":{"id":5,"identifier":"W5","title":"a task"}}\n'"$G84_REPLY"
+  g84_saved "84u: other JSON before the reply is not taken for the claim, and the reply"
+  g84_mixed u7 $'{\n  "a": 1,\n  "b": {\n'"$G84_REPLY"
+  g84_saved "84u: an unfinished JSON file printed before the reply"
+  g84_mixed u8 "$G84_REPLY"$'\n'"$G84_REPLY"
+  g84_saved "84u: the same reply printed twice"
+  g84_mixed u9 "$G84_LISTING"$'\n'"$G84_REPLY" '{"data":{"id":5151,"identifier":"W9002","title":"old"},"claim_id":888}'
+  g84_saved "84u: a listing, with an earlier claim's saved response,"
+  printf '%s\n%s\n' "$G84_LISTING" "$G84_REPLY" > "$G84_DIR/large.txt"
+  g84_mixed u10 $'<persisted-output>\nOutput too large (46.2KB). Full output saved to: '"$G84_DIR/large.txt"$'\n\nPreview (first 2KB):\ntotal 8'
+  g84_saved "84u: output so large that the harness moved it to a file"
+
+  _g84_nested='{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+  _g84_holder=$(printf '%s' "$G84_REPLY" | jq -c --argjson n "$_g84_nested" '.data.technical_details.l = [{b: "c"}, $n]')
+  g84_mixed u11 "say \"x\" [claim] $_g84_holder"
+  g84_saved "84u: a tag before a reply whose task text holds JSON shaped like another reply"
+  g84_mixed u12 "$G84_REPLY"$'\n{"ok":true,"error":null}'
+  g84_saved "84u: a null error printed after the reply"
+  g84_mixed u13 $'{"data":{},"hook":{}}\n{}\n'"$G84_REPLY"
+  g84_saved "84u: empty objects printed before the reply"
+
+  # 84v: a reply that cannot be read. The planted object is task text shaped
+  # like a reply, inside a reply that was cut off around it.
+  g84_mixed v1 "${G84_REPLY%\"hook\"*}"
+  g84_lost "84v: a cut-off reply"
+  _g84_plant='{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+  g84_mixed v2 "$_g84_plant"
+  g84_lost "84v: a reply-shaped object inside a cut-off reply"
+  g84_mixed v3 "$_g84_plant"$'\nDone "x"\n'
+  g84_lost "84v: the same with text after the cut"
+  g84_mixed v4 "${_g84_plant#*4242,}"
+  g84_lost "84v: the same with the start of the reply missing"
+  g84_mixed v10 "${_g84_holder#*\"b\":}"
+  g84_lost "84v: a reply-shaped object in an array, with the start of the reply missing,"
+  g84_mixed v11 "{\"data\":{\"id\":9,${_g84_holder#*\"data\":\{\"id\":9,}"
+  g84_lost "84v: a reply that starts exactly at such an object"
+  g84_mixed v12 "$(printf '%s' "${_g84_holder%?}" | sed 's/},{"data"/},#{"data"/' | tr '#' '\n')"
+  g84_lost "84v: a cut-off reply wrapped so that such an object starts a line"
+  g84_mixed v13 "[$G84_REPLY]"
+  g84_lost "84v: a reply inside an array"
+  g84_mixed v14 '{"claim_id":777,"identifier":"W9001","error":null}'
+  g84_lost "84v: a summary with a claim id and a null error"
+  g84_mixed v15 '{"claim_id":777,"error":"x"}'
+  g84_lost "84v: a summary with a claim id and an error"
+  for _g84_none in null false '""' '[]' '{}'; do
+    g84_mixed v16 "{\"errors\":$_g84_none}"
+    g84_lost "84v: an errors member of $_g84_none"
+  done
+  g84_mixed v17 $'{"error":"no_tasks"}\n{"id":4242,"claim_id":777}'
+  g84_lost "84v: a refusal followed by a retry that cannot be read"
+  for _g84_none in 4242 true '{}'; do
+    g84_mixed v18 "$_g84_none"
+    g84_lost "84v: a lone $_g84_none"
+  done
+  g84_mixed v5 ""
+  g84_lost "84v: a claim with no output"
+  g84_mixed v9 "$(printf '{"a":{\n%.0s' $(seq 1 3000))"$'\n'"$G84_REPLY"
+  g84_lost "84v: thousands of unfinished objects, given up on rather than read to the end each time,"
+  g84_mixed v20 "$(printf '{"a":{"b":1}\n%.0s' $(seq 1 3000))"$'\n{"a" x\n'"$G84_REPLY"
+  g84_lost "84v: thousands of objects that all break at one far line, given up on too,"
+  g84_mixed v21 '{"data":[{"id":5}]}'
+  g84_lost "84v: a list of one task"
+  g84_mixed v6 "curl: (6) Could not resolve host"
+  g84_lost "84v: output with no JSON"
+  g84_mixed v7 "$G84_REPLY"$'\n'"${G84_REPLY/777/778}"
+  g84_lost "84v: two different claim replies"
+  g84_mixed v8 "${G84_REPLY/4242/5151}"$'\n'"$G84_REPLY"
+  g84_lost "84v: two replies for different tasks"
+  assert_eq "84v: and two replies never leave two task ids in the cache" "" "$G84_CACHE"
+
+  g84_mixed v19 "$(printf '%s' "$G84_REPLY" | jq -c .data)"
+  assert_eq "84v: the task without its envelope saves the task but no claim id, and warns" "TASK_ID='4242' |.task-W9001.json |yes" \
+    "$(printf '%s\n' "$G84_CACHE" | grep -E '^TASK_(CLAIM_)?ID=' | tr '\n' ' ')|$G84_TASKS|$(g84_warned)"
+
+  # 84w: an earlier call's response never supplies the id.
+  g84_mixed w1 "" '{"data":{"id":5151,"identifier":"W9002","title":"old"},"claim_id":888}'
+  g84_lost "84w: a stale saved response for another task"
+  g84_mixed w2 "${G84_REPLY%\"hook\"*}" "$G84_REPLY"
+  g84_lost "84w: a cut-off reply beside a saved copy"
+  g84_mixed w3 "$G84_LISTING"$'\n'"$G84_REPLY" "" 777
+  g84_lost "84w: an earlier claim's reply printed by a claim that gave none"
+  g84_mixed w6 "$G84_REPLY" "" 777
+  g84_lost "84w: the same reply printed on its own"
+  g84_mixed w4 "$G84_REPLY"$'\n{"error":"no_tasks"}'
+  g84_lost "84w: an earlier reply printed before this claim's error"
+  g84_mixed w5 "notes"$'\n'"Full output saved to: $G84_DIR/large.txt"
+  g84_lost "84w: a file notice the command printed itself"
+
+  # 84x: nothing to warn about.
+  g84_mixed x1 "$G84_REPLY_OLD"
+  assert_eq "84x: an older server's reply saves the task, no claim id, and prints no warning" "TASK_ID='4242' |.task-W9001.json |no" \
+    "$(printf '%s\n' "$G84_CACHE" | grep -E '^TASK_(CLAIM_)?ID=' | tr '\n' ' ')|$G84_TASKS|$(g84_warned)"
+  g84_mixed x2 "$G84_LISTING"$'\n'"$G84_REPLY_OLD"
+  assert_eq "84x: nor does it with a listing before it" "TASK_ID='4242' |.task-W9001.json |no" \
+    "$(printf '%s\n' "$G84_CACHE" | grep -E '^TASK_(CLAIM_)?ID=' | tr '\n' ' ')|$G84_TASKS|$(g84_warned)"
+  g84_mixed x3 '{"error":"no_tasks"}'
+  assert_eq "84x: a refused claim prints no warning" "0|no|" "$G84_RC|$(g84_warned)|$G84_CACHE"
+  g84_mixed x4 "$G84_LISTING"$'\n{"error":"no_tasks"}409'
+  assert_eq "84x: nor a refused claim among other text" "0|no|" "$G84_RC|$(g84_warned)|$G84_CACHE"
+  g84_mixed x5 '{"errors":[""]}'
+  assert_eq "84x: nor a refusal whose errors are a list of one empty text" "0|no|" "$G84_RC|$(g84_warned)|$G84_CACHE"
+
+  # 84y: the warning is one fixed line, beside the section's own result.
+  g84_mixed y1 "secret_reply_text $G84_TOKEN $G84_API"
+  assert_eq "84y: the warning holds no reply text, token or URL" "0" \
+    "$(printf '%s\n%s\n' "$G84_MOUT" "$G84_MERR" | grep -cE "secret_reply_text|$G84_TOKEN|http|127\\.0\\.0\\.1")"
+  assert_eq "84y: it is one line on stdout and nothing on stderr" "1|" \
+    "$(printf '%s\n' "$G84_MOUT" | wc -l | tr -d ' ')|$G84_MERR"
+  assert_contains "84y: it says what is lost and how to repair it" \
+    "no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it" "$G84_MOUT"
+  assert_contains "84y: and that only a whole number may be saved by hand" "only if it is a whole number (digits only)" "$G84_MOUT"
+  G84_WARN_OUT="$G84_MOUT"
+  g84_mixed y2 "${G84_REPLY/777/\"777; rm -rf\"}"
+  assert_eq "84y: a claim id that is not a whole number is lost aloud too" "no|yes" \
+    "$(printf '%s\n' "$G84_CACHE" | grep -q '^TASK_CLAIM_ID=' && echo yes || echo no)|$(g84_warned)"
+  for _g84_sec in 'true:0' 'false:2'; do
+    G84_D=$(g84_proj y3)
+    printf '## before_doing\n```bash\n%s\n```\n' "${_g84_sec%:*}" > "$G84_D/.stride.md"
+    G84_MOUT=$(CLAUDE_PROJECT_DIR="$G84_D" bash "$HOOK_SCRIPT" post < "$G84_DIR/mixed.in" 2> "$G84_DIR/mixed.err"); G84_RC=$?
+    G84_MERR=$(cat "$G84_DIR/mixed.err")
+    assert_eq "84y: a section of '${_g84_sec%:*}' keeps its result and exit code beside the warning" \
+      "${_g84_sec#*:}|before_doing|yes" "$G84_RC|$(printf '%s' "$G84_MOUT" | jq -r .hook 2>/dev/null)|$(g84_warned)"
+  done
+
+  # 84z: the PowerShell twin gives the same result and the same warning.
+  if command -v pwsh > /dev/null 2>&1; then
+    g84_mixed z1 "secret_reply_text" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "84z: the twin's warning is byte-identical" "$G84_WARN_OUT|" "$G84_MOUT|$G84_MERR"
+    g84_mixed z2 "$G84_LISTING"$'\n'"${G84_REPLY/\"status\"/\"complexity\":\"small\",\"priority\":\"high\",\"status\"}" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    g84_saved "84z: the twin, for a listing before the reply,"
+  else
+    echo "  SKIP: 84z: pwsh missing -- the cross-script comparison needs it"
+  fi
+  g84_reset
+
   kill "$G84_SRV_PID" 2>/dev/null
   wait "$G84_SRV_PID" 2>/dev/null
 fi

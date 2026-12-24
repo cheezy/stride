@@ -23,6 +23,19 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Fixed
+
+- **A claim keeps its claim id when the command prints other text** (D511). The claim hook read the command's whole output as one JSON document, so a directory listing before the curl, or a line after it, lost the claim id, the `.stride/.task-<IDENTIFIER>.json` file and the attachments with no warning. The claim then sent no heartbeats and no step events and could expire during the work. The hook now takes the one claim reply out of that call's own output, also when the harness moved a large output to a file. It never uses a response saved by an earlier call, nor an object inside a reply that lost its beginning or end, and the check that the reply's task is the one being recorded is unchanged. `stride-hook.ps1` does the same.
+- **A claim that ends without its id says so** (D511). When there is no reply, a cut-off one, or two that differ, the hook adds one fixed line to its JSON result (`additionalContext` and `systemMessage`, and stderr when the `before_doing` section failed): what the claim loses and how to repair it. It quotes no reply text, token or URL, and never fails the claim. An older server's reply with no `claim_id`, and a refused claim, print nothing.
+- Two claim replies in one output no longer put two task ids in one `TASK_ID` value (D511).
+- `stride-hook.ps1` no longer stops with an error, skipping the `before_doing` section, when a claim command prints only a number or `true`, or its reply is `{}` (D511).
+
+### Changed
+
+- `stride-claiming-tasks` has a fifth curl rule: the claim command prints nothing but the reply (D511). `docs/porting-live-reporting.md` gives ports the rules for finding the reply.
+
 ## [1.101.0] - 2026-12-23
 
 ### Added

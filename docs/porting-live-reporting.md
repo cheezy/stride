@@ -88,6 +88,27 @@ value that is not a positive integer writes no key. Read the cache the way
 outside quotes, so a forged `TASK_ID=` line inside a multi-line task description
 is ignored, and the last record wins.
 
+A claim command can print other text around the reply, such as a directory
+listing before the curl (D511). Parsing the whole output as one JSON document
+then loses the id with no error, so:
+
+- Look for the reply inside this call's own output: a top-level JSON object with
+  a numeric `data.id` and either a numeric `claim_id` or a `hook` named
+  `before_doing`. Keep its own bytes; do not re-serialise it.
+- Never take an object from inside a broken or cut-off one, whichever end is
+  missing. A task's own text can hold JSON shaped like a claim reply. A nested
+  object follows `:`, `,` or `[` with only JSON punctuation back to the last
+  string, and is followed by `,`, `]` or `}`; refuse an object with either mark.
+- The same reply printed twice is one reply. Two that differ, an error body after
+  the reply, or a reply whose `claim_id` is already the cached one, save nothing.
+- Never fall back to a response file an earlier call may have written.
+- When a claim ends without a saved id, tell the agent in one fixed line that
+  quotes no reply text, token or URL. Say nothing for an older server's reply
+  with no `claim_id`, or for the server's error body when that comes last. A
+  bare task with no `data` around it, or an `error` that is null or empty, is
+  neither, and warns. `stride` keeps the text in
+  `STRIDE_CLAIM_WARNING`.
+
 ## 5. Timing: the 60-second rule
 
 - `.stride/.heartbeat-last` holds the Unix time of the last post. A heartbeat is

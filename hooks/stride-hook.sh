@@ -6513,6 +6513,246 @@ capture_canonical_response() {
   printf '%s' "$_payload" > "$RESPONSE_FILE" 2>/dev/null || true
 }
 
+# --- (D511) The claim reply inside a claim command's mixed output ---
+# A claim command can print more than the reply: a directory listing before the
+# curl, an `echo` after it, a `-w` status code. The claim branch reads this
+# call's output as ONE JSON document, so any other text used to lose the claim
+# id, the task file and the attachments without a word. These helpers find the
+# reply in that output before anything reads it. They read only what THIS call
+# printed (or the file the harness itself moved that output to), never the
+# canonical response file, which survives across calls (D226).
+
+# One line, fixed text: it never quotes the reply, the token or the URL. Kept
+# byte-identical to $script:StrideClaimWarning in stride-hook.ps1.
+STRIDE_CLAIM_WARNING="Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, check that TASK_ID in .stride-env-cache is this task's id, then append TASK_CLAIM_ID='<claim_id>' there with the claim_id from this claim's own reply, only if it is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+
+# Prints every top-level JSON object in the text on stdin, raw, one per line,
+# and a line `!cut` when an object is broken or never closes. The text is read
+# as records separated by `"`, so string contents are skipped whole and only the
+# short runs between strings are walked: linear in the size of the output.
+#
+# The output is untrusted, and a task's own text can hold JSON shaped like a
+# claim reply, so an object INSIDE a broken or cut-off one must never be taken
+# for a top-level one. In JSON a nested object always follows `:`, `,` or `[`,
+# with nothing but JSON punctuation back to the last string, and is always
+# followed by `,`, `]` or `}`. An object with either mark is refused, wherever
+# the output starts, so a reply that lost its beginning gives nothing. After one
+# refusal only an object at the start of a line counts.
+#
+# A newline between tokens becomes a space, which JSON treats the same; every
+# number and string keeps its own bytes. jq judges the result, not this scan.
+claim_json_objects() {
+  LC_ALL=C awk '
+    BEGIN { RS = "\""; FS = "\001" }
+    { P[NR] = $0 }
+    # Whether the string part k ends in an escaped quote.
+    function escaped(k,   n, t) {
+      t = P[k]; n = length(t)
+      while (n > 0 && substr(t, n, 1) == "\\") n--
+      return (length(t) - n) % 2
+    }
+    # Walks the object whose first key opens after part i. Returns the part it
+    # closes in (and the offset in ENDPOS), 0 when it is not JSON, -1 when the
+    # text ends first. k, a global, is left at the last part it read.
+    function walk(i,   d, j, n, c, t) {
+      d = 1; k = i
+      while (1) {
+        # A string: parts k+1 on, up to the first quote that is not escaped.
+        for (k++; k < N; k++) {
+          if (index(P[k], "\n")) return 0
+          if (!escaped(k)) break
+        }
+        if (k >= N) return -1
+        k++
+        t = P[k]
+        if (t !~ /^[ \t\r\n]*[]:,}]/) return (k == N && t ~ /^[ \t\r\n]*$/) ? -1 : 0
+        n = length(t)
+        for (j = 1; j <= n; j++) {
+          c = substr(t, j, 1)
+          if (c == "{" || c == "[") d++
+          else if (c == "}" || c == "]") { if (--d == 0) { ENDPOS = j; return k } }
+          else if (c !~ /[-+0-9.eEtrufalsn:, \t\r\n]/) return 0
+        }
+        if (k >= N) return -1
+        if (t !~ /[{,:[][ \t\r\n]*$/) return 0
+      }
+    }
+    function flat(t) { gsub(/[\r\n]/, " ", t); return t }
+    END {
+      N = NR; i = 1; strict = 0
+      while (i < N) {
+        if (match(P[i], /[{][ \t\r\n]*$/)) {
+          pre = substr(P[i], 1, RSTART - 1); from = RSTART
+          line_start = (pre == "") ? (i == 1) : (substr(pre, length(pre), 1) == "\n")
+          nested = (pre ~ /(:|,|\[)[ \t\r\n]*$/ && pre ~ /^[][{},:+0-9.eEtrufalsn \t\r\n-]*$/)
+          if (nested) { strict = 1; print "!cut" }
+          else if (line_start || !strict) {
+            r = walk(i)
+            if (r > 0 && substr(P[r], ENDPOS + 1) ~ /^[ \t\r\n]*[]},:]/) {
+              strict = 1; print "!cut"
+              P[r] = substr(P[r], ENDPOS + 1); i = r
+              continue
+            }
+            if (r > 0) {
+              printf "%s", flat(substr(P[i], from))
+              for (j = i + 1; j < r; j++) printf "\"%s", flat(P[j])
+              printf "\"%s\n", flat(substr(P[r], 1, ENDPOS))
+              P[r] = substr(P[r], ENDPOS + 1); i = r
+              continue
+            }
+            strict = 1
+            print "!cut"
+            # A failed walk may read far, so stop once such walks have read
+            # the text 20 times over: it holds no reply worth the time.
+            spent += k - i
+            if (spent > 20 * N) exit
+          }
+        }
+        i++
+      }
+    }
+  ' 2>/dev/null
+}
+
+# Reads a claim command's whole output on stdin. The first line of the result
+# is one word, and the raw JSON follows for the first three:
+#   reply       a claim reply that carries a claim_id
+#   reply-old   a claim reply with none (an older server)
+#   refused     the server's error body: nothing was claimed
+#   unreadable  no reply, a cut-off one, or two that differ
+# A leading `clean ` says the output was that one document and nothing else.
+classify_claim_output() {
+  local _text _kind
+  _text=$(cat)
+  # An error member that is null, false or empty reports no error. A bare task
+  # (`jq .data`) lost its claim id on the way here; an older server never sent
+  # one, but does wrap the task in `data`.
+  _kind=$(printf '%s' "$_text" | jq -rs '
+    def failed: [.error, .errors] | any(. != null and . != false and . != "" and . != [] and . != {});
+    if length != 1 then "mixed"
+    else .[0]
+      | if type != "object" then "unreadable"
+        elif ((.data? | objects | .id) // .id) != null and .claim_id != null then "reply"
+        elif ((.data? | objects | .id) // null) != null then "reply-old"
+        elif .id == null and .claim_id == null and failed then "refused"
+        else "unreadable" end
+    end' 2>/dev/null) || _kind="mixed"
+  if [ "$_kind" != "mixed" ]; then
+    printf 'clean %s\n%s' "$_kind" "$_text"
+    return 0
+  fi
+  # Mixed output is judged more strictly than a lone document: only the
+  # envelope a claim answers with counts, so a bare task or another endpoint's
+  # response printed beside it does not. The same reply printed twice is one
+  # reply. An error body after the reply means the reply is not this call's.
+  # Refused needs that body to come last: what follows one may be a retry.
+  printf '%s' "$_text" | claim_json_objects | jq -Rnr '
+    def failed: [.error, .errors] | any(. != null and . != false and . != "" and . != [] and . != {});
+    [inputs | . as $raw
+      | if $raw == "!cut" then {cut: true}
+        else (try fromjson catch {}) | objects
+          | if (.data | type) == "object" and (.data.id | type) == "number"
+               and ((.claim_id | type) == "number"
+                    or ((.hook | type) == "object" and .hook.name == "before_doing"))
+            then {raw: $raw, reply: true, key: [.data.id, .claim_id]}
+            elif .claim_id == null and failed then {raw: $raw, err: true}
+            else {other: true} end
+        end] as $all
+    | [$all[] | select(.reply)] as $r
+    | ([$all[] | select(.reply or .err)] | last // {}) as $last
+    | if ($r | length) > 0 and ($r | map(.key) | unique | length) == 1 and ($last.err | not)
+      then (if $r[0].key[1] == null then "reply-old" else "reply" end), $r[0].raw
+      elif ($r | length) == 0 and ($all | last // {}).err and ([$all[] | select(.cut)] | length) == 0
+      then "refused", $last.raw
+      else "unreadable" end' 2>/dev/null || printf 'unreadable\n'
+}
+
+# Prints the path of the file the harness moved this call's large output to, or
+# nothing. Only a notice that OPENS the output is believed: the same words
+# further down are something the command printed.
+claim_persisted_output_file() {
+  local _path
+  _path=$(printf '%s\n' "$1" | awk '
+    /^[ \t\r]*$/ || /^[ \t]*<persisted-output>[ \t\r]*$/ { next }
+    { if ($0 ~ /^[ \t]*(Output too large[^\/]*)?Full output saved to: *"?\//) {
+        sub(/^[^\/]*/, ""); sub(/"?[ \t\r]*$/, ""); print }
+      exit }' 2>/dev/null)
+  [ -n "$_path" ] && [ -f "$_path" ] && printf '%s' "$_path"
+  return 0
+}
+
+# Replaces this call's output in $INPUT with $1, one JSON document or nothing,
+# so every later reader sees that alone. Fails without touching $INPUT. Never
+# call it in a pipeline: the subshell would keep the new $INPUT to itself.
+set_claim_output() {
+  local _new
+  _new=$({ printf '%s\n' "$INPUT"; printf '%s' "$1" | jq -Rs .; } | jq -cs \
+    'if length == 2 then .[1] as $out | .[0] | .tool_response = {stdout: $out} else error("input") end' 2>/dev/null) || return 1
+  [ -n "$_new" ] && INPUT="$_new"
+}
+
+# Sets CLAIM_OUTPUT_KIND to one of classify_claim_output's words and, when the
+# reply was surrounded by other text, leaves $INPUT holding the reply alone.
+# The identity gate below is untouched: it still decides whether the reply's
+# task is the one being recorded.
+CLAIM_OUTPUT_KIND=""
+normalize_claim_output() {
+  local _text _file _found _kind _raw _known
+  CLAIM_OUTPUT_KIND="unreadable"
+  [ "${HAS_JQ:-false}" = "true" ] || return 0
+  _text=$(unwrap_tool_response "$INPUT")
+  [ -n "$_text" ] || return 0
+  _file=$(claim_persisted_output_file "$_text")
+  [ -z "$_file" ] || _text=$(cat "$_file" 2>/dev/null) || return 0
+  _found=$(printf '%s' "$_text" | classify_claim_output)
+  _kind=${_found%%$'\n'*}
+  _raw=${_found#*$'\n'}
+  case "$_kind" in
+    reply | "clean reply")
+      # A new claim always has a new id. The id the cache already holds means
+      # the command printed an earlier claim's reply and none of its own.
+      _known=$(stride_heartbeat_read_cache | sed -n 2p)
+      if [ -n "$_known" ] && [ "$(printf '%s' "$_raw" | jq -r .claim_id 2>/dev/null)" = "$_known" ]; then
+        _kind="unreadable"
+      fi ;;
+  esac
+  case "$_kind" in
+    "clean "*)
+      CLAIM_OUTPUT_KIND=${_kind#clean }
+      # The whole output is one document already; only a persisted one moves.
+      [ -z "$_file" ] || set_claim_output "$_raw" || :
+      return 0 ;;
+  esac
+  case "$_kind" in
+    reply | reply-old | refused) ;;
+    *) _kind="unreadable"; _raw="" ;;
+  esac
+  # Several documents in one output read as one stream further down, which put
+  # two task ids in one cache value: with no reply to keep, nothing is kept and
+  # the canonical response file supplies the identity, as for a cut-off reply.
+  set_claim_output "$_raw" || _kind="unreadable"
+  CLAIM_OUTPUT_KIND="$_kind"
+}
+
+# Whether this claim ends without its id in the env cache. An older server's
+# reply has none to save and a refused claim has nothing to report on.
+claim_id_was_lost() { # $1 = the claim id read from the reply, or empty
+  case "$CLAIM_OUTPUT_KIND" in reply-old | refused) return 1 ;; esac
+  [ -n "$1" ] && [ "$(stride_heartbeat_read_cache | sed -n 2p)" = "$1" ] && return 1
+  return 0
+}
+
+# Prints the section's JSON with the warning added at the root, or the warning
+# alone when no section printed. Spliced as text so it also works without jq.
+add_claim_warning_json() { # $1 = the section's JSON, or empty
+  local _head
+  _head='{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"'"$STRIDE_CLAIM_WARNING"'"},"systemMessage":"'"$STRIDE_CLAIM_WARNING"'"'
+  case "$1" in
+    "{"*) printf '%s,%s' "$_head" "${1#\{}" ;;
+    *) printf '%s}' "$_head" ;;
+  esac
+}
+
 # --- After-goal detection (W504) ---
 # Inspects the response payload for an `after_goal` entry in the response's
 # `hooks` array. The server bundles after_goal alongside before_review (post +
@@ -8040,6 +8280,8 @@ export HOOK_NAME
 # stdout is truncated (leaves any out-of-band tee/--output copy intact) or when
 # this is a pre-phase call with no tool_response yet.
 if [ "$PHASE" = "post" ]; then
+  # (D511) First take the claim reply out of whatever else the command printed.
+  [ "$HOOK_NAME" != "before_doing" ] || normalize_claim_output
   capture_canonical_response "$INPUT"
 fi
 
@@ -8386,6 +8628,13 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
     fi
   fi
 
+  # (D511) Say so when this claim ends without its id: TASK_ID can still look
+  # right (it may come from the canonical response file), which hid the loss.
+  CLAIM_WARNING_DUE=false
+  if [ "$PHASE" = "post" ] && claim_id_was_lost "$_claim_id"; then
+    CLAIM_WARNING_DUE=true
+  fi
+
   # A claim always opens a new task window: clear the previous task's
   # snapshot, upload state (W1094 — a stale 2xx would suppress the
   # before_review self-heal retry), and dirty baseline unconditionally.
@@ -8633,6 +8882,18 @@ finalize_before_doing
 if [ "$PHASE" = "post" ] && [ "$HOOK_NAME" = "before_doing" ] \
    && [ "${TASK_IDENTITY_REFRESHED:-0}" = "1" ]; then
   download_task_attachments "${ATTACHMENT_TASK_JSON:-}" > /dev/null || true
+fi
+
+# (D511) Stdout is one JSON document, so the warning joins the section's. The
+# harness reads that JSON only when the hook exits 0, so a failed section also
+# puts the line on stderr, and so does one that already printed its own JSON.
+if [ "${CLAIM_WARNING_DUE:-false}" = "true" ]; then
+  if [ "${PRIMARY_UNREDIRECTED:-false}" != "true" ]; then
+    PRIMARY_JSON=$(add_claim_warning_json "$PRIMARY_JSON")
+  fi
+  if [ "$PRIMARY_RC" -ne 0 ] || [ "${PRIMARY_UNREDIRECTED:-false}" = "true" ]; then
+    printf 'stride-hook: %s\n' "$STRIDE_CLAIM_WARNING" >&2
+  fi
 fi
 
 if [ "$PRIMARY_RC" -ne 0 ]; then

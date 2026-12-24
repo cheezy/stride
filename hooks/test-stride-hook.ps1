@@ -14802,7 +14802,11 @@ function Wait-G52 {
     return (Get-G52Count)
 }
 function Get-G52Quiet { Start-Sleep -Milliseconds 2500; return (Get-G52Count) }
-function Get-G52Last { (@(Get-Content -LiteralPath $g52Log))[-1] | ConvertFrom-Json }
+# With no request logged, an empty one: the assertion then fails, not the suite.
+function Get-G52Last {
+    if (-not (Test-Path -LiteralPath $g52Log)) { return [PSCustomObject]@{ path = ''; body = '{}' } }
+    (@(Get-Content -LiteralPath $g52Log))[-1] | ConvertFrom-Json
+}
 function Reset-G52 { param([string]$Ctl = '202 0') Set-Content -LiteralPath $g52Log -Value $null; Remove-Item -Force $g52Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g52Ctl -Value $Ctl -NoNewline }
 function Invoke-G52 {
     param([string]$Dir, [string]$Stdin = '', [string]$Phase = 'heartbeat')
@@ -15087,6 +15091,159 @@ $null = Wait-G52File (Join-Path $g52D '.stride/.heartbeat-notice')
 Assert-Eq "52s: the notice holds the task:claim pair and the code" "4242:777 claim_expired`n" ([IO.File]::ReadAllText((Join-Path $g52D '.stride/.heartbeat-notice')))
 $g52R = Invoke-G52 $g52D -Phase 'heartbeat-post'
 Assert-Eq "52s: the stop message is the bash twin's bytes, LF only" "False|$g52StopJson`n" "$($g52R.Stdout.Contains([string][char]13))|$($g52R.Stdout)"
+Reset-G52
+
+# ---------------------------------------------------------------------
+# D511: the claim id survives other text in the claim command's output
+# (mirrors bash 84u-84y; the byte comparison of the warning is bash 84z)
+# ---------------------------------------------------------------------
+Reset-G52
+$g52Warning = 'Stride: the hook could not save a claim id from this claim command.'
+$g52Reply = '{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","complexity":"small","priority":"high","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
+$g52ReplyOld = $g52Reply.Replace(',"claim_id":777', '')
+$g52CutReply = $g52Reply.Substring(0, $g52Reply.IndexOf('"hook"'))
+$g52Plant = '{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+$g52Listing = "total 8`n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json`n`"odd name {.txt"
+$g52Stale = '{"data":{"id":5151,"identifier":"W9002","title":"old","status":"x","complexity":"small","priority":"low"},"claim_id":888}'
+$g52Large = Join-Path $g52Dir 'large.txt'
+[IO.File]::WriteAllText($g52Large, "$g52Listing`n$g52Reply`n")
+
+# One claim against a fresh project, summed up on one line: exit code, the
+# cached task and claim id, the task files, and whether the warning came out
+# (yes only when stdout is one JSON document that carries it, and stderr repeats
+# it exactly when the hook failed).
+function Invoke-G52Mixed {
+    param([string]$Name, [string]$Stdout, [string]$Saved = '', [string]$Known = '')
+    $script:g52D = New-G52Project $Name
+    $cache = Join-Path $script:g52D '.stride-env-cache'
+    Remove-Item -Force $cache
+    [IO.File]::WriteAllText((Join-Path $script:g52D '.stride/.step-sent.4242.777.claim'), '')
+    if ($Saved) { [IO.File]::WriteAllText((Join-Path $script:g52D '.stride/.last-api-response.json'), $Saved) }
+    if ($Known) { [IO.File]::WriteAllText($cache, "TASK_ID='4242'`nTASK_CLAIM_ID='$Known'`n") }
+    $script:g52In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g52Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $Stdout } } | ConvertTo-Json -Compress -Depth 5
+    $script:g52R = Invoke-HookScript -InputJson $script:g52In -Phase 'post' -ProjectDir $script:g52D
+    return (Get-G52Summary)
+}
+function Get-G52Summary {
+    $cache = Join-Path $script:g52D '.stride-env-cache'
+    $script:g52Cache = if (Test-Path $cache) { [IO.File]::ReadAllText($cache) } else { '' }
+    $ids = @($script:g52Cache -split "`n" | Where-Object { $_ -cmatch '^TASK_(CLAIM_)?ID=' }) -join ' '
+    $files = @(Get-ChildItem -Force -LiteralPath (Join-Path $script:g52D '.stride') -Filter '.task-*' | ForEach-Object { $_.Name }) -join ' '
+    $out = $script:g52R.Stdout
+    $warned = 'no'
+    if (($out + $script:g52R.Stderr).Contains($g52Warning)) {
+        $warned = 'partly'
+        try {
+            $doc = $out | ConvertFrom-Json
+            if ($doc.systemMessage.StartsWith($g52Warning) -and $doc.systemMessage -ceq $doc.hookSpecificOutput.additionalContext -and
+                ($script:g52R.Stderr.Contains("stride-hook: $g52Warning") -eq ($script:g52R.ExitCode -ne 0))) { $warned = 'yes' }
+        } catch { }
+    }
+    return "$($script:g52R.ExitCode)|$ids|$files|$warned"
+}
+$g52Saved = "0|TASK_ID='4242' TASK_CLAIM_ID='777'|.task-W9001.json|no"
+
+# 52u: other text around the reply.
+Assert-Eq "52u: a reply on its own saves the claim id, the task and the task file" $g52Saved (Invoke-G52Mixed 'u1' $g52Reply)
+$g52CleanCache = $g52Cache
+# One value by its key, read as text: under strict mode a missing property would
+# stop the suite where a failed assertion is wanted.
+function Get-G52Json { param([string]$Json, [string]$Key) return [regex]::Match($Json, '"' + $Key + '":\s*"?(\w+)').Groups[1].Value }
+function Get-G52TaskFile { Get-Content -Raw -LiteralPath (Join-Path $g52D '.stride/.task-W9001.json') -ErrorAction SilentlyContinue }
+$g52CleanTask = Get-G52TaskFile
+Assert-Eq "52u: so does a directory listing before the reply" $g52Saved (Invoke-G52Mixed 'u2' "$g52Listing`n$g52Reply")
+Assert-Eq "52u: with the same env cache and task file as the reply on its own" "$g52CleanCache|$g52CleanTask" "$g52Cache|$(Get-G52TaskFile)"
+Remove-Item -Force (Join-Path $g52D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+Reset-G52
+$null = Invoke-G52 $g52D
+$null = Wait-G52 1
+$g52L = Get-G52Last
+Assert-Eq "52u: and the next tool call posts a heartbeat for that claim" '/api/tasks/4242/activity 777' "$($g52L.path) $(Get-G52Json $g52L.body 'claim_id')"
+Reset-G52
+Remove-Item -Force (Join-Path $g52D '.stride-env-cache'), (Join-Path $g52D '.stride/.step-sent.4242.777.claim') -ErrorAction SilentlyContinue
+$null = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
+$null = Wait-G52 1
+$g52L = Get-G52Last
+Assert-Eq "52u: and its claim step event is sent" 'claim 777' "$(Get-G52Json $g52L.body 'step') $(Get-G52Json $g52L.body 'claim_id')"
+$g52Pretty = ($g52Reply | ConvertFrom-Json | ConvertTo-Json -Depth 10) -replace "`r", ''
+$g52Nested = '{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+$g52Holder = $g52Reply.Replace('"n":1.50', '"l":[{"b":"c"},' + $g52Nested + ']')
+foreach ($g52Case in @(
+        @('u11', 'a tag before a reply whose task text holds JSON shaped like another reply', "say `"x`" [claim] $g52Holder"),
+        @('u12', 'a null error printed after the reply', "$g52Reply`n{`"ok`":true,`"error`":null}"),
+        @('u13', 'empty objects printed before the reply', "{`"data`":{},`"hook`":{}}`n{}`n$g52Reply"),
+        @('u3', 'text after the reply', "$g52Reply`ndone `"ok`" {`n"),
+        @('u4', "text on the reply's own line", "Reply: ${g52Reply}200"),
+        @('u5', 'an indented reply between two lines', "x`n$g52Pretty`nend"),
+        @('u6', 'other JSON before the reply', "{`"ok`":true}`n[1,2]`n{`"data`":{`"id`":5,`"identifier`":`"W5`",`"title`":`"a task`"}}`n$g52Reply"),
+        @('u7', 'an unfinished JSON file before the reply', "{`n  `"a`": 1,`n  `"b`": {`n$g52Reply"),
+        @('u8', 'the same reply printed twice', "$g52Reply`n$g52Reply"),
+        @('u9', "a listing beside an earlier claim's saved response", "$g52Listing`n$g52Reply", $g52Stale),
+        @('u10', 'output the harness moved to a file', "<persisted-output>`nOutput too large (46.2KB). Full output saved to: $g52Large`n`nPreview (first 2KB):`ntotal 8"))) {
+    Assert-Eq "52u: $($g52Case[1]) saves the claim id, the task and the task file" $g52Saved (Invoke-G52Mixed $g52Case[0] $g52Case[2] $(if ($g52Case.Count -gt 3) { $g52Case[3] } else { '' }))
+}
+
+# 52v and 52w: a reply that cannot be read, and an earlier call's response that
+# never supplies the id. The second field of the expected line is the task the
+# saved response names, which is the identity a cut-off reply has always left.
+foreach ($g52Case in @(
+        @('v1', 'a cut-off reply', $g52CutReply, '', '', ''),
+        @('v2', 'a reply-shaped object inside a cut-off reply', $g52Plant, '', '', ''),
+        @('v3', 'the same with text after the cut', "$g52Plant`nDone `"x`"`n", '', '', ''),
+        @('v4', 'the same with the start of the reply missing', $g52Plant.Substring($g52Plant.IndexOf('4242,') + 5), '', '', ''),
+        @('v10', 'a reply-shaped object in an array, with the start of the reply missing,', $g52Holder.Substring($g52Holder.IndexOf('"b":') + 4), '', '', ''),
+        @('v11', 'a reply that starts exactly at such an object', $g52Holder.Substring($g52Holder.IndexOf($g52Nested)), '', '', ''),
+        @('v12', 'a cut-off reply wrapped so that such an object starts a line', $g52Holder.Replace($g52Nested, "`n$g52Nested").TrimEnd('}'), '', '', ''),
+        @('v13', 'a reply inside an array', "[$g52Reply]", '', '', ''),
+        @('v14', 'a summary with a claim id and a null error', '{"claim_id":777,"identifier":"W9001","error":null}', '', '', ''),
+        @('v15', 'a summary with a claim id and an error', '{"claim_id":777,"error":"x"}', '', '', ''),
+        @('v16', 'an errors member of null', '{"errors":null}', '', '', ''),
+        @('v16', 'an errors member of false', '{"errors":false}', '', '', ''),
+        @('v16', 'an errors member of ""', '{"errors":""}', '', '', ''),
+        @('v16', 'an errors member of []', '{"errors":[]}', '', '', ''),
+        @('v16', 'an errors member of {}', '{"errors":{}}', '', '', ''),
+        @('v17', 'a refusal followed by a retry that cannot be read', "{`"error`":`"no_tasks`"}`n{`"id`":4242,`"claim_id`":777}", '', '', ''),
+        @('v18', 'a lone 4242', '4242', '', '', ''),
+        @('v18', 'a lone true', 'true', '', '', ''),
+        @('v18', 'a lone {}', '{}', '', '', ''),
+        @('v5', 'a claim with no output', '', '', '', ''),
+        @('v9', 'thousands of unfinished objects, given up on rather than read to the end each time,', ("{`"a`":{`n" * 3000 + $g52Reply), '', '', ''),
+        @('v20', 'thousands of objects that all break at one far line, given up on too,', ("{`"a`":{`"b`":1}`n" * 3000 + "{`"a`" x`n$g52Reply"), '', '', ''),
+        @('v21', 'a list of one task', '{"data":[{"id":5}]}', '', '', ''),
+        @('v6', 'output with no JSON', 'curl: (6) Could not resolve host', '', '', ''),
+        @('v7', 'two different claim replies', "$g52Reply`n$($g52Reply.Replace('777', '778'))", '', '', ''),
+        @('v8', 'two replies for different tasks', "$($g52Reply.Replace('4242', '5151'))`n$g52Reply", '', '', ''),
+        @('w1', 'a stale saved response for another task', '', $g52Stale, '', "TASK_ID='5151'"),
+        @('w2', 'a cut-off reply beside a saved copy', $g52CutReply, $g52Reply, '', "TASK_ID='4242'"),
+        @('w3', "an earlier claim's reply printed by a claim that gave none", "$g52Listing`n$g52Reply", '', '777', "TASK_ID='4242'"),
+        @('w6', 'the same reply printed on its own', $g52Reply, '', '777', "TASK_ID='4242'"),
+        @('w4', "an earlier reply printed before this claim's error", "$g52Reply`n{`"error`":`"no_tasks`"}", '', '', ''),
+        @('w5', 'a file notice the command printed itself', "notes`nFull output saved to: $g52Large", '', '', ''))) {
+    Assert-Eq "52$($g52Case[0][0]): $($g52Case[1]) saves no claim id or task file, and warns" "0|$($g52Case[5])||yes" (Invoke-G52Mixed $g52Case[0] $g52Case[2] $g52Case[3] $g52Case[4])
+}
+
+Assert-Eq "52v: the task without its envelope saves the task but no claim id, and warns" "0|TASK_ID='4242'|.task-W9001.json|yes" (Invoke-G52Mixed 'v19' (($g52Reply | ConvertFrom-Json).data | ConvertTo-Json -Compress -Depth 5))
+
+# 52x: nothing to warn about.
+Assert-Eq "52x: an older server's reply saves the task, no claim id, and prints no warning" "0|TASK_ID='4242'|.task-W9001.json|no" (Invoke-G52Mixed 'x1' $g52ReplyOld)
+Assert-Eq "52x: nor does it with a listing before it" "0|TASK_ID='4242'|.task-W9001.json|no" (Invoke-G52Mixed 'x2' "$g52Listing`n$g52ReplyOld")
+Assert-Eq "52x: a refused claim prints no warning" '0|||no' (Invoke-G52Mixed 'x3' '{"error":"no_tasks"}')
+Assert-Eq "52x: nor a refused claim among other text" '0|||no' (Invoke-G52Mixed 'x4' "$g52Listing`n{`"error`":`"no_tasks`"}409")
+Assert-Eq "52x: nor a refusal whose errors are a list of one empty text" '0|||no' (Invoke-G52Mixed 'x5' '{"errors":[""]}')
+
+# 52y: the warning is one fixed line, beside the section's own result.
+$null = Invoke-G52Mixed 'y1' "secret_reply_text $g52Token $g52Api"
+$g52Both = $g52R.Stdout + $g52R.Stderr
+Assert-Eq "52y: the warning holds no reply text, token or URL" 'False' ([string]($g52Both -match "secret_reply_text|$g52Token|http|127\.0\.0\.1"))
+Assert-Eq "52y: it is one line on stdout and nothing on stderr" '1|' "$(@($g52R.Stdout.TrimEnd() -split "`n").Count)|$($g52R.Stderr)"
+Assert-Eq "52y: a claim id that is not a whole number is lost aloud too" "0|TASK_ID='4242'|.task-W9001.json|yes" (Invoke-G52Mixed 'y2' $g52Reply.Replace(':777', ':"777; rm -rf"'))
+foreach ($g52Case in @(@('true', '0'), @('false', '2'))) {
+    $g52D = New-G52Project 'y3'
+    [IO.File]::WriteAllText((Join-Path $g52D '.stride.md'), "## before_doing`n``````bash`n$($g52Case[0])`n```````n")
+    $g52R = Invoke-HookScript -InputJson $g52In -Phase 'post' -ProjectDir $g52D
+    $g52Sum = (Get-G52Summary) -split '\|'
+    Assert-Eq "52y: a section of '$($g52Case[0])' keeps its result and exit code beside the warning" "$($g52Case[1])|before_doing|yes" "$($g52Sum[0])|$(Get-G52Json $g52R.Stdout 'hook')|$($g52Sum[3])"
+}
 Reset-G52
 
 Stop-Job $g52Job -ErrorAction SilentlyContinue

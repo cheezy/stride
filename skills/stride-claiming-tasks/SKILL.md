@@ -383,7 +383,7 @@ The plugin hook refreshes the env cache (`TASK_ID`, `TASK_IDENTIFIER`,
 `TASK_BASE_REF`) by reading the claim response off the Bash tool's **stdout**.
 Hide that response and the hook keeps the **previous** task's stale `TASK_ID`, so
 the next completion's `changed_files` diff is PUT to the wrong task and the
-current task shows `changed_files: []` in Review — with **no error**. Four rules,
+current task shows `changed_files: []` in Review — with **no error**. Five rules,
 always:
 
 1. **Never `-o` / `--output`** (nor `-o /dev/null`). It removes the response from
@@ -405,6 +405,12 @@ always:
      -d @payload.json \
      | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"
    ```
+5. **Print nothing but the reply.** No `ls`, `cat`, `echo` or `curl -w` in the
+   claim command: run them as separate commands. The hook reads the claim id
+   from this output. It can usually pick the reply out of other text, but not
+   from a cut-off reply or two different ones, and then the claim gets no
+   heartbeats and no step events and can expire while you work. If the hook
+   warns that it could not save a claim id, do what the warning says at once.
 
 **Write the URL so the hook can route it (D473):** literal, or a `"$VAR"` base
 plus the literal path, before the payload. A `$(…)` in or before the URL hides

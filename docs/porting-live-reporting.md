@@ -6,6 +6,8 @@ Copilot, Gemini, OpenCode, Pi, and any future runtime).
 Code plugin (`stride`), in bash and PowerShell, and so is the session signal
 between tasks (sections 13 to 20) and the step events (sections 21 to 26).
 Later live-reporting parts add their own sections.
+Which hooks can tell that the agent is waiting for the user is tested in
+[waiting-signal.md](waiting-signal.md).
 **Source tasks:** W3188 (the heartbeat on every tool call, the claim id, the
 opt-out), W3189 (the 409 stop message, heartbeats between hook commands, this
 guide), W3261 (the session signal between tasks), W3273 (the claim, complete

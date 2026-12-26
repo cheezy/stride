@@ -4,7 +4,8 @@
 Copilot, Gemini, OpenCode, Pi, and any future runtime).
 **Status of the reference implementation:** the heartbeat is DONE in the Claude
 Code plugin (`stride`), in bash and PowerShell, and so is the session signal
-between tasks (sections 13 to 20) and the step events (sections 21 to 26).
+between tasks (sections 13 to 20), the step events (sections 21 to 26) and the
+waiting signal (sections 27 and 28).
 Later live-reporting parts add their own sections.
 Which hooks can tell that the agent is waiting for the user is tested in
 [waiting-signal.md](waiting-signal.md).
@@ -12,7 +13,7 @@ Which hooks can tell that the agent is waiting for the user is tested in
 opt-out), W3189 (the 409 stop message, heartbeats between hook commands, this
 guide), W3261 (the session signal between tasks), W3273 (the claim, complete
 and skipped step events), W3274 (the explorer, planner and reviewer step
-events, and the dispatcher's name).
+events, and the dispatcher's name), W3378 (the waiting signal).
 **Canon entries:** none yet.
 
 This guide lists what a port must build and every file it must change so that
@@ -77,8 +78,9 @@ Authorization: Bearer <token>
   client so it never appears in a process's argv (`stride` pipes it to curl's
   `-H @-`).
 - The heartbeat path never reads the hook's stdin. The tool input can hold a
-  token. The one exception is the Agent-tool path of section 22, which reads
-  only `subagent_type` and `tool_use_id` from it.
+  token. Two other paths read it: the Agent-tool path of section 22, only
+  `subagent_type` and `tool_use_id`, and the waiting signal of section 27, only
+  the four things listed there.
 
 ## 4. Where the claim id comes from
 
@@ -457,8 +459,8 @@ subagent dispatch. In `stride`, `hooks/hooks.json` adds an `Agent` matcher to
 `*` entries. Both always exit 0 and print nothing, so they never block, slow
 or change a dispatch.
 
-This is the one live-reporting path that reads the hook's stdin, and it reads
-exactly two values: `tool_input.subagent_type` and the top-level
+Of the live-reporting paths, only this one and the waiting signal (section 27)
+read the hook's stdin. This one reads exactly two values: `tool_input.subagent_type` and the top-level
 `tool_use_id`. **Never read the prompt or the description**: they carry task
 text and can carry a token. Extract only the two values with the JSON parser
 (bash does it inside `jq`; PowerShell parses the raw input it holds in memory,
@@ -617,3 +619,103 @@ a call made inside a runner; a hanging server never holds the dispatch; and
 both runtimes of one port send the same bytes. The step events need a server
 with the activity route's step support; against an older server they are
 refused or logged like any other failed post, never fatal.
+
+## 27. The waiting signal
+
+While a task is claimed, the plugin tells the server when the agent waits for
+the user, on the activity route of section 3 and under its headers and limits:
+
+```json
+{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}],"client":{…}}
+{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}],"client":{…}}
+```
+
+`kind` is `permission` or `question`, on a start only. `agent_name` is left out,
+as for the step events (section 21). The server ignores any other field of the
+event. A second start is allowed and replaces the kind.
+
+**Which events.** `stride` starts on `PermissionRequest`; a question is one
+whose tool is `AskUserQuestion`. It ends on the first of these, which
+[waiting-signal.md](waiting-signal.md) tested:
+
+| Event | Ends the wait of |
+|---|---|
+| `PostToolBatch` | The same agent |
+| `SubagentStop` | That subagent; one with no `agent_id` ends nothing |
+| `Interrupt`, `UserPromptSubmit`, `Stop` | The same agent, in practice the main one |
+| `Stop` of the main agent | Also every subagent whose id is not in `background_tasks`. With no such list, none |
+| `SessionEnd` | Every agent |
+
+`PostToolUse` is left out on purpose. A tool call that needed no permission runs
+and reports while the same agent's prompt is still open, so it would end the
+wait too early. Telling the two apart needs the tool input, which this path must
+not read. A port must first find out which events its own runtime has, and must
+never guess a start: a runtime with no such event does not send the signal.
+
+**One start and one end.** Any number of agents can have a prompt open, so the
+hook does not post by itself. It keeps small one-line files under `.stride/`,
+where T is the task id and C the claim id:
+
+| File | Meaning |
+|---|---|
+| `.user-wait.T.C.<agent>` | That agent has a prompt open; holds the kind. `<agent>` is `main` or `sub-<agent_id>` |
+| `.user-wait-on.T.C` | The kind the server was told; no file means no wait |
+| `.user-wait-lock.T.C` | Held by one worker while it compares and posts |
+| `.user-wait-refused.T.C` | An older server refused the signal; send no more for this claim |
+
+The hook changes its own agent's file and starts a background worker. The worker
+takes the lock, works out what is open now (`question` if any agent has one,
+else `permission`, else nothing) and compares that with `.user-wait-on`. If they
+differ, it posts once, so a change of the kind during a wait sends a new start. So prompts opened together send one start, only the last
+answer sends the end, and an end never overtakes its start. The rules:
+
+- **A start waits one second** before it is compared, so a prompt answered at
+  once by another hook is not shown. An end does not wait.
+- **Write `.user-wait-on` before posting a start.** A start that got no answer
+  may still have arrived, so its end must be sent. Do not send a lost start again.
+- **Keep it when an end gets no answer, a `429` or a `5xx`**, and try again at
+  the next ending event. Delete it after any other answer.
+- **The lock** is an exclusive create that holds an owner token. An owner that
+  has not changed for 5 seconds is dead, since a post takes at most 2; take its
+  lock. Give up after 30 seconds. Remove the lock only when it is still yours.
+- **A `404` or a `422`** on this event means an older server. Write
+  `.user-wait-refused`, delete the wait files, and send no more for this claim.
+  It must never write `.heartbeat-stopped`: the heartbeats go on. A `409` does,
+  exactly as in section 7.
+- **Every gate of section 23 applies**: no claim, a stopped or completed pair, no
+  auth file, or an opt-out sends nothing. An ending event then also deletes the
+  wait files.
+- **A completion** deletes the wait files after it writes
+  `.heartbeat-completed`, and sends no end: the server ends the wait itself. A
+  claim deletes the wait files of every other task and claim.
+
+**What it may read.** The event name, whether the tool is the question tool, the
+agent id and the background tasks' ids. Check the event name and the agent id
+against a fixed charset (`[A-Za-z0-9_-]`, 1 to 64 characters for an id). An agent
+id outside it makes the event a no-op, because the id becomes part of a file
+name. The background tasks' ids are only compared with ids already recorded. The input also holds
+the command or question being asked; never copy that to a variable, a file, the
+log or the request.
+
+**It must not touch the prompt.** Print nothing and exit 0 whatever happens:
+output on these events can answer the prompt or block the stop. The hook only
+writes files and starts the worker, so a slow server never holds it.
+
+## 28. Files a port changes for the waiting signal
+
+| Concern | `stride` file |
+|---|---|
+| The registration | `hooks/hooks.json`: `PermissionRequest`, `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop`, `SessionEnd`, 5-second timeout, no matcher |
+| The hook, its input and the worker | `stride_user_wait_main`, `stride_user_wait_input`, `stride_user_wait_sync` in `hooks/stride-hook.sh` / `Invoke-StrideUserWait`, `Read-StrideUserWaitInput`, `Sync-StrideUserWait` in `hooks/stride-hook.ps1`; the `user-wait`, `user-wait-end` and (PowerShell) `user-wait-sync` phases |
+| Clearing at a claim and a completion | `stride_step_post_claim`, `record_completed_claim` / `Invoke-StrideStepClaim`, `Write-CompletedClaim` |
+| Tests | `hooks/test-stride-hook.sh` Group 91, `hooks/test-stride-hook.ps1` Group 57 |
+| User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
+
+Tests to add in each runtime, against the same stand-in server: a permission
+prompt and a question each send a start and an end; two open prompts send one of
+each, also when they open at the same moment; a no ends the wait at the agent's
+next event; another agent's tool call does not end it; a hanging server never
+holds the hook; no claim, a completed task and each opt-out send nothing; a `404`
+and a `422` stop the signal and not the heartbeat; broken input sends nothing;
+no sentinel from the prompt reaches a request or a file; and both runtimes of
+one port send the same bytes.

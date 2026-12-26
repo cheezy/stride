@@ -44,6 +44,8 @@ triggers):
 | `PostToolUse` | `Agent` | `stride-hook.sh agent-step-post` | 5s |
 | `PreToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
 | `PostToolUse` | `*` | `stride-hook.sh heartbeat-post` | 5s |
+| `PermissionRequest` | none | `stride-hook.sh user-wait` | 5s |
+| `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop`, `SessionEnd` | none | `stride-hook.sh user-wait-end` | 5s |
 
 **The heartbeat entries (W3188)** run on every tool call but do almost nothing:
 the `heartbeat` phase never reads the tool input on stdin, and it returns at
@@ -91,7 +93,8 @@ a `skipped` event per undispatched subagent) just before the completion, and
 `explorer`, `planner` and `reviewer` started and finished around each dispatch
 of `stride:task-explorer`, the `Plan` subagent and `stride:task-reviewer`. The
 last three come from the `Agent` entries (`agent-step` and `agent-step-post`),
-the only live-reporting path that reads the tool input on stdin. It extracts
+the only live-reporting path that reads the tool input on stdin besides the
+waiting signal below. It extracts
 exactly two values, `tool_input.subagent_type` and `tool_use_id`, and checks
 each against a fixed charset. In bash, `jq` reads stdin and does both, so the
 dispatch prompt and description never reach a shell variable. The PowerShell
@@ -122,6 +125,24 @@ in the foreground and share one 2-second budget per hook run: the first that
 gets no answer, or leaves less than a second of it, stops the rest, so a slow or
 unreachable server holds a hook for 2 seconds at most; nothing they do changes
 a hook's exit code or output.
+
+**The waiting signal (W3378).** While a task is claimed, a permission prompt or
+a question posts `{"step":"user_wait","state":"started","kind":…}` to the same
+route, and `{"step":"user_wait","state":"finished"}` when the agent goes on.
+`kind` is only ever `permission` or `question`. The hooks read their input on
+stdin, which holds the command or question being asked. They extract four
+things: the event name, whether the tool name is `AskUserQuestion`, `agent_id`
+and the ids in `background_tasks`. The event name and `agent_id` are checked
+against a fixed charset; the ids are only compared with those already recorded. In
+bash, `jq` reads stdin and does all of it, so nothing else reaches a shell
+variable; the PowerShell hook holds the raw input in memory only until it is
+parsed. No prompt text, command, tool name or session id is sent, written to a
+file or logged. The agent id only names a file under `.stride/`
+(`.user-wait.<task>.<claim>.<agent>`, which holds the kind) and is never sent.
+The hooks print nothing and always exit 0, so they give no permission decision:
+they can neither approve nor refuse the prompt, block a stop nor change the
+user's prompt. The post runs in the background under the heartbeat's auth,
+2-second and opt-out rules.
 
 ### Lifecycle dispatch
 

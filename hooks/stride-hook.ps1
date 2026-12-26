@@ -2314,6 +2314,13 @@ function Write-CompletedClaim {
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
+    # (W3378) After the marker, so a waiting-signal worker still running is
+    # stopped by its gate. No end is sent: completing the task ends the wait.
+    $waitPair = $c.TaskId + '.' + $c.ClaimId
+    try {
+        Remove-StrideUserWaitRecords -Dir $dir -Prefix ('.user-wait.' + $waitPair + '.')
+        Remove-Item -Force -LiteralPath (Join-Path $dir ('.user-wait-on.' + $waitPair)) -ErrorAction SilentlyContinue
+    } catch { }
 }
 
 # Self-gates on before_review — the hook that fires AFTER a /complete succeeds.
@@ -3663,6 +3670,9 @@ $script:StrideActivityDown = $false
 # share one 2-second budget (Invoke-StrideStepPost), and the last post's time.
 $script:StrideActivitySpentMs = 0
 $script:StrideLastPostMs = 0
+# (W3378) The HTTP status of the last activity post, 000 when it got no answer;
+# only the waiting signal's worker reads it.
+$script:StrideLastPostCode = ''
 $script:StrideReviewHeldTid = ''
 $script:StrideOutcome = $null
 $script:StrideHeartbeatUa = 'curl/8.0 (stride-heartbeat)'
@@ -3923,6 +3933,7 @@ function Invoke-StrideActivityPost {
     }
     $sw.Stop()
     $script:StrideLastPostMs = [long]$sw.ElapsedMilliseconds
+    $script:StrideLastPostCode = $code
     if ($code -eq '000') { $script:StrideActivityDown = $true }
     $err = ''
     if ($text -match '"error"\s*:\s*"([a-z_]{1,40})"') { $err = $Matches[1] }
@@ -4357,6 +4368,14 @@ function Invoke-StrideStepClaim {
                 Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
             }
         }
+        # (W3378) And its waiting records, with every worker's output files.
+        $waitPair = $TaskId + '.' + $ClaimId
+        foreach ($m in [IO.Directory]::GetFiles($dir, '.user-wait*')) {
+            $n = [IO.Path]::GetFileName($m)
+            if ($n.StartsWith('.user-wait.' + $waitPair + '.', [StringComparison]::Ordinal)) { continue }
+            if (@(('.user-wait-on.' + $waitPair), ('.user-wait-lock.' + $waitPair), ('.user-wait-refused.' + $waitPair)) -ccontains $n) { continue }
+            Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
+        }
     }
     Invoke-StrideStepPost -Want $TaskId -Step 'claim' -Events '{"step":"claim","state":"finished"}' -Mode 'bg' -WantClaim $ClaimId
 }
@@ -4731,6 +4750,299 @@ if ($Phase -eq 'heartbeat-send') {
     $hbTask = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
     $hbClaim = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
     try { Send-StrideHeartbeat -TaskId $hbTask -ClaimId $hbClaim } catch { }
+    exit 0
+}
+
+# --- (W3378) The waiting signal ----------------------------------------------
+# The bash twin's stride_user_wait_*, with the same files and the same bytes;
+# the design is described there. `user-wait` runs on PermissionRequest and
+# `user-wait-end` on the events that mean the asking agent went on. Each changes
+# small files under .stride/ and starts a `user-wait-sync` child, which posts
+# the difference between the open prompts and what the server was told, under a
+# lock.
+#
+# Only the event name, whether the tool is AskUserQuestion, the agent id and the
+# ids of the background tasks leave the parser. Never prints: output here could
+# answer the prompt.
+
+# The first line of a plain file, or ''.
+function Read-StrideUserWaitFile {
+    param([string]$Path)
+    try {
+        $it = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($it.PSIsContainer -or ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return '' }
+        return ([IO.File]::ReadAllText($Path) -split "`n")[0].TrimEnd("`r")
+    } catch { return '' }
+}
+
+# Writes one line through a temp file and a rename; $false when it cannot.
+function Write-StrideUserWaitFile {
+    param([string]$Path, [string]$Text)
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N')
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+        [IO.File]::WriteAllText($tmp, "$Text`n")
+        Move-Item -Force -LiteralPath $tmp -Destination $Path
+        return $true
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
+# The agents (main or sub-<id>) with a prompt open under -Prefix. A name with a
+# dot after the prefix is a temp file still being written.
+function Get-StrideUserWaitAgents {
+    param([string]$Dir, [string]$Prefix)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+    foreach ($f in [IO.Directory]::GetFiles($Dir, $Prefix + '*')) {
+        $n = [IO.Path]::GetFileName($f)
+        if (-not $n.StartsWith($Prefix, [StringComparison]::Ordinal)) { continue }
+        $a = $n.Substring($Prefix.Length)
+        if ($a -ceq 'main' -or $a -cmatch '^sub-[A-Za-z0-9_-]{1,64}\z') { $a }
+    }
+}
+
+# question when any open prompt is one, else permission, or '' with none open.
+function Get-StrideUserWaitKind {
+    param([string]$Dir, [string]$Prefix)
+    $want = ''
+    foreach ($a in @(Get-StrideUserWaitAgents -Dir $Dir -Prefix $Prefix)) {
+        $k = Read-StrideUserWaitFile -Path (Join-Path $Dir ($Prefix + $a))
+        if ($k -ceq 'question') { return 'question' }
+        if ($k -ceq 'permission') { $want = 'permission' }
+    }
+    return $want
+}
+
+function Remove-StrideUserWaitRecords {
+    param([string]$Dir, [string]$Prefix)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+    foreach ($f in [IO.Directory]::GetFiles($Dir, $Prefix + '*')) {
+        if (([IO.Path]::GetFileName($f)).StartsWith($Prefix, [StringComparison]::Ordinal)) {
+            Remove-Item -Force -LiteralPath $f -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Takes the lock file, waiting up to 30 seconds. A holder makes one post of at
+# most 2 seconds, so an owner unchanged for 5 is dead.
+function Lock-StrideUserWait {
+    param([string]$Path, [string]$Me)
+    $prev = ''
+    $same = 0
+    for ($i = 0; $i -lt 150; $i++) {
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                $b = [Text.Encoding]::ASCII.GetBytes("$Me`n")
+                $fs.Write($b, 0, $b.Length)
+            } finally { $fs.Dispose() }
+            return $true
+        } catch { }
+        $seen = Read-StrideUserWaitFile -Path $Path
+        if ($seen -ceq $prev) { $same++ } else { $prev = $seen; $same = 0 }
+        if ($same -ge 25) {
+            try { [IO.File]::Delete($Path) } catch { return $false }
+            $same = 0
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
+# The `user-wait-sync` child: posts what the server has not been told yet.
+function Sync-StrideUserWait {
+    param([string]$TaskId, [string]$ClaimId, [string]$Delay = '0')
+    if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $pair = $TaskId + '.' + $ClaimId
+    $prefix = '.user-wait.' + $pair + '.'
+    $on = Join-Path $dir ('.user-wait-on.' + $pair)
+    $lock = Join-Path $dir ('.user-wait-lock.' + $pair)
+    $refused = Join-Path $dir ('.user-wait-refused.' + $pair)
+    if ($Delay -ceq '1') { Start-Sleep -Seconds 1 }
+    $me = [string]$PID + '.' + [guid]::NewGuid().ToString('N')
+    if (-not (Lock-StrideUserWait -Path $lock -Me $me)) { return }
+    try {
+        $want = Get-StrideUserWaitKind -Dir $dir -Prefix $prefix
+        $was = Read-StrideUserWaitFile -Path $on
+        if ($want -cne $was -and -not (Test-Path -LiteralPath $refused)) {
+            $ev = '{"step":"user_wait","state":"finished"}'
+            if ($want) { $ev = '{"step":"user_wait","state":"started","kind":"' + $want + '"}' }
+            # A start is noted before it goes out: one that got no answer may
+            # still have arrived, so its end must be sent too.
+            if (-not $want -or (Write-StrideUserWaitFile -Path $on -Text $want)) {
+                $script:StrideLastPostCode = ''
+                Invoke-StrideStepPost -Want $TaskId -Step 'user_wait' -Events $ev -Mode 'fg' -WantClaim $ClaimId -Mark '-'
+                $code = $script:StrideLastPostCode
+                if ($code -ceq '404' -or $code -ceq '422') {
+                    # A server that does not know the signal. The heartbeats go on.
+                    [void](Write-StrideUserWaitFile -Path $refused -Text '1')
+                    Remove-StrideUserWaitRecords -Dir $dir -Prefix $prefix
+                    Remove-Item -Force -LiteralPath $on -ErrorAction SilentlyContinue
+                } elseif (-not $want -and $code -cmatch '^[0-9]{3}\z' -and $code -cnotmatch '^(000|429|5[0-9][0-9])\z') {
+                    # With no answer an end is tried again at the next ending event.
+                    Remove-Item -Force -LiteralPath $on -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } finally {
+        if ((Read-StrideUserWaitFile -Path $lock) -ceq $me) { Remove-Item -Force -LiteralPath $lock -ErrorAction SilentlyContinue }
+    }
+}
+
+# @{ Event; Kind; Agent; Ids } from hook input text. Agent is '' for an agent_id
+# outside its charset; Ids is $null when there is no background_tasks list.
+function Read-StrideUserWaitInput {
+    param([string]$Text)
+    $r = @{ Event = ''; Kind = 'permission'; Agent = 'main'; Ids = $null }
+    $ev = $null
+    $tool = $null
+    $agent = $null
+    $ids = $null
+    $idRe = '^[A-Za-z0-9_-]{1,64}\z'
+    if ('System.Text.Json.JsonDocument' -as [type]) {
+        $kinds = [System.Text.Json.JsonValueKind]
+        $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+        try {
+            $root = $doc.RootElement
+            if ($root.ValueKind -ne $kinds::Object) { return $r }
+            foreach ($p in $root.EnumerateObject()) {
+                if ($p.Name -ceq 'hook_event_name') {
+                    $ev = if ($p.Value.ValueKind -eq $kinds::String) { $p.Value.GetString() } else { $null }
+                } elseif ($p.Name -ceq 'tool_name') {
+                    $tool = if ($p.Value.ValueKind -eq $kinds::String) { $p.Value.GetString() } else { $null }
+                } elseif ($p.Name -ceq 'agent_id') {
+                    # Anything but a string or null is an id that cannot be used.
+                    $agent = if ($p.Value.ValueKind -eq $kinds::String) { $p.Value.GetString() } elseif ($p.Value.ValueKind -eq $kinds::Null) { $null } else { '' }
+                } elseif ($p.Name -ceq 'background_tasks') {
+                    $ids = $null
+                    if ($p.Value.ValueKind -eq $kinds::Array) {
+                        $ids = New-Object System.Collections.ArrayList
+                        foreach ($t in $p.Value.EnumerateArray()) {
+                            if ($t.ValueKind -ne $kinds::Object) { continue }
+                            foreach ($q in $t.EnumerateObject()) {
+                                if ($q.Name -ceq 'id' -and $q.Value.ValueKind -eq $kinds::String) { [void]$ids.Add($q.Value.GetString()) }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally { $doc.Dispose() }
+    } else {
+        $obj = $Text | ConvertFrom-Json
+        if ($obj -isnot [System.Management.Automation.PSCustomObject]) { return $r }
+        foreach ($p in $obj.PSObject.Properties) {
+            if ($p.Name -ceq 'hook_event_name') { $ev = $p.Value }
+            elseif ($p.Name -ceq 'tool_name') { $tool = $p.Value }
+            elseif ($p.Name -ceq 'agent_id') { $agent = if ($null -eq $p.Value -or $p.Value -is [string]) { $p.Value } else { '' } }
+            elseif ($p.Name -ceq 'background_tasks' -and $p.Value -is [array]) {
+                $ids = New-Object System.Collections.ArrayList
+                foreach ($t in $p.Value) {
+                    if ($t -isnot [System.Management.Automation.PSCustomObject]) { continue }
+                    foreach ($q in $t.PSObject.Properties) {
+                        if ($q.Name -ceq 'id' -and $q.Value -is [string]) { [void]$ids.Add($q.Value) }
+                    }
+                }
+            }
+        }
+    }
+    if ($ev -is [string] -and $ev -cmatch '^[A-Za-z]{1,32}\z') { $r.Event = $ev }
+    if ($tool -is [string] -and $tool -ceq 'AskUserQuestion') { $r.Kind = 'question' }
+    if ($null -ne $agent) { $r.Agent = if ($agent -cmatch $idRe) { 'sub-' + $agent } else { '' } }
+    $r.Ids = $ids
+    return $r
+}
+
+function Start-StrideUserWaitSync {
+    param([string]$TaskId, [string]$ClaimId, [string]$Delay)
+    # Output files of its own, so parallel workers never share them. Those of
+    # earlier workers go first; Windows keeps the ones still in use.
+    Remove-StrideUserWaitRecords -Dir (Join-Path $ProjectDir '.stride') -Prefix '.user-wait-child.'
+    Start-HeartbeatChild -ChildArgs @('user-wait-sync', $TaskId, $ClaimId, $Delay) `
+        -Name ('user-wait-child.' + [guid]::NewGuid().ToString('N'))
+}
+
+# -Mode start or end. Never throws past the dispatch.
+function Invoke-StrideUserWait {
+    param([string]$Mode)
+    $dir = Join-Path $ProjectDir '.stride'
+    if ($Mode -ceq 'end') {
+        # Nothing open, the usual case: leave before the input or the cache is read.
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+        $open = @([IO.Directory]::GetFiles($dir, '.user-wait*') | Where-Object {
+                ([IO.Path]::GetFileName($_)) -cmatch '^\.user-wait(-on)?\.' })
+        if ($open.Count -eq 0) { return }
+    }
+    $c = Get-StrideStepPair
+    if ($null -eq $c) {
+        # The claim ended or reporting is off: forget the wait, send nothing.
+        if ($Mode -ceq 'end') {
+            Remove-StrideUserWaitRecords -Dir $dir -Prefix '.user-wait.'
+            Remove-StrideUserWaitRecords -Dir $dir -Prefix '.user-wait-on.'
+        }
+        return
+    }
+    $pair = $c.TaskId + '.' + $c.ClaimId
+    $prefix = '.user-wait.' + $pair + '.'
+    $on = Join-Path $dir ('.user-wait-on.' + $pair)
+    if ($Mode -ceq 'start' -and (Test-Path -LiteralPath (Join-Path $dir ('.user-wait-refused.' + $pair)))) { return }
+    if (-not [Console]::IsInputRedirected) { return }
+    $in = $null
+    try {
+        $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+        $in = Read-StrideUserWaitInput -Text ($reader.ReadToEnd())
+    } catch { return }
+    if (-not $in.Agent) { return }
+    $mine = Join-Path $dir ($prefix + $in.Agent)
+    if ($Mode -ceq 'start') {
+        if ($in.Event -cne 'PermissionRequest') { return }
+        if (-not (Write-StrideUserWaitFile -Path $mine -Text $in.Kind)) { return }
+        # A second later, so a prompt that another hook answers at once is not shown.
+        Start-StrideUserWaitSync -TaskId $c.TaskId -ClaimId $c.ClaimId -Delay '1'
+        return
+    }
+    $gone = $false
+    if ($in.Event -ceq 'SessionEnd') {
+        $gone = @(Get-StrideUserWaitAgents -Dir $dir -Prefix $prefix).Count -gt 0
+        Remove-StrideUserWaitRecords -Dir $dir -Prefix $prefix
+    } elseif ($in.Event -ceq 'SubagentStop' -and $in.Agent -ceq 'main') {
+        return
+    } elseif (@('PostToolBatch', 'SubagentStop', 'Interrupt', 'UserPromptSubmit', 'Stop') -ccontains $in.Event) {
+        if (Test-Path -LiteralPath $mine) {
+            Remove-Item -Force -LiteralPath $mine -ErrorAction SilentlyContinue
+            $gone = $true
+        }
+    } else { return }
+    # A subagent stopped while it waited sends nothing of its own, but the main
+    # session's next Stop no longer lists it.
+    if ($in.Event -ceq 'Stop' -and $in.Agent -ceq 'main' -and $null -ne $in.Ids) {
+        foreach ($a in @(Get-StrideUserWaitAgents -Dir $dir -Prefix $prefix)) {
+            if ($a -ceq 'main' -or $in.Ids.Contains($a.Substring(4))) { continue }
+            Remove-Item -Force -LiteralPath (Join-Path $dir ($prefix + $a)) -ErrorAction SilentlyContinue
+            $gone = $true
+        }
+    }
+    # A record went away, or an earlier end got no answer.
+    if ($gone -or ((Test-Path -LiteralPath $on) -and -not (Get-StrideUserWaitKind -Dir $dir -Prefix $prefix))) {
+        Start-StrideUserWaitSync -TaskId $c.TaskId -ClaimId $c.ClaimId -Delay '0'
+    }
+}
+
+if ($Phase -eq 'user-wait') {
+    try { Invoke-StrideUserWait -Mode 'start' | Out-Null } catch { }
+    exit 0
+}
+if ($Phase -eq 'user-wait-end') {
+    try { Invoke-StrideUserWait -Mode 'end' | Out-Null } catch { }
+    exit 0
+}
+if ($Phase -eq 'user-wait-sync') {
+    $uwTask = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
+    $uwClaim = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
+    $uwDelay = if ($args.Count -gt 3) { [string]$args[3] } else { '0' }
+    try { Sync-StrideUserWait -TaskId $uwTask -ClaimId $uwClaim -Delay $uwDelay | Out-Null } catch { }
     exit 0
 }
 

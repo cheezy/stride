@@ -210,3 +210,12 @@ start time, and two close events can still arrive out of order.
 So the later tasks can rely on the start, for background subagents too, but
 **they must not treat the end as exact**: show "waiting since", and let it
 expire.
+
+## Checked with the finished plugin
+
+For task W3378 the same kind of test host ran Claude Code 2.1.353 with the
+plugin's own hooks and a stand-in server. It refused a permission prompt of the
+main session, answered a question, and refused a prompt of a background subagent
+after the main session's turn had ended. Each time the server got one start about
+a second after the prompt and one end within half a second of the answer
+(**seen**, one run each). A yes to a permission prompt is still not tested.

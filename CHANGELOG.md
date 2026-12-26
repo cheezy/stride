@@ -23,6 +23,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Added
+
+- **The board shows when the agent waits for you** (W3378). While a task is claimed, a permission prompt or a question sends `user_wait` `started` with the kind to the task's activity route, and `finished` when the agent goes on. Several prompts open at once, in the main agent and its subagents, send one start and one end, and one more start when the kind changes. The new hooks (`user-wait` on `PermissionRequest`; `user-wait-end` on `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop` and `SessionEnd`) work in the background, print nothing and never fail the agent. They send no prompt text, command or tool name. An older server that refuses the signal stops it for that claim and keeps the heartbeats. The heartbeat's opt-outs turn it off. Both hook scripts send the same bytes; `docs/porting-live-reporting.md` sections 27 and 28 are for the ports.
+
 ## [1.101.1] - 2026-12-24
 
 ### Fixed

@@ -14891,12 +14891,13 @@ Assert-NotContains "52f: the hook prints no token" 'leaked_tok_9' ($g52R.Stdout 
 $g52Src = Get-Content -LiteralPath $HookScript
 $g52Disp = ($g52Src | Select-String -SimpleMatch "if (`$Phase -eq 'heartbeat') {" | Select-Object -First 1).LineNumber
 # (W3274) The Agent-tool path reads stdin too, for two checked fields only
-# (Group 55), so the read this pins is the first one outside it.
+# (Group 55), so the read this pins is the first one outside it. (W3378) That
+# is the waiting signal's, also for checked fields only (Group 57).
 $g52Agent = ([System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)).FindAll({ param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-StrideAgentStep' }, $true) | Select-Object -First 1
 $g52Read = ($g52Src | Select-String -SimpleMatch '[Console]::OpenStandardInput()' |
     Where-Object { $_.LineNumber -lt $g52Agent.Extent.StartLineNumber -or $_.LineNumber -gt $g52Agent.Extent.EndLineNumber } | Select-Object -First 1).LineNumber
-Assert-Eq "52f: the heartbeat dispatch sits above the only stdin read outside the agent-step path" 'True' ([string]($g52Disp -gt 0 -and $g52Disp -lt $g52Read))
+Assert-Eq "52f: the heartbeat dispatch sits above every stdin read outside the agent-step path" 'True' ([string]($g52Disp -gt 0 -and $g52Disp -lt $g52Read))
 
 # 52g: a 404 is logged once; a 409 stops until the next claim.
 Reset-G52 '404 0'
@@ -15478,12 +15479,13 @@ Assert-Eq "53h: a session id offered on the heartbeat's stdin is never read" '0|
 $g53Src = Get-Content -LiteralPath $HookScript
 $g53Disp = ($g53Src | Select-String -SimpleMatch "if (`$Phase -eq 'session-signal-send') {" | Select-Object -First 1).LineNumber
 # (W3274) The Agent-tool path reads stdin too, for two checked fields only
-# (Group 55), so the read this pins is the first one outside it.
+# (Group 55), so the read this pins is the first one outside it. (W3378) That
+# is the waiting signal's, also for checked fields only (Group 57).
 $g53Agent = ([System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)).FindAll({ param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-StrideAgentStep' }, $true) | Select-Object -First 1
 $g53Read = ($g53Src | Select-String -SimpleMatch '[Console]::OpenStandardInput()' |
     Where-Object { $_.LineNumber -lt $g53Agent.Extent.StartLineNumber -or $_.LineNumber -gt $g53Agent.Extent.EndLineNumber } | Select-Object -First 1).LineNumber
-Assert-Eq "53h: the session-signal dispatch sits above the only stdin read outside the agent-step path" 'True' ([string]($g53Disp -gt 0 -and $g53Disp -lt $g53Read))
+Assert-Eq "53h: the session-signal dispatch sits above every stdin read outside the agent-step path" 'True' ([string]($g53Disp -gt 0 -and $g53Disp -lt $g53Read))
 
 # 53i (row 4): a completed task kept for after_goal sends a signal, no stop message.
 Reset-G53 '409 0 claim_released'
@@ -15668,6 +15670,7 @@ $g54Job = Start-Job -ArgumentList $g54Port, $g54Log, $g54Ctl -ScriptBlock {
             $out = switch ($status) {
                 404 { '{"error":"not_found"}' }
                 409 { $c409 = if ($spec.Count -gt 2) { $spec[2] } else { 'claim_released' }; '{"error":"' + $c409 + '"}' }
+                422 { '{"error":"invalid_event"}' }
                 500 { '{"error":"boom"}' }
                 default { '{"accepted":1,"directive":null}' }
             }
@@ -16405,6 +16408,281 @@ $g56D = New-G56Project 'm' 'exit 9 # G56ARGVSENTINEL'
 $null = Invoke-G54Complete $g56D
 Assert-Eq "56m: the log never holds the command" 'False' (
     [string]([string](Get-Content -Raw (Join-Path $g56D '.stride/heartbeat.log') -ErrorAction SilentlyContinue)).Contains('G56ARGVSENTINEL'))
+Reset-G54
+
+# ============================================================
+# Test Group 57: W3378 -- the waiting signal (PowerShell)
+# ============================================================
+# Mirrors bash Group 91, case letter for case letter, against Group 54's
+# stand-in, which is still running; bash 91t drives both scripts against one
+# server and compares the bytes.
+Write-Host ""
+Start-SuiteGroup '57' "W3378 waiting for the user (PowerShell)"
+
+# 57l (matrix row 5): the hooks are registered.
+$g57Hooks = Get-Content -Raw (Join-Path $PSScriptRoot 'hooks.json') | ConvertFrom-Json
+$g57Reg = @(foreach ($g57P in $g57Hooks.hooks.PSObject.Properties) {
+        foreach ($g57G in $g57P.Value) { foreach ($g57H in $g57G.hooks) {
+                if ($g57H.command -match 'stride-hook\.sh (user-wait\S*)$') { "$($g57P.Name)=$($Matches[1])=$($g57H.timeout)" } } } })
+Assert-Eq "57l: hooks.json runs the waiting hooks for the recommended events" (
+    'Interrupt=user-wait-end=5 PermissionRequest=user-wait=5 PostToolBatch=user-wait-end=5 SessionEnd=user-wait-end=5 ' +
+    'Stop=user-wait-end=5 SubagentStop=user-wait-end=5 UserPromptSubmit=user-wait-end=5') (($g57Reg | Sort-Object) -join ' ')
+
+function Invoke-G57Raw {
+    param([string]$Dir, [string]$Phase, [string]$Text)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson $Text -Phase $Phase -ProjectDir $Dir
+    $sw.Stop(); $r['Ms'] = $sw.ElapsedMilliseconds
+    $r['Out'] = "$($r.ExitCode)|$($r.Stdout)$($r.Stderr)"
+    return $r
+}
+# A hook input whose command, prompt and tool name are sentinels.
+function Get-G57Input {
+    param([string]$Event, [string]$Agent = '', [string]$Tool = 'G57TOOLSENTINEL', [object[]]$Tasks = $null)
+    $o = @{ session_id = 'G57SESSIONSENTINEL'; hook_event_name = $Event; tool_name = $Tool; prompt = 'G57PROMPTSENTINEL'
+        tool_input = @{ command = "G57COMMANDSENTINEL Bearer $g54Token" } }
+    if ($Agent) { $o['agent_id'] = $Agent; $o['agent_type'] = 'G57TYPESENTINEL' }
+    if ($null -ne $Tasks) { $o['background_tasks'] = $Tasks }
+    return ($o | ConvertTo-Json -Compress -Depth 5)
+}
+function Invoke-G57Ask { param([string]$Dir, [string]$Agent = '', [string]$Tool = 'Bash') return (Invoke-G57Raw $Dir 'user-wait' (Get-G57Input 'PermissionRequest' $Agent $Tool)) }
+function Invoke-G57End { param([string]$Dir, [string]$Event = 'PostToolBatch', [string]$Agent = '', [object[]]$Tasks = $null) return (Invoke-G57Raw $Dir 'user-wait-end' (Get-G57Input $Event $Agent 'Bash' $Tasks)) }
+# The user_wait reports received so far, as "started:permission finished".
+function Get-G57Seen {
+    if (-not (Test-Path -LiteralPath $g54Log)) { return '' }
+    return (@(Get-Content -LiteralPath $g54Log | ForEach-Object { (($_ | ConvertFrom-Json).body | ConvertFrom-Json).events } |
+                Where-Object { $_.step -ceq 'user_wait' } | ForEach-Object {
+                    if ($_.PSObject.Properties.Match('kind').Count) { "$($_.state):$($_.kind)" } else { $_.state } }) -join ' ')
+}
+function Wait-G57 { param([int]$N) $null = Wait-G54 $N 120; Start-Sleep -Milliseconds 2500; return (Get-G57Seen) }
+# The plugin's own records, without the pair and the children's output files.
+function Get-G57Files {
+    param([string]$Dir)
+    return (@(Get-ChildItem -Force -LiteralPath (Join-Path $Dir '.stride') -Filter '.user-wait*' |
+                Where-Object { $_.Name -cnotmatch '^\.user-wait-child\.' } | ForEach-Object { $_.Name.Replace('.4242.777', '') } | Sort-Object -CaseSensitive) -join ' ')
+}
+# Runs $Calls (each an array of phase and input) at the same moment.
+function Invoke-G57Together {
+    param([string]$Dir, [object[]]$Calls)
+    $procs = @(foreach ($c in $Calls) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = 'pwsh'
+            $psi.Arguments = "-NoProfile -File `"$HookScript`" $($c[0])"
+            $psi.RedirectStandardInput = $true
+            $psi.UseShellExecute = $false
+            $psi.Environment['CLAUDE_PROJECT_DIR'] = $Dir
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($c[1]); $p.StandardInput.Close()
+            $p })
+    foreach ($p in $procs) { $p.WaitForExit() }
+}
+$g57Start = '{"step":"user_wait","state":"started","kind":"permission"}'
+$g57End = '{"step":"user_wait","state":"finished"}'
+
+# 57a (matrix row 0) and 57m (matrix row 6).
+foreach ($g57K in @(@('Bash', 'permission'), @('AskUserQuestion', 'question'))) {
+    Reset-G54
+    $g57D = New-G54Project 'g57a'
+    $g57R = Invoke-G57Ask $g57D '' $g57K[0]
+    Assert-Eq "57a: the $($g57K[1]) hook exits 0 and prints nothing, and a start goes out" "0||started:$($g57K[1])" "$($g57R.Out)|$(Wait-G57 1)"
+    $g57R = Invoke-G57End $g57D
+    Assert-Eq "57a: a $($g57K[1]) prompt sends a start and the answer sends an end" "0||started:$($g57K[1]) finished|" "$($g57R.Out)|$(Wait-G57 2)|$(Get-G57Files $g57D)"
+}
+Reset-G54
+$g57D = New-G54Project 'g57m'
+$null = Invoke-G57Raw $g57D 'user-wait' (Get-G57Input 'PermissionRequest' 'a1b2')
+$null = Wait-G57 1
+Assert-Eq "57m: the report has the documented shape and no other field (start)" 'True' ([string]((Get-G54Last).body -ceq (Get-G55Body $g57Start)))
+Assert-Eq "57m: to the task's route with the token from .stride_auth.md" "/api/tasks/4242/activity|Bearer $g54Token" "$((Get-G54Last).path)|$((Get-G54Last).auth)"
+$null = Invoke-G57Raw $g57D 'user-wait-end' (Get-G57Input 'PostToolBatch' 'a1b2')
+$null = Wait-G57 2
+Assert-Eq "57m: the report has the documented shape and no other field (end)" 'True' ([string]((Get-G54Last).body -ceq (Get-G55Body $g57End)))
+$null = Invoke-G57Raw $g57D 'user-wait' (Get-G57Input 'PermissionRequest')
+$null = Wait-G57 3
+$g57All = [string](Get-Content -Raw -LiteralPath $g54Log) + ((Get-ChildItem -Force -Recurse -File -LiteralPath (Join-Path $g57D '.stride') |
+            ForEach-Object { $_.Name + [IO.File]::ReadAllText($_.FullName) }) -join '|')
+Assert-Eq "57m: no prompt text, command, tool name, agent type or session id in a request or a file" 'False' ([string]($g57All -cmatch 'G57[A-Z]+SENTINEL'))
+
+# 57b (matrix row 1).
+Reset-G54
+$g57D = New-G54Project 'g57b'
+$null = Invoke-G57Ask $g57D; $null = Invoke-G57Ask $g57D 'h1'
+Assert-Eq "57b: two open prompts send one start" 'started:permission' (Wait-G57 1)
+$null = Invoke-G57End $g57D
+Assert-Eq "57b: the first answer sends nothing" 'started:permission' (Wait-G57 1)
+$null = Invoke-G57End $g57D 'PostToolBatch' 'h1'
+Assert-Eq "57b: with two prompts open only the last answer sends the end" 'started:permission finished' (Wait-G57 2)
+Assert-Eq "57b: only the last worker's output files are left, and they are empty" '2|0' (
+    @(Get-ChildItem -Force -LiteralPath (Join-Path $g57D '.stride') -Filter '.user-wait-child.*' | Measure-Object -Property Length -Sum | ForEach-Object { "$($_.Count)|$($_.Sum)" }) -join '')
+
+# 57e (matrix row 4), and the answers at the same moment.
+Reset-G54
+$g57D = New-G54Project 'g57e'
+Invoke-G57Together $g57D @(@('user-wait', (Get-G57Input 'PermissionRequest')), @('user-wait', (Get-G57Input 'PermissionRequest' 'h1')))
+Assert-Eq "57e: two prompts at the same moment send one start" 'started:permission' (Wait-G57 1)
+Invoke-G57Together $g57D @(@('user-wait-end', (Get-G57Input 'PostToolBatch')), @('user-wait-end', (Get-G57Input 'PostToolBatch' 'h1')))
+Assert-Eq "57e: and two answers at the same moment send one end" 'started:permission finished' (Wait-G57 2)
+
+# 57c (matrix row 2).
+Reset-G54
+$g57D = New-G54Project 'g57c'
+$g57Fast = (Invoke-G57Ask $g57D).Ms
+$null = Wait-G57 1
+$g57D = New-G54Project 'g57c2'
+Reset-G54 '202 5'
+$g57R = Invoke-G57Ask $g57D
+Assert-Eq "57c: a server that does not answer never fails or delays the hook ($($g57R.Ms) ms against $g57Fast ms)" '0||True' "$($g57R.Out)|$(($g57R.Ms - $g57Fast) -lt 1500)"
+$null = Wait-G54 1 120
+$g57R = Invoke-G57End $g57D
+Assert-Eq "57c: nor the hook of the answer ($($g57R.Ms) ms)" '0||True' "$($g57R.Out)|$(($g57R.Ms - $g57Fast) -lt 1500)"
+Set-Content -LiteralPath $g54Ctl -Value '202 0' -NoNewline
+Assert-Eq "57c: the end of an unanswered start is still sent" 'started:permission finished' (Wait-G57 2)
+
+# 57d (matrix row 3) and 57j.
+function Assert-G57Nothing {
+    param([string]$Label, [string]$Dir)
+    $a = Invoke-G57Ask $Dir
+    $b = Invoke-G57End $Dir
+    Assert-Eq "$Label" '0||0||0|' "$($a.Out)|$($b.Out)|$(Get-G54Quiet)|$(Get-G57Files $Dir)"
+}
+Reset-G54
+$g57D = New-G54Project 'g57d1'; Remove-Item -Force (Join-Path $g57D '.stride-env-cache')
+Assert-G57Nothing "57d: nothing is sent without a claimed task" $g57D
+$g57D = New-G54Project 'g57d2'; [IO.File]::WriteAllText((Join-Path $g57D '.stride/.heartbeat-completed'), "4242:777`n")
+Assert-G57Nothing "57d: nor after the task is completed" $g57D
+$g57D = New-G54Project 'g57j1'; $env:STRIDE_LIVE_REPORTING = '0'
+Assert-G57Nothing "57j: nothing is sent with live reporting off (environment)" $g57D
+Remove-Item Env:STRIDE_LIVE_REPORTING
+$g57D = New-G54Project 'g57j2'; [IO.File]::WriteAllText((Join-Path $g57D '.stride.md'), "live_reporting: off`n")
+Assert-G57Nothing "57j: nothing is sent with live reporting off (.stride.md)" $g57D
+$g57D = New-G54Project 'g57j3'
+$null = Invoke-G57Ask $g57D; $null = Wait-G57 1
+[IO.File]::WriteAllText((Join-Path $g57D '.stride.md'), "live_reporting: off`n")
+$null = Invoke-G57End $g57D
+Assert-Eq "57j: turned off during a wait, no end is sent and the record is cleared" 'started:permission|' "$(Wait-G57 1)|$(Get-G57Files $g57D)"
+
+# 57f: a no has no event of its own.
+foreach ($g57C in @(@('SubagentStop', 'h1'), @('Interrupt', ''), @('UserPromptSubmit', ''), @('Stop', ''))) {
+    Reset-G54
+    $g57D = New-G54Project 'g57f'
+    $null = Invoke-G57Ask $g57D $g57C[1]; $null = Wait-G57 1
+    $null = Invoke-G57End $g57D $g57C[0] $g57C[1]
+    Assert-Eq "57f: after a refusal the next event of the same agent sends the end ($($g57C[0]))" 'started:permission finished' (Wait-G57 2)
+}
+
+# 57g: a helper works on while the main agent waits.
+Reset-G54
+$g57D = New-G54Project 'g57g'
+[IO.File]::WriteAllText((Join-Path $g57D '.stride/.heartbeat-last'), "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+$null = Invoke-G57Ask $g57D; $null = Wait-G57 1
+$null = Invoke-G57Raw $g57D 'heartbeat-post' (Get-G57Input 'PostToolUse' 'h1')
+$null = Invoke-G57End $g57D 'PostToolBatch' 'h1'
+$null = Invoke-G57End $g57D 'SubagentStop' 'h1'
+$null = Invoke-G57End $g57D 'SubagentStop'
+Assert-Eq "57g: a helper's tool call does not send the end" 'started:permission' (Wait-G57 1)
+$null = Invoke-G57End $g57D
+Assert-Eq "57g: the waiting agent's own event does" 'started:permission finished' (Wait-G57 2)
+
+# 57h: an older server.
+foreach ($g57S in @('422', '404')) {
+    Reset-G54 "$g57S 0"
+    $g57D = New-G54Project 'g57h'
+    $null = Invoke-G57Ask $g57D; $null = Wait-G57 1
+    $null = Invoke-G57End $g57D; $null = Invoke-G57Ask $g57D
+    Assert-Eq "57h: a refusal by an older server ($g57S) stops the signal, and no heartbeat" 'started:permission|.user-wait-refused|False' (
+        "$(Wait-G57 1)|$(Get-G57Files $g57D)|$(Test-G54Path (Join-Path $g57D '.stride/.heartbeat-stopped'))")
+    Reset-G54
+    Remove-Item -Force (Join-Path $g57D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+    $null = Invoke-G57Raw $g57D 'heartbeat' ''
+    $null = Wait-G54 1 120
+    Assert-Eq "57h: and keeps the heartbeats" 'True' ([string]([string](Get-G54Last).body).Contains('{"step":"heartbeat"}'))
+}
+
+# 57i: completing the task, and the next claim.
+Reset-G54
+$g57D = New-G54Project 'g57i'
+$null = Invoke-G57Ask $g57D; $null = Invoke-G57Ask $g57D 'h1'; $null = Wait-G57 1
+$g57In = @{ session_id = 's'; cwd = $g57D; tool_name = 'Bash'; tool_input = @{ command = "curl -sS -X PATCH $g54Api/api/tasks/4242/complete -d @p.json | tee r.json" }
+    tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-G57Raw $g57D 'post' $g57In
+Assert-Eq "57i: completing the task clears the plugin's own record of the wait and sends no end" "True||started:permission" (
+    "$(Test-G54Path (Join-Path $g57D '.stride/.heartbeat-completed'))|$(Get-G57Files $g57D)|$(Get-G57Seen)")
+Reset-G54
+$g57D = New-G54Project 'g57i2'
+foreach ($g57F in @('.user-wait.4242.700.main', '.user-wait-on.4242.700', '.user-wait-lock.4242.700', '.user-wait-refused.4242.700', '.user-wait-child.x.out', '.user-wait.4242.777.main')) {
+    [IO.File]::WriteAllText((Join-Path $g57D ".stride/$g57F"), "permission`n")
+}
+$null = Invoke-G54Claim $g57D
+Assert-Eq "57i: a new claim clears the records of every other claim" '.user-wait.main|False' "$(Get-G57Files $g57D)|$(Test-G54Path (Join-Path $g57D '.stride/.user-wait-child.x.out'))"
+$null = Wait-G54 1
+
+# 57k: broken input.
+Reset-G54
+$g57D = New-G54Project 'g57k'
+foreach ($g57T in @('not json', '[1]', '{}', '', '"PermissionRequest"', '{"hook_event_name":"PermissionRequest","agent_id":"../x"}',
+        '{"hook_event_name":"PermissionRequest","agent_id":7}', '{"hook_event_name":"PermissionRequest","agent_id":"ab\n"}', '{"hook_event_name":"PostToolUse"}')) {
+    $g57R = Invoke-G57Raw $g57D 'user-wait' $g57T
+    Assert-Eq "57k: broken hook input sends nothing and exits with 0: '$g57T'" '0||' "$($g57R.Out)|$(Get-G57Files $g57D)"
+}
+$null = Invoke-G57Ask $g57D; $null = Wait-G57 1
+foreach ($g57T in @('not json', '{}', '', '{"hook_event_name":"Stop","agent_id":"../x"}', '{"hook_event_name":"PreToolUse"}')) {
+    Assert-Eq "57k: nor does it end a wait: '$g57T'" '0|' (Invoke-G57Raw $g57D 'user-wait-end' $g57T).Out
+}
+Assert-Eq "57k: the wait is still on" 'started:permission' (Wait-G57 1)
+
+# 57n: the claim ends while a prompt is open.
+Set-Content -LiteralPath $g54Ctl -Value '409 0 claim_expired' -NoNewline
+$null = Invoke-G57End $g57D
+Assert-Eq "57n: a 409 on the end stops the claim's reports as for a heartbeat" "started:permission finished|4242:777|" (
+    "$(Wait-G57 2)|$(@(Get-Content (Join-Path $g57D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue) -join '')|$(Get-G57Files $g57D)")
+$null = Invoke-G57Ask $g57D
+Assert-Eq "57n: and the next prompt sends nothing" 'started:permission finished' (Wait-G57 2)
+
+# 57o: helpers that are gone, and the end of the session.
+Reset-G54
+$g57D = New-G54Project 'g57o'
+$null = Invoke-G57Ask $g57D 'gone1'; $null = Invoke-G57Ask $g57D 'live2'; $null = Wait-G57 1
+$null = Invoke-G57End $g57D 'Stop'
+Assert-Eq "57o: a Stop with no task list clears no helper" '.user-wait-on .user-wait.sub-gone1 .user-wait.sub-live2' (Get-G57Files $g57D)
+$null = Invoke-G57End $g57D 'Stop' '' @(@{ id = 'live2'; type = 'subagent' }, @{ id = 7 }, 'x')
+Assert-Eq "57o: a Stop clears a helper it no longer lists and keeps one it does" 'started:permission|.user-wait-on .user-wait.sub-live2' "$(Wait-G57 1)|$(Get-G57Files $g57D)"
+$g57Tmp = Join-Path $g57D '.stride/.user-wait.4242.777.sub-new3.Ab12cD'
+[IO.File]::WriteAllText($g57Tmp, "permission`n")
+$null = Invoke-G57Raw $g57D 'user-wait-end' '{"hook_event_name":"Stop","background_tasks":[]}'
+Assert-Eq "57o: a Stop leaves a record another hook is still writing" 'True' (Test-G54Path $g57Tmp)
+Remove-Item -Force -LiteralPath $g57Tmp -ErrorAction SilentlyContinue
+Assert-Eq "57o: the last one gone sends the end" 'started:permission finished' (Wait-G57 2)
+Reset-G54
+$null = Invoke-G57Ask $g57D; $null = Invoke-G57Ask $g57D 'h1'; $null = Wait-G57 1
+$null = Invoke-G57End $g57D 'SessionEnd'
+Assert-Eq "57o: the end of the session ends every wait" 'started:permission finished|' "$(Wait-G57 2)|$(Get-G57Files $g57D)"
+
+# 57p: a prompt answered at once.
+Reset-G54
+Invoke-G57Together $g57D @(, @('user-wait', (Get-G57Input 'PermissionRequest')))
+$null = Invoke-G57End $g57D
+$g57Seen = Wait-G57 0
+Assert-Eq "57p: a prompt answered at once sends nothing, or its start and then its end" 'True' ([string](@('', 'started:permission finished') -ccontains $g57Seen))
+
+# 57q: a dead worker's lock, and an end the server failed on.
+Reset-G54
+$g57D = New-G54Project 'g57q'
+[IO.File]::WriteAllText((Join-Path $g57D '.stride/.user-wait-lock.4242.777'), "dead.1`n")
+$null = Invoke-G57Ask $g57D
+Assert-Eq "57q: a lock left by a dead worker is taken over and released" 'started:permission|False' "$(Wait-G57 1)|$(Test-G54Path (Join-Path $g57D '.stride/.user-wait-lock.4242.777'))"
+Set-Content -LiteralPath $g54Ctl -Value '500 0' -NoNewline
+$null = Invoke-G57End $g57D; $null = Wait-G57 2
+Set-Content -LiteralPath $g54Ctl -Value '202 0' -NoNewline
+$null = Invoke-G57End $g57D 'PostToolBatch' 'h9'
+Assert-Eq "57q: an end the server failed on is sent again at the next event" 'started:permission finished finished|' "$(Wait-G57 3)|$(Get-G57Files $g57D)"
+
+# 57r: the kind changes during the wait.
+Reset-G54
+$null = Invoke-G57Ask $g57D 'h1'; $null = Wait-G57 1
+$null = Invoke-G57Ask $g57D '' 'AskUserQuestion'; $null = Wait-G57 2
+$null = Invoke-G57End $g57D 'PostToolBatch' 'h1'; $null = Wait-G57 2
+$null = Invoke-G57End $g57D
+Assert-Eq "57r: a question during a permission wait reports the new kind, and one end" 'started:permission started:question finished' (Wait-G57 3)
 Reset-G54
 
 Stop-Job $g54Job -ErrorAction SilentlyContinue

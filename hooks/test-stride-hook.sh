@@ -13183,6 +13183,7 @@ assert_exit "34m: a non-identifier-shaped next identifier permits the stop" 0 "$
 # 34n: the gate is registered for Stop with no matcher, and NOT for
 # SubagentStop — a subagent has no Stride loop of its own and blocking one on
 # its parent's loop state would wedge work that can never clear the gate.
+# (W3378) Both events also run the waiting signal, which never blocks (91l).
 G34_HOOKS="$SCRIPT_DIR/hooks.json"
 # The command lives at .hooks.Stop[].hooks[].command — the NESTED matcher-group
 # shape the sibling PreToolUse/PostToolUse entries in this same file already
@@ -13195,12 +13196,12 @@ assert_eq "34n: hooks.json registers a Stop hook" "1" \
   "$(jq -r '(.hooks.Stop // []) | length' "$G34_HOOKS" 2>/dev/null)"
 assert_eq "34n: the Stop entry carries no matcher" "false" \
   "$(jq -r '.hooks.Stop[0] | has("matcher")' "$G34_HOOKS" 2>/dev/null)"
-assert_eq "34n: and SubagentStop is deliberately unregistered" "false" \
-  "$(jq -r '.hooks | has("SubagentStop")' "$G34_HOOKS" 2>/dev/null)"
+assert_eq "34n: and the gate is deliberately not registered for SubagentStop" "0" \
+  "$(jq -r '[(.hooks.SubagentStop // [])[].hooks[].command | select(test("stride-stop-gate"))] | length' "$G34_HOOKS" 2>/dev/null)"
 assert_contains "34n: the Stop entry points at the stop gate" "stride-stop-gate.sh" \
   "$(jq -r '[.hooks.Stop[].hooks[].command] | join(" ")' "$G34_HOOKS" 2>/dev/null)"
 assert_eq "34n: the Stop command is nested in a matcher group, as the harness reads it" \
-  "1" "$(jq -r '[.hooks.Stop[].hooks[] | select(.type == "command")] | length' "$G34_HOOKS" 2>/dev/null)"
+  "1" "$(jq -r '[.hooks.Stop[].hooks[] | select(.type == "command" and (.command | test("stride-stop-gate\\.sh$")))] | length' "$G34_HOOKS" 2>/dev/null)"
 assert_eq "34n: and it shares the nesting shape of the sibling events" "true" \
   "$(jq -r '(.hooks.Stop[0] | has("hooks")) and (.hooks.PreToolUse[0] | has("hooks"))' "$G34_HOOKS" 2>/dev/null)"
 
@@ -24082,6 +24083,357 @@ done
 # 90d: no example sends a parent_id field.
 assert_eq "90d: no creating skill shows a parent_id key in a request" "0" \
   "$(printf '%s\n%s\n' "$G90_CT" "$G90_GO" | grep -cE '"parent_id"[[:space:]]*:')"
+
+# ============================================================
+# Test Group 91: W3378 -- the waiting signal
+# ============================================================
+echo ""
+suite_group_begin 91 "W3378 waiting for the user (bash)"
+
+# --- 91l (matrix row 5): the hooks are registered ---
+G91_HOOKS="$SCRIPT_DIR/hooks.json"
+assert_eq "91l: hooks.json runs the waiting hooks for the recommended events" \
+  "Interrupt=user-wait-end PermissionRequest=user-wait PostToolBatch=user-wait-end SessionEnd=user-wait-end Stop=user-wait-end SubagentStop=user-wait-end UserPromptSubmit=user-wait-end" \
+  "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait")) | $e + "=" + (.command | sub("^.*/hooks/stride-hook\\.sh "; ""))] | sort | join(" ")' "$G91_HOOKS")"
+assert_eq "91l: each with a 5-second timeout and no matcher" "true" \
+  "$(jq -r '[.hooks[][] | select([.hooks[].command | test("user-wait")] | any) | (has("matcher") | not) and ([.hooks[] | select(.command | test("user-wait")) | .timeout == 5] | all)] | all' "$G91_HOOKS")"
+# Exit 2 would refuse a prompt or block a stop, so on native Windows the two
+# phases must leave before either exit 2 of the delegation block.
+assert_eq "91l: the Windows delegation answers the waiting phases before its first exit 2" "yes" \
+  "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G84_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: 91a-91k, 91m-91t: python3, curl, jq or Group 84's stand-in server missing"
+else
+  G91_DIR="$TMPDIR_TEST/w3378"
+  G84_SRV="$G91_DIR/srv"
+  G84_LOG="$G91_DIR/requests.log"
+  mkdir -p "$G84_SRV/api/tasks/4242"
+  python3 "$G84_DIR/srv.py" "$G84_SRV" "$G91_DIR/port" "$G84_LOG" > /dev/null 2>&1 &
+  G91_SRV_PID=$!
+  for _g91_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G91_DIR/port" ] && break
+    sleep 0.25
+  done
+  G84_API="http://127.0.0.1:$(cat "$G91_DIR/port" 2>/dev/null)"
+  G84_ACT="$G84_SRV/api/tasks/4242/activity"
+  G91_ENV=""
+
+  g91_proj() { g84_proj "91-$1"; }
+  # g91_in <event> [agent_id] [tool_name] [extra JSON] -- a hook input whose
+  # command, prompt and tool name are sentinels that must never be stored or sent.
+  g91_in() {
+    local _x="${4:-}"
+    [ -n "$_x" ] || _x='{}'
+    jq -nc --arg e "$1" --arg a "${2:-}" --arg t "${3:-G91TOOLSENTINEL}" --argjson x "$_x" --arg tok "$G84_TOKEN" '
+      {session_id: "G91SESSIONSENTINEL", hook_event_name: $e, tool_name: $t, prompt: "G91PROMPTSENTINEL",
+       tool_input: {command: ("G91COMMANDSENTINEL Bearer " + $tok)}}
+      + (if $a == "" then {} else {agent_id: $a, agent_type: "G91TYPESENTINEL"} end) + $x'
+  }
+  # g91_raw <project> <phase> <stdin text> [script] -> G91_RC, G91_OUT, G91_MS
+  g91_raw() {
+    local _t0 _script="${4:-$HOOK_SCRIPT}"
+    _t0=$(g84_now_ms)
+    case "$_script" in
+      *.ps1) G91_OUT=$(printf '%s' "$3" | env $G91_ENV CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$_script" "$2" 2>&1) ;;
+      *) G91_OUT=$(printf '%s' "$3" | env $G91_ENV CLAUDE_PROJECT_DIR="$1" bash "$_script" "$2" 2>&1) ;;
+    esac
+    G91_RC=$?
+    G91_MS=$(( $(g84_now_ms) - _t0 ))
+  }
+  g91_ask() { g91_raw "$1" user-wait "$(g91_in PermissionRequest "${2:-}" "${3:-}")" "${4:-}"; }
+  g91_end() { g91_raw "$1" user-wait-end "$(g91_in "$2" "${3:-}" "" "${4:-}")" "${5:-}"; }
+  # The user_wait reports received so far, as "started:permission finished".
+  g91_seen() {
+    jq -r '.body | fromjson | .events[] | select(.step == "user_wait") | .state + (if .kind then ":" + .kind else "" end)' "$G84_LOG" 2>/dev/null \
+      | tr '\n' ' ' | sed 's/ $//'
+  }
+  # g91_settle <n> -- wait for n requests, then long enough for a wrong one.
+  g91_settle() { g84_wait "$1" > /dev/null; sleep 1.5; g91_seen; }
+  # The plugin's own records, without the pair, temp files and the lock.
+  g91_files() { (cd "$1/.stride" && ls -a | grep '^\.user-wait' | grep -v '^\.user-wait-child\.' | sed 's/\.4242\.777//' || :) | tr '\n' ' ' | sed 's/ $//'; }
+  g91_silent() { printf '%s|%s' "$G91_RC" "$G91_OUT"; }
+
+  # --- 91a (matrix row 0) ---
+  for _g91_k in 'Bash|permission' 'AskUserQuestion|question'; do
+    g84_reset; G91_D=$(g91_proj a)
+    g91_ask "$G91_D" "" "${_g91_k%%|*}"
+    assert_eq "91a: the ${_g91_k#*|} hook exits 0 and prints nothing" "0|" "$(g91_silent)"
+    assert_eq "91a: a ${_g91_k#*|} prompt sends a start" "started:${_g91_k#*|}" "$(g91_settle 1)"
+    g91_end "$G91_D" PostToolBatch
+    assert_eq "91a: the answer's hook exits 0 and prints nothing" "0|" "$(g91_silent)"
+    assert_eq "91a: a ${_g91_k#*|} prompt sends a start and the answer sends an end" \
+      "started:${_g91_k#*|} finished" "$(g91_settle 2)"
+    assert_eq "91a: and no record of the wait is left" "" "$(g91_files "$G91_D")"
+    g91_end "$G91_D" Stop
+    assert_eq "91a: a later event sends no second end" "started:${_g91_k#*|} finished" "$(g91_settle 2)"
+  done
+
+  # --- 91m (matrix row 6): the documented shape and nothing else ---
+  g84_reset; G91_D=$(g91_proj m)
+  g91_ask "$G91_D" a1b2; g84_wait 1 > /dev/null; sleep 0.3
+  assert_eq "91m: the report has the documented shape and no other field (start)" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}],"client":{"plugin":"stride","version":"'"$G84_VER"'"}}' \
+    "$(g84_last .body)"
+  assert_eq "91m: to the task's route with the token from .stride_auth.md" \
+    "POST /api/tasks/4242/activity Bearer $G84_TOKEN" "$(g84_last '.method + " " + .path + " " + .auth')"
+  assert_eq "91m: the records hold the kind alone" "permission permission" \
+    "$(cat "$G91_D/.stride/.user-wait.4242.777.sub-a1b2" "$G91_D/.stride/.user-wait-on.4242.777" | tr '\n' ' ' | sed 's/ $//')"
+  g91_end "$G91_D" PostToolBatch a1b2; g84_wait 2 > /dev/null; sleep 0.3
+  assert_eq "91m: the report has the documented shape and no other field (end)" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}],"client":{"plugin":"stride","version":"'"$G84_VER"'"}}' \
+    "$(g84_last .body)"
+  # A failed post writes a log line, so look with one present.
+  echo 500 > "$G84_ACT.status"
+  g91_ask "$G91_D"; g84_wait 3 > /dev/null; sleep 0.3
+  assert_contains "91m: a failed post is logged" "task=4242 step=user_wait http=500" "$(cat "$G91_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "91m: no prompt text, command, tool name, agent type or session id in a request or a file" "none" \
+    "$(grep -rlE 'G91[A-Z]+SENTINEL' "$G84_LOG" "$G91_D/.stride" 2>/dev/null || echo none)"
+
+  # --- 91b (matrix row 1) ---
+  g84_reset; G91_D=$(g91_proj b)
+  g91_ask "$G91_D"; g91_ask "$G91_D" helper1
+  assert_eq "91b: two open prompts send one start" "started:permission" "$(g91_settle 1)"
+  g91_end "$G91_D" PostToolBatch
+  assert_eq "91b: the first answer sends nothing" "started:permission" "$(g91_settle 1)"
+  g91_end "$G91_D" PostToolBatch helper1
+  assert_eq "91b: with two prompts open only the last answer sends the end" \
+    "started:permission finished" "$(g91_settle 2)"
+  g84_reset; G91_D=$(g91_proj b2); _g91_pids=""
+  g91_ask "$G91_D"; g91_ask "$G91_D" h1; g91_ask "$G91_D" h2; g91_settle 1 > /dev/null
+  for _g91_a in "" h1 h2; do
+    ( g91_end "$G91_D" PostToolBatch "$_g91_a" ) & _g91_pids="$_g91_pids $!"
+  done
+  # shellcheck disable=SC2086
+  wait $_g91_pids
+  assert_eq "91b: three answers at the same moment send one end" "started:permission finished" "$(g91_settle 2)"
+
+  # --- 91e (matrix row 4) ---
+  g84_reset; G91_D=$(g91_proj e); _g91_pids=""
+  for _g91_a in "" h1; do
+    ( g91_ask "$G91_D" "$_g91_a" ) & _g91_pids="$_g91_pids $!"
+  done
+  # shellcheck disable=SC2086
+  wait $_g91_pids
+  assert_eq "91e: two prompts at the same moment send one start" "started:permission" "$(g91_settle 1)"
+
+  # --- 91c (matrix row 2) ---
+  g84_reset; G91_D=$(g91_proj c); echo 5 > "$G84_ACT.sleep"
+  g91_ask "$G91_D"
+  assert_eq "91c: a server that does not answer never fails the hook" "0|" "$(g91_silent)"
+  assert_eq "91c: nor delays it ($G91_MS ms)" "yes" "$([ "$G91_MS" -lt 1500 ] && echo yes || echo no)"
+  g84_wait 1 > /dev/null
+  g91_end "$G91_D" PostToolBatch
+  assert_eq "91c: nor the hook of the answer" "0|" "$(g91_silent)"
+  assert_eq "91c: nor delays that one ($G91_MS ms)" "yes" "$([ "$G91_MS" -lt 1500 ] && echo yes || echo no)"
+  rm -f "$G84_ACT.sleep"
+  assert_eq "91c: the end of an unanswered start is still sent" "started:permission finished" "$(g91_settle 2)"
+  G91_D=$(g91_proj c2); sed 's/127\.0\.0\.1:[0-9]*/127.0.0.1:1/' "$G91_D/.stride_auth.md" > "$G91_D/a" && mv "$G91_D/a" "$G91_D/.stride_auth.md"
+  g91_ask "$G91_D"; _g91_r=$(g91_silent); g91_end "$G91_D" PostToolBatch
+  assert_eq "91c: a refused connection is just as quiet" "0| 0|" "$_g91_r $(g91_silent)"
+
+  # --- 91d (matrix row 3) ---
+  g91_nothing() { # $1 label, $2 project
+    g91_ask "$2"
+    assert_eq "$1: the hook stays silent" "0|" "$(g91_silent)"
+    g91_end "$2" PostToolBatch
+    sleep 1.5
+    assert_eq "$1: nothing is sent and nothing recorded" "0|0||" "$(g84_count)|$(g91_silent)|$(g91_files "$2")"
+  }
+  g84_reset
+  G91_D=$(g91_proj d1); rm -f "$G91_D/.stride-env-cache"
+  g91_nothing "91d: nothing is sent without a claimed task" "$G91_D"
+  G91_D=$(g91_proj d2); printf "TASK_ID='4242'\n" > "$G91_D/.stride-env-cache"
+  g91_nothing "91d: a claim without a claim id" "$G91_D"
+  G91_D=$(g91_proj d3); printf '4242:777\n' > "$G91_D/.stride/.heartbeat-completed"
+  g91_nothing "91d: a completed task" "$G91_D"
+  G91_D=$(g91_proj d4); rm -f "$G91_D/.stride_auth.md"
+  g91_nothing "91d: no .stride_auth.md" "$G91_D"
+
+  # --- 91j ---
+  G91_D=$(g91_proj j1); G91_ENV="STRIDE_LIVE_REPORTING=0"
+  g91_nothing "91j: nothing is sent with live reporting off (environment)" "$G91_D"
+  G91_ENV=""
+  G91_D=$(g91_proj j2); printf 'live_reporting: off\n' > "$G91_D/.stride.md"
+  g91_nothing "91j: nothing is sent with live reporting off (.stride.md)" "$G91_D"
+  g84_reset; G91_D=$(g91_proj j3)
+  g91_ask "$G91_D"; g91_settle 1 > /dev/null
+  printf 'live_reporting: off\n' > "$G91_D/.stride.md"
+  g91_end "$G91_D" PostToolBatch
+  assert_eq "91j: turned off during a wait, no end is sent and the record is cleared" \
+    "started:permission|" "$(g91_settle 1)|$(g91_files "$G91_D")"
+
+  # --- 91f: a no has no event of its own ---
+  g84_reset; G91_D=$(g91_proj f)
+  g91_ask "$G91_D" helper1; g91_settle 1 > /dev/null
+  g91_end "$G91_D" SubagentStop helper1
+  assert_eq "91f: after a refusal the next event of the same agent sends the end (a helper that stops)" \
+    "started:permission finished" "$(g91_settle 2)"
+  for _g91_e in PostToolBatch Interrupt UserPromptSubmit Stop; do
+    g84_reset; G91_D=$(g91_proj f2)
+    g91_ask "$G91_D"; g91_settle 1 > /dev/null
+    g91_end "$G91_D" "$_g91_e"
+    assert_eq "91f: after a refusal the next event of the same agent sends the end ($_g91_e)" \
+      "started:permission finished" "$(g91_settle 2)"
+  done
+  g84_reset; G91_D=$(g91_proj f3)
+  g91_ask "$G91_D"; g91_settle 1 > /dev/null; g91_ask "$G91_D"
+  assert_eq "91f: a refusal followed by the same agent's next prompt keeps the one wait" \
+    "started:permission" "$(g91_settle 1)"
+
+  # --- 91g: a helper works on while the main agent waits ---
+  g84_reset; G91_D=$(g91_proj g); g84_stamp "$G91_D" 0
+  g91_ask "$G91_D"; g91_settle 1 > /dev/null
+  g91_raw "$G91_D" heartbeat-post "$(g91_in PostToolUse helper1)"
+  g91_end "$G91_D" PostToolBatch helper1
+  g91_end "$G91_D" SubagentStop helper1
+  g91_end "$G91_D" SubagentStop
+  assert_eq "91g: a helper's tool call does not send the end" "started:permission" "$(g91_settle 1)"
+  g91_raw "$G91_D" heartbeat-post "$(g91_in PostToolUse)"
+  assert_eq "91g: nor does another tool call of the waiting agent, whose prompt is still open" \
+    "started:permission" "$(g91_settle 1)"
+  g91_end "$G91_D" PostToolBatch
+  assert_eq "91g: the waiting agent's own event does" "started:permission finished" "$(g91_settle 2)"
+
+  # --- 91h: an older server ---
+  for _g91_s in 422 404; do
+    g84_reset; G91_D=$(g91_proj h); g84_stamp "$G91_D" 0
+    echo "$_g91_s" > "$G84_ACT.status"; printf '{"error":"invalid_event"}' > "$G84_ACT.body"
+    g91_ask "$G91_D"
+    assert_eq "91h: the refused start went out once ($_g91_s)" "started:permission" "$(g91_settle 1)"
+    g91_end "$G91_D" PostToolBatch; g91_ask "$G91_D"; g91_end "$G91_D" PostToolBatch
+    assert_eq "91h: a refusal by an older server ($_g91_s) stops the signal" "started:permission" "$(g91_settle 1)"
+    assert_eq "91h: only the refusal is recorded, and it does not stop the heartbeats" ".user-wait-refused|no" \
+      "$(g91_files "$G91_D")|$(g84_file "$G91_D/.stride/.heartbeat-stopped")"
+    rm -f "$G84_ACT.status" "$G84_ACT.body"
+    g84_reset; g84_stamp "$G91_D" -61; g84_run "$G91_D"
+    assert_eq "91h: and keeps the heartbeats" "1|heartbeat" "$(g84_wait 1)|$(g84_last '.body | fromjson | .events[0].step')"
+    g84_reset; sed 's/777/778/' "$G91_D/.stride-env-cache" > "$G91_D/c" && mv "$G91_D/c" "$G91_D/.stride-env-cache"
+    g91_ask "$G91_D"
+    assert_eq "91h: the next claim signals again" "started:permission" "$(g91_settle 1)"
+  done
+
+  # --- 91i ---
+  g84_reset; G91_D=$(g91_proj i)
+  g91_ask "$G91_D"; g91_ask "$G91_D" h1; g91_settle 1 > /dev/null
+  G91_CMD="curl -X PATCH $G84_API/api/tasks/4242/complete -d @p.json"
+  g91_raw "$G91_D" post "$(jq -nc --arg c "$G91_CMD" --arg o '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' \
+    '{tool_name: "Bash", tool_input: {command: $c}, tool_response: {stdout: $o, stderr: ""}}')"
+  assert_eq "91i: completing the task clears the plugin's own record of the wait" "4242:777|" \
+    "$(cat "$G91_D/.stride/.heartbeat-completed" 2>/dev/null)|$(g91_files "$G91_D")"
+  assert_eq "91i: and sends no end, as the server ends it" "started:permission" "$(g91_seen)"
+  G91_D=$(g91_proj i2)
+  for _g91_f in .user-wait.4242.700.main .user-wait-on.4242.700 .user-wait-lock.4242.700 .user-wait-refused.4242.700 .user-wait.4242.777.main; do
+    printf 'permission\n' > "$G91_D/.stride/$_g91_f"
+  done
+  (
+    PROJECT_DIR="$G91_D"; CLAUDE_PROJECT_DIR="$G91_D"; STRIDE_LIVE_REPORTING=0
+    export CLAUDE_PROJECT_DIR STRIDE_LIVE_REPORTING
+    # shellcheck source=/dev/null
+    . "$HOOK_SCRIPT" 2>/dev/null </dev/null || true
+    stride_step_post_claim 4242 777
+  ) > /dev/null 2>&1
+  assert_eq "91i: a new claim clears the records of every other claim" ".user-wait.main" "$(g91_files "$G91_D")"
+
+  # --- 91k ---
+  g84_reset; G91_D=$(g91_proj k)
+  for _g91_in in 'not json' '[1]' '{}' '' '"PermissionRequest"' '{"hook_event_name":"PermissionRequest","agent_id":"../x"}' \
+      '{"hook_event_name":"PermissionRequest","agent_id":7}' '{"hook_event_name":"PermissionRequest","agent_id":"a.b"}' \
+      '{"hook_event_name":"PermissionRequest","agent_id":"ab\n"}' '{"hook_event_name":"PostToolUse"}'; do
+    g91_raw "$G91_D" user-wait "$_g91_in"
+    assert_eq "91k: broken hook input sends nothing and exits with 0: '$_g91_in'" "0||" "$(g91_silent)|$(g91_files "$G91_D")"
+  done
+  g91_ask "$G91_D"; g91_settle 1 > /dev/null
+  for _g91_in in 'not json' '{}' '' '{"hook_event_name":"Stop","agent_id":"../x"}' '{"hook_event_name":"PreToolUse"}'; do
+    g91_raw "$G91_D" user-wait-end "$_g91_in"
+    assert_eq "91k: nor does it end a wait: '$_g91_in'" "0|" "$(g91_silent)"
+  done
+  assert_eq "91k: the wait is still on" "started:permission" "$(g91_settle 1)"
+
+  # --- 91n: the claim ends while a prompt is open ---
+  g84_reset; G91_D=$(g91_proj n)
+  g91_ask "$G91_D"; g91_settle 1 > /dev/null
+  echo 409 > "$G84_ACT.status"; printf '{"error":"claim_expired"}' > "$G84_ACT.body"
+  g91_end "$G91_D" PostToolBatch; g91_settle 2 > /dev/null
+  assert_eq "91n: a 409 on the end stops the claim's reports as for a heartbeat" "0||4242:777|" \
+    "$(g91_silent)|$(cat "$G91_D/.stride/.heartbeat-stopped" 2>/dev/null)|$(g91_files "$G91_D")"
+  g91_nothing_n=$(g84_count); g91_ask "$G91_D"; sleep 1.5
+  assert_eq "91n: and the next prompt sends nothing" "$g91_nothing_n" "$(g84_count)"
+  g84_reset; G91_D=$(g91_proj n2)
+  g91_ask "$G91_D"; g91_ask "$G91_D" h1; g91_settle 1 > /dev/null
+  printf '4242:777\n' > "$G91_D/.stride/.heartbeat-stopped"
+  g91_end "$G91_D" PostToolBatch
+  assert_eq "91n: a claim stopped meanwhile clears the records and sends no end" "started:permission|" \
+    "$(g91_settle 1)|$(g91_files "$G91_D")"
+
+  # --- 91o: helpers that are gone, and the end of the session ---
+  g84_reset; G91_D=$(g91_proj o)
+  g91_ask "$G91_D" gone1; g91_ask "$G91_D" live2; g91_settle 1 > /dev/null
+  g91_end "$G91_D" Stop ""
+  assert_eq "91o: a Stop with no task list clears no helper" ".user-wait-on .user-wait.sub-gone1 .user-wait.sub-live2" "$(g91_files "$G91_D")"
+  g91_end "$G91_D" Stop "" '{"background_tasks":[{"id":"live2","type":"subagent"},{"id":7},"x"]}'
+  assert_eq "91o: a Stop clears a helper it no longer lists and keeps one it does" \
+    "started:permission|.user-wait-on .user-wait.sub-live2" "$(g91_settle 1)|$(g91_files "$G91_D")"
+  _g91_t="$G91_D/.stride/.user-wait.4242.777.sub-new3.Ab12cD"
+  echo permission > "$_g91_t"
+  g91_end "$G91_D" Stop "" '{"background_tasks":[]}'
+  assert_eq "91o: a Stop leaves a record another hook is still writing" "yes" "$([ -e "$_g91_t" ] && echo yes)"
+  rm -f "$_g91_t"
+  assert_eq "91o: the last one gone sends the end" "started:permission finished" "$(g91_settle 2)"
+  g84_reset; G91_D=$(g91_proj o2)
+  g91_ask "$G91_D"; g91_ask "$G91_D" h1; g91_settle 1 > /dev/null
+  g91_end "$G91_D" SessionEnd
+  assert_eq "91o: the end of the session ends every wait" "started:permission finished|" "$(g91_settle 2)|$(g91_files "$G91_D")"
+
+  # --- 91p: an end never overtakes its start ---
+  g84_reset; G91_D=$(g91_proj p); echo 1 > "$G84_ACT.sleep"
+  g91_ask "$G91_D"; g84_wait 1 > /dev/null; g91_end "$G91_D" PostToolBatch; sleep 0.3
+  assert_eq "91p: an end during the start's post waits for it" "started:permission" "$(g91_seen)"
+  assert_eq "91p: and then goes out" "started:permission finished" "$(g91_settle 2)"
+  g84_reset
+  g91_ask "$G91_D"; g91_end "$G91_D" PostToolBatch
+  assert_eq "91p: a prompt answered at once sends nothing" "" "$(sleep 1; g91_settle 0)"
+
+  # --- 91q: a dead worker's lock, and an end that got no answer ---
+  g84_reset; G91_D=$(g91_proj q)
+  printf 'dead.1\n' > "$G91_D/.stride/.user-wait-lock.4242.777"
+  g91_ask "$G91_D"; g84_wait 1 120 > /dev/null; sleep 0.5
+  assert_eq "91q: a lock left by a dead worker is taken over and released" "started:permission|no" \
+    "$(g91_seen)|$(g84_file "$G91_D/.stride/.user-wait-lock.4242.777")"
+  echo 500 > "$G84_ACT.status"; g91_end "$G91_D" PostToolBatch; g91_settle 2 > /dev/null; rm -f "$G84_ACT.status"
+  g91_end "$G91_D" PostToolBatch h9
+  assert_eq "91q: an end the server failed on is sent again at the next event" "started:permission finished finished|" \
+    "$(g91_settle 3)|$(g91_files "$G91_D")"
+
+  # --- 91r: the kind changes during the wait ---
+  g84_reset; G91_D=$(g91_proj r)
+  g91_ask "$G91_D" h1; g91_settle 1 > /dev/null; g91_ask "$G91_D" "" AskUserQuestion; g91_settle 2 > /dev/null
+  g91_end "$G91_D" PostToolBatch h1; g91_settle 2 > /dev/null; g91_end "$G91_D" PostToolBatch
+  assert_eq "91r: a question during a permission wait reports the new kind, and one end" \
+    "started:permission started:question finished" "$(g91_settle 3)"
+
+  # --- 91t: both scripts share the records and send the same bytes ---
+  if command -v pwsh > /dev/null 2>&1; then
+    G91_PS1="$SCRIPT_DIR/stride-hook.ps1"
+    for _g91_o in sh ps1; do
+      _g91_a="$HOOK_SCRIPT"; _g91_b="$G91_PS1"
+      [ "$_g91_o" = "ps1" ] && { _g91_a="$G91_PS1"; _g91_b="$HOOK_SCRIPT"; }
+      g84_reset; G91_D=$(g91_proj t)
+      g91_ask "$G91_D" h1 "" "$_g91_a"; _g91_r=$(g91_silent); g84_wait 1 100 > /dev/null; sleep 0.5
+      g91_end "$G91_D" PostToolBatch h1 "" "$_g91_b"; g84_wait 2 100 > /dev/null; sleep 1.5
+      assert_eq "91t: a wait begun by one script ($_g91_o) is ended by the other" "0| 0| started:permission finished|" \
+        "$_g91_r $(g91_silent) $(g91_seen)|$(g91_files "$G91_D")"
+      jq -r .hex "$G84_LOG" > "$G91_DIR/hex-$_g91_o"
+    done
+    assert_eq "91t: with the same request bytes" "$(cat "$G91_DIR/hex-sh")" "$(cat "$G91_DIR/hex-ps1")"
+  else
+    echo "  SKIP: 91t: pwsh not available"
+  fi
+
+  g84_reset
+  kill "$G91_SRV_PID" 2>/dev/null; wait "$G91_SRV_PID" 2>/dev/null
+fi
 
 # ============================================================
 # Test Group 78: W2260 -- per-group timing and the slow-group skip

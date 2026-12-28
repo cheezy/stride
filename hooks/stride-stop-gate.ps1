@@ -49,19 +49,76 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $ProjectDir = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { '.' }
-$LoopStateFile = Join-Path $ProjectDir '.stride/.loop-state.json'
-$BlockCounterFile = Join-Path $ProjectDir '.stride/.stop-gate-blocks'
+# (D600) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it.
+
+# The attributes of what is at $Path itself, a link (a dangling one too) never
+# followed; -1 when nothing is there.
+function Get-StridePathAttribute {
+    param([string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [int](New-Object System.IO.FileInfo($full)).Attributes
+}
+
+function Test-StrideLink {
+    param([string]$Path)
+    $a = Get-StridePathAttribute -Path $Path
+    return ($a -ne -1 -and ($a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Removes a link and leaves what it points at alone. Anything else stays.
+function Remove-StrideLink {
+    param([string]$Path)
+    if (-not (Test-StrideLink -Path $Path)) { return }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    try { [System.IO.File]::Delete($full) } catch { }
+    # Windows removes a link to a directory only as a directory.
+    if (Test-StrideLink -Path $Path) { try { [System.IO.Directory]::Delete($full, $false) } catch { } }
+}
+
+# Renames the finished temporary file $Tmp onto the state file $Dest. A link
+# there is removed first: Move-Item would move INTO a linked directory. Throws
+# when it cannot, so the caller's catch cleans up.
+function Move-StrideStateFile {
+    param([string]$Tmp, [string]$Dest)
+    Remove-StrideLink -Path $Dest
+    if ((Test-StrideLink -Path $Dest) -or (Test-Path -LiteralPath $Dest -PathType Container)) {
+        throw 'the state path is not a file'
+    }
+    Move-Item -LiteralPath $Tmp -Destination $Dest -Force -ErrorAction Stop
+}
+
+# (D600) A .stride that is a link is never used: below a file, no path exists.
+$StrideDir = Join-Path $ProjectDir '.stride'
+if (Test-StrideLink -Path $StrideDir) {
+    if ($env:OS -eq 'Windows_NT') { $StrideDir = Join-Path $PSCommandPath '.stride' } else { $StrideDir = '/dev/null/.stride' }
+}
+$LoopStateFile = Join-Path $StrideDir '.loop-state.json'
+$BlockCounterFile = Join-Path $StrideDir '.stop-gate-blocks'
+# Through a temporary file and a rename, so a link there is never written
+# through. Throws when it cannot.
+function Write-BlockCount {
+    param([string]$Line)
+    $tmp = Join-Path $StrideDir ('state.' + [guid]::NewGuid().ToString('N'))
+    try {
+        Set-Content -LiteralPath $tmp -Value $Line -Encoding UTF8 -ErrorAction Stop
+        Move-StrideStateFile -Tmp $tmp -Dest $BlockCounterFile
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
 # (W2125) The record carrying the two terminal states that cannot be derived —
 # an explicit user halt, and an unrecoverable error. The full contract is in
 # skills/stride-workflow/terminal-states.md.
-$TerminalStateFile = Join-Path $ProjectDir '.stride/.terminal-state.json'
+$TerminalStateFile = Join-Path $StrideDir '.terminal-state.json'
 # (W2178) Written only by stride-hook; read here as a POINTER, never as a fact:
 # its TASK_IDENTIFIER survives a completion, an unclaim, and the session that
 # wrote it. The live task is the fact.
 $EnvCacheFile = Join-Path $ProjectDir '.stride-env-cache'
 # (W3324) The session's skip list, read only through stride-skip-list.ps1,
 # which validates every identifier. A task on it is never named claimable here.
-$SkipFilePath = Join-Path $ProjectDir '.stride/.session-skip'
+$SkipFilePath = Join-Path $StrideDir '.session-skip'
 # BLOCK CONDITIONS (two, mutually exclusive — see the shell half's header for
 # the full statement). The loop-state file's presence selects which applies, so
 # at most ONE API call is made on any path but one (a 422 for exclude=, asked
@@ -250,7 +307,7 @@ function Exit-IfSubagentRunning {
             $pendingIds = @()
         }
     }
-    $stopPendingFile = Join-Path $ProjectDir '.stride/.stop-pending-since.json'
+    $stopPendingFile = Join-Path $StrideDir '.stop-pending-since.json'
     $stopPendingMaxSecs = 1800
     if ($pending.Count -gt 0) {
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -283,11 +340,11 @@ function Exit-IfSubagentRunning {
             if (-not ((Test-Path -LiteralPath $stopPendingFile) -and -not (Test-Path -LiteralPath $stopPendingFile -PathType Leaf))) {
                 $spTmp = $null
                 try {
-                    $spDir = Join-Path $ProjectDir '.stride'
+                    $spDir = $StrideDir
                     if (-not (Test-Path -LiteralPath $spDir)) { New-Item -ItemType Directory -Force -Path $spDir -ErrorAction Stop | Out-Null }
                     $spTmp = Join-Path $spDir ("stop-pending.{0}.tmp" -f ([System.IO.Path]::GetRandomFileName()))
                     [System.IO.File]::WriteAllText($spTmp, (([ordered]@{ identifier = $Ident; agents = $agentsKey; since_epoch = $nowEpoch } | ConvertTo-Json -Compress) + "`n"))
-                    Move-Item -LiteralPath $spTmp -Destination $stopPendingFile -Force -ErrorAction Stop
+                    Move-StrideStateFile -Tmp $spTmp -Dest $stopPendingFile
                     $recorded = $true
                 } catch {
                     if ($spTmp -and (Test-Path -LiteralPath $spTmp)) { Remove-Item -LiteralPath $spTmp -Force -ErrorAction SilentlyContinue }
@@ -469,8 +526,8 @@ if (Test-Path -LiteralPath $TerminalStateFile) {
 # through; the gate never deletes either file and never echoes their content. A
 # record that is ours but malformed is reported as unsanctioned, unless a claim
 # is held, when the held-claim rule decides.
-$ContinuousModeFile = Join-Path $ProjectDir '.stride/.continuous-mode'
-$ContinuousWaitingFile = Join-Path $ProjectDir '.stride/.continuous-waiting'
+$ContinuousModeFile = Join-Path $StrideDir '.continuous-mode'
+$ContinuousWaitingFile = Join-Path $StrideDir '.continuous-waiting'
 if ((Test-Path -LiteralPath $ContinuousWaitingFile) -and (Test-Path -LiteralPath $ContinuousModeFile)) {
     $cwCurrent = ''
     if ($rawInput) {
@@ -773,8 +830,7 @@ if (-not (Test-Path -LiteralPath $LoopStateFile)) {
         if (-not (Test-Path -LiteralPath $heldDir)) {
             New-Item -ItemType Directory -Path $heldDir -Force -ErrorAction Stop | Out-Null
         }
-        Set-Content -LiteralPath $BlockCounterFile -Value ("{0} {1}" -f $heldKey, ($heldCount + 1)) `
-            -Encoding UTF8 -ErrorAction Stop
+        Write-BlockCount -Line ("{0} {1}" -f $heldKey, ($heldCount + 1))
     } catch {
         Exit-PermitUndetermined -Why 'the block count could not be recorded, and an uncounted block cannot be bounded'
     }
@@ -991,12 +1047,10 @@ if (($count + 1) -gt $MaxBlocks) {
 # block wedges the session. This guard exists because wedging is worse than
 # missing a gate, so its own failure must resolve on the missing-a-gate side.
 try {
-    $strideDir = Join-Path $ProjectDir '.stride'
-    if (-not (Test-Path -LiteralPath $strideDir)) {
-        New-Item -ItemType Directory -Force -Path $strideDir -ErrorAction Stop | Out-Null
+    if (-not (Test-Path -LiteralPath $StrideDir)) {
+        New-Item -ItemType Directory -Force -Path $StrideDir -ErrorAction Stop | Out-Null
     }
-    Set-Content -LiteralPath $BlockCounterFile -Value ("{0} {1}" -f $completedIdent, ($count + 1)) `
-        -Encoding UTF8 -ErrorAction Stop
+    Write-BlockCount -Line ("{0} {1}" -f $completedIdent, ($count + 1))
 } catch {
     Exit-PermitUndetermined -Why 'the block count could not be recorded, and an uncounted block cannot be bounded'
 }

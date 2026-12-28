@@ -252,6 +252,34 @@ A full credential-hygiene sweep of this repository (no tracked secrets, no
 hardcoded credentials, no token literal in git history) is recorded in
 [`SUBMISSION-AUDIT.md`](SUBMISSION-AUDIT.md).
 
+## Project folders made by someone else
+
+The hooks run in every project you open, on every tool call, so the files in a
+project folder are not trusted.
+
+- **No write follows a link.** The hooks and scripts write their state files (in
+  `.stride/`, plus `.stride-env-cache`, `.stride-changed-files.json`,
+  `.stride-diff-upload-state` and `.stride-dirty-baseline`) to a temporary file
+  and rename it into place, or create them only where nothing exists. A link in
+  the place of one is replaced, or taken as an existing marker, and what it points
+  at is left alone. `heartbeat.log` and the skip list are appended to only while
+  they are regular files.
+- **The agent's own commands** write a few files in `.stride/` as the skills say
+  (the workflow marker, the saved server reply, the halt record, reports) with a
+  plain `>` or `tee`. Before every Bash command the hook removes the links in
+  `.stride/`, whatever their names, and those one folder down. A download into
+  `.stride/attachments/` through a link is refused instead.
+- **A `.stride` that is a link is not used.** The hooks write, delete and send
+  nothing on the strength of it, and the claim says so on standard error. The
+  workflow stops at its first step and asks you to make it a real folder. Your
+  `.stride.md` commands still run. The skill gate still reads its marker there.
+- **`.stride-env-cache` is data.** Only the names the plugin itself writes are
+  taken, each with one complete quoted value, and no part of the file is run. A
+  file that ends inside a quote loads nothing. A commit range from it that `git`
+  could read as an option is not used.
+- **Your `.stride.md` is still yours to read first.** Its commands run when you
+  claim and complete tasks, so review it in a project you did not write.
+
 ## The skill gate (`stride-skill-gate.sh`)
 
 A purely **local** PreToolUse gate on `Skill` invocations. It reads a marker

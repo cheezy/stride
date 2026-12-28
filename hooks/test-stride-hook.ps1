@@ -109,6 +109,10 @@ $script:PASS = 0
 $script:FAIL = 0
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $HookScript = Join-Path $ScriptDir 'stride-hook.ps1'
+# (D600) What a function that writes a state file calls, for the groups that load
+# single functions out of the hook.
+$StateFileFns = @('Get-StridePathAttribute', 'Test-StrideLink', 'Remove-StrideLink', 'Move-StrideStateFile',
+    'Test-StrideDirOk', 'Get-StrideDir', 'Write-StrideStateFile')
 
 # --- Assertion helpers ---
 
@@ -1234,7 +1238,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putSuccessProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 # Bind a one-shot listener on an ephemeral port.
 $putPort = 18877
@@ -1337,7 +1341,7 @@ try {
 # 7a2 (D478): a bundled completion uploads for the task its URL names, although the
 # cache still holds the task before it.
 Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
-    -Value "TASK_ID=42`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='42'`nTASK_BASE_REF='abc'" -Encoding UTF8
 $bundledPort = 18986
 $bundledFixture = Join-Path $TmpDir 'put-bundled-fixture.txt'
 if (Test-Path $bundledFixture) { Remove-Item -Force $bundledFixture }
@@ -1400,7 +1404,7 @@ echo "ran"
 ```
 '@ -Encoding UTF8
 Set-Content -Path (Join-Path $exclProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 & git -C $exclProj init -q 2>$null | Out-Null
 & git -C $exclProj config user.email 'test@example.com' 2>$null | Out-Null
 & git -C $exclProj config user.name 'Test' 2>$null | Out-Null
@@ -1514,7 +1518,7 @@ Set-Content -Path (Join-Path $excl2Proj '.stride.md') -Value @'
 echo "reviewing"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $excl2Proj '.stride-env-cache') -Value "TASK_ID=42" -Encoding UTF8
+Set-Content -Path (Join-Path $excl2Proj '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 Set-Content -Path (Join-Path $excl2Proj '.stride-changed-files.json') `
     -Value '[{"path":".stride-diff-upload-state","diff":"state body"},{"path":"lib/foo.ex","diff":"real patch"},{"path":"sub/.stride-changed-files.json","diff":"user file"},{"path":".stride_auth.md","diff":"SECRET"}]' -Encoding UTF8
 $excl2Port = 18893
@@ -1585,7 +1589,7 @@ Set-Content -Path (Join-Path $refuseProj '.stride.md') -Value @'
 echo "reviewing"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $refuseProj '.stride-env-cache') -Value "TASK_ID=42" -Encoding UTF8
+Set-Content -Path (Join-Path $refuseProj '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 Set-Content -Path (Join-Path $refuseProj '.stride-changed-files.json') `
     -Value '[{"path":"lib/foo.ex","diff":"real patch"},{"diff":"entry with no path property"},{"path":".stride_auth.md","diff":"placeholder-not-a-real-token"}]' -Encoding UTF8
 $refusePort = 18905
@@ -1688,7 +1692,7 @@ Set-Content -Path (Join-Path $rawProj '.stride.md') -Value @'
 echo "reviewing"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $rawProj '.stride-env-cache') -Value "TASK_ID=42" -Encoding UTF8
+Set-Content -Path (Join-Path $rawProj '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 $rawSnapshot = '[{"path":"lib/foo.ex","diff":"real patch"},{"diff":"entry with no path property"}]'
 Set-Content -Path (Join-Path $rawProj '.stride-changed-files.json') -Value $rawSnapshot -Encoding UTF8 -NoNewline
 $rawPort = 18906
@@ -1750,7 +1754,7 @@ Set-Content -Path (Join-Path $escProj '.stride.md') -Value @'
 echo "reviewing"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $escProj '.stride-env-cache') -Value "TASK_ID=42" -Encoding UTF8
+Set-Content -Path (Join-Path $escProj '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 Set-Content -Path (Join-Path $escProj '.stride-changed-files.json') `
     -Value '[{"path":"lib/foo.ex","diff":"real patch"},{"diff":"entry with no path property"},{"path":"\u002estride_auth.md","diff":"placeholder-not-a-real-token"}]' -Encoding UTF8
 $escPort = 18907
@@ -1829,7 +1833,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putVarProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putVarProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $putVarPort = 18878
 # Build .stride_auth.md from single-quoted lines so backticks stay literal.
@@ -1907,7 +1911,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putFailProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putFailProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 # Port 1 is unreachable on every reasonable system.
 $failCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
@@ -1933,7 +1937,7 @@ echo "ran"
 ```
 '@ -Encoding UTF8
 Set-Content -Path (Join-Path $noSnapProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 $noSnapCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
 $noSnapJson = "{`"tool_input`":{`"command`":`"$noSnapCmd`"}}"
 $r = Invoke-HookScript -InputJson $noSnapJson -Phase 'pre' -ProjectDir $noSnapProj
@@ -1951,7 +1955,7 @@ echo "ran"
 Set-Content -Path (Join-Path $noTokProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $noTokProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 # No Authorization header in the agent's curl.
 $noTokCmd = 'curl -X PATCH http://stride.example.com/api/tasks/99/complete'
 $noTokJson = "{`"tool_input`":{`"command`":`"$noTokCmd`"}}"
@@ -1973,7 +1977,7 @@ Set-Content -Path (Join-Path $noIdProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 # Env cache without TASK_ID.
 Set-Content -Path (Join-Path $noIdProj '.stride-env-cache') `
-    -Value "TASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_BASE_REF='abc'" -Encoding UTF8
 $noIdCmd = 'curl -X PATCH http://stride.example.com/api/tasks/none/complete -H "Authorization: Bearer tok"'
 $noIdJson = "{`"tool_input`":{`"command`":`"$noIdCmd`"}}"
 $r = Invoke-HookScript -InputJson $noIdJson -Phase 'pre' -ProjectDir $noIdProj
@@ -1996,7 +2000,7 @@ Set-Content -Path (Join-Path $d127Proj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 # STALE env cache — a previous task's id.
 Set-Content -Path (Join-Path $d127Proj '.stride-env-cache') `
-    -Value "TASK_ID=111`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='111'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $d127Port = 18879
 $d127Fixture = Join-Path $TmpDir 'd127-fixture.json'
@@ -2393,7 +2397,7 @@ Assert-Contains "8g-2: supplied GOAL_IDENTIFIER survives the fallback" "gident=[
 # 8h: precedence — server-supplied keys override stale cached values; keys
 # the server does not supply keep their cached values.
 $agEnvProjH = New-AfterGoalEnvProject -Suffix 'precedence'
-Set-Content -Path (Join-Path $agEnvProjH '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+Set-Content -Path (Join-Path $agEnvProjH '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 $agEnvInputH = Build-AfterGoalInputFull `
     -PrimaryCommand 'curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete' `
     -Inner @{
@@ -2408,7 +2412,7 @@ Assert-Contains "8h: server-supplied TASK_ID overrides the stale cached value" "
 Assert-Contains "8h: GOAL_ID exported alongside" "gid=[7]" $r.Stdout
 
 $agEnvProjH2 = New-AfterGoalEnvProject -Suffix 'precedence-keep'
-Set-Content -Path (Join-Path $agEnvProjH2 '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+Set-Content -Path (Join-Path $agEnvProjH2 '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 $agEnvInputH2 = Build-AfterGoalInputFull `
     -PrimaryCommand 'curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete' `
     -Inner @{
@@ -2450,7 +2454,7 @@ Assert-Contains "8i: crafted value arrives literally in the section" "gtitle=[x'
 # the env cache survives (the agent still needs GOAL_ID for the follow-up
 # PATCH); the diff snapshot artifacts are still removed.
 $agEnvProjJ = New-AfterGoalEnvProject -Suffix 'cleanup-defer'
-Set-Content -Path (Join-Path $agEnvProjJ '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+Set-Content -Path (Join-Path $agEnvProjJ '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 Set-Content -Path (Join-Path $agEnvProjJ '.stride-changed-files.json') -Value '[]' -Encoding UTF8
 $agEnvInputJ = Build-AfterGoalInputFull `
     -PrimaryCommand 'curl -X PATCH https://stridelikeaboss.com/api/tasks/99/mark_reviewed' `
@@ -2485,7 +2489,7 @@ if (Test-Path (Join-Path $agEnvProjJ '.stride-changed-files.json')) {
 
 # 8j-2: mark_reviewed WITHOUT after_goal keeps the existing cleanup.
 $agEnvProjJ2 = New-AfterGoalEnvProject -Suffix 'cleanup-normal'
-Set-Content -Path (Join-Path $agEnvProjJ2 '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+Set-Content -Path (Join-Path $agEnvProjJ2 '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
 $agEnvInputJ2 = Build-AfterGoalInputFull `
     -PrimaryCommand 'curl -X PATCH https://stridelikeaboss.com/api/tasks/99/mark_reviewed' `
     -Inner @{
@@ -2538,7 +2542,7 @@ if (@($agEnvCacheK | Where-Object { $_ -match '^HOOK_NAME=' }).Count -gt 0) {
 # A genuine seeded record must also survive untouched.
 $agEnvProjK2 = New-AfterGoalEnvProject -Suffix 'recordns'
 Set-Content -Path (Join-Path $agEnvProjK2 '.stride-env-cache') `
-    -Value "TASK_HEAD_REF_77=aaaa111genuine" -Encoding UTF8
+    -Value "TASK_HEAD_REF_77='aaaa111genuine'" -Encoding UTF8
 $agEnvInputK2 = Build-AfterGoalInputFull `
     -PrimaryCommand 'curl -X PATCH https://stridelikeaboss.com/api/tasks/99/complete' `
     -Inner @{
@@ -2569,7 +2573,7 @@ if ($agEnvCacheK2 -match 'ffff999bogus' -or $agEnvCacheK2 -match 'STRIDE_OPEN_WI
     $script:Pass++
 }
 Assert-Contains "8k2 (D258): the genuine seeded head record is untouched" `
-    "TASK_HEAD_REF_77=aaaa111genuine" $agEnvCacheK2
+    "TASK_HEAD_REF_77='aaaa111genuine'" $agEnvCacheK2
 Assert-Contains "8k2 (D258): a legitimate server key on the same env still lands" `
     "GOAL_ID='7'" $agEnvCacheK2
 
@@ -2668,7 +2672,7 @@ function New-SelfHealProject {
     Set-Content -Path (Join-Path $dir '.stride-changed-files.json') `
         -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride-env-cache') `
-        -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+        -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
     return $dir
 }
 
@@ -3346,7 +3350,7 @@ function New-GitRepo {
     & git -C $dir add tracked.txt 2>$null | Out-Null
     & git -C $dir commit -q -m 'v2' 2>$null | Out-Null
     $putBase = (& git -C $dir rev-parse 'HEAD~1' | Out-String).Trim()
-    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID=42`nTASK_BASE_REF=$putBase" -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID='42'`nTASK_BASE_REF='$putBase'" -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride.md') -Value @'
 ## before_doing
 ```bash
@@ -3403,7 +3407,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimC -Phase 'post' -ProjectDir $brC
     Assert-Exit "10c: garbage-stdout claim exits 0" 0 $r.ExitCode
     $cacheC = Get-Content -Raw -Path (Join-Path $brC '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID=42" $cacheC
+    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID='42'" $cacheC
     Assert-Contains "10c: garbage stdout still refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headC'" $cacheC
     if (-not (Test-Path (Join-Path $brC '.stride-changed-files.json'))) {
         Write-Host "  PASS: 10c: base-ref-only refresh removes the stale snapshot" -ForegroundColor Green
@@ -3424,7 +3428,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimD -Phase 'post' -ProjectDir $brD
     Assert-Exit "10d: missing-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheD = Get-Content -Raw -Path (Join-Path $brD '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheD
+    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheD
     Assert-Contains "10d: missing persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headD'" $cacheD
 
     # 10e: a non-claim post invocation (complete URL) leaves TASK_BASE_REF
@@ -3435,7 +3439,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimE -Phase 'post' -ProjectDir $brE
     Assert-Exit "10e: complete URL exits 0" 0 $r.ExitCode
     $cacheE = Get-Content -Raw -Path (Join-Path $brE '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF=$putBaseE" $cacheE
+    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF='$putBaseE'" $cacheE
 
     # 10f: garbage stdout in a NON-git directory (rev-parse fails) never crashes
     # the hook and writes no cache.
@@ -3476,7 +3480,7 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimG -Phase 'post' -ProjectDir $brG
     Assert-Exit "10g: non-JSON-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheG = Get-Content -Raw -Path (Join-Path $brG '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheG
+    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheG
     Assert-Contains "10g: non-JSON persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headG'" $cacheG
 
     # 10h: garbage stdout with NO pre-existing cache creates one containing only
@@ -4160,7 +4164,7 @@ Set-Content -Path (Join-Path $blUpProj '.stride-changed-files.json') `
 # the working-tree ones this case is about.
 $blHead = (& git -C $blUpProj rev-parse HEAD | Out-String).Trim()
 Set-Content -Path (Join-Path $blUpProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=$blHead" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='$blHead'" -Encoding UTF8
 
 $blPort = 18877
 $blFixture = Join-Path $TmpDir 'baseline-put-fixture.json'
@@ -4286,7 +4290,7 @@ function New-D119Project {
 echo "after_goal_ran for $GOAL_IDENTIFIER"
 ```
 '@ -Encoding UTF8
-    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
     return $dir
 }
 
@@ -4506,7 +4510,7 @@ Set-Content -Path (Join-Path $w16dProj '.stride.md') -Value @'
 echo "after_goal_ran"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $w16dProj '.stride-env-cache') -Value 'TASK_ID=99' -Encoding UTF8
+Set-Content -Path (Join-Path $w16dProj '.stride-env-cache') -Value "TASK_ID='99'" -Encoding UTF8
 $w16dInput = @{
     tool_input    = @{ command = 'curl -X PATCH http://localhost:19099/api/tasks/99/complete -H "Authorization: Bearer tok"' }
     tool_response = @{ stdout = '{"data":{"id":99},"hoo' }
@@ -4755,7 +4759,7 @@ git pull -q origin main
 '@ -Encoding UTF8
     # Stale cache from a "previous session" — must be fully replaced.
     Set-Content -Path (Join-Path $cloneA '.stride-env-cache') `
-        -Value "TASK_ID=OLD1`nTASK_BASE_REF=1111111111111111111111111111111111111111" -Encoding UTF8
+        -Value "TASK_ID='OLD1'`nTASK_BASE_REF='1111111111111111111111111111111111111111'" -Encoding UTF8
     $d142Claim = @{
         tool_input = @{ command = 'curl -X POST https://stride.example.com/api/tasks/claim' }
         tool_response = @{ stdout = '{"data":{"id":142,"identifier":"D142","title":"Cross clone","status":"in_progress","complexity":"medium","priority":"high"}}'; stderr = ''; interrupted = $false }
@@ -4789,7 +4793,7 @@ git pull -q origin main
     Set-Content -Path (Join-Path $crProj '.stride-changed-files.json') `
         -Value '[{"path":"tracked.txt","diff":"task work"}]' -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride-env-cache') `
-        -Value "TASK_ID=99`nTASK_BASE_REF=$crBase" -Encoding UTF8
+        -Value "TASK_ID='99'`nTASK_BASE_REF='$crBase'" -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride.md') -Value @'
 ## after_doing
 ```bash
@@ -5287,8 +5291,8 @@ echo "ran"
 
 function Set-CaptureBase {
     param([string]$Dir, [string]$TaskId = '42', [string]$BaseRef = '')
-    $lines = "TASK_ID=$TaskId"
-    if ($BaseRef) { $lines = $lines + "`nTASK_BASE_REF=$BaseRef" }
+    $lines = "TASK_ID='$TaskId'"
+    if ($BaseRef) { $lines = $lines + "`nTASK_BASE_REF='$BaseRef'" }
     Set-Content -Path (Join-Path $Dir '.stride-env-cache') -Value $lines -Encoding UTF8
 }
 
@@ -5370,7 +5374,7 @@ $g21jBase = (& git -C $g21j rev-parse HEAD | Out-String).Trim()
 Set-Content -Path (Join-Path $g21j 'tracked.txt') -Value 'changed' -Encoding UTF8
 & git -C $g21j add tracked.txt 2>$null | Out-Null
 & git -C $g21j commit -q -m 'work' 2>$null | Out-Null
-Set-Content -Path (Join-Path $g21j '.stride-env-cache') -Value "TASK_ID=42`nTASK_BASE_REF='$g21jBase'" -Encoding UTF8
+Set-Content -Path (Join-Path $g21j '.stride-env-cache') -Value "TASK_ID='42'`nTASK_BASE_REF='$g21jBase'" -Encoding UTF8
 $null = Invoke-CaptureRun -Dir $g21j
 $e21j = Get-CaptureEntries -Dir $g21j
 Assert-Eq "21j: a quoted base ref still resolves" "1" "$(@($e21j | Where-Object { $_.path -eq 'tracked.txt' }).Count)"
@@ -5587,7 +5591,7 @@ $g21cc = New-CaptureRepo -Name 'g21-refuse'
 $g21ccBase = (& git -C $g21cc rev-parse HEAD | Out-String).Trim()
 Set-Content -Path (Join-Path $g21cc 'seed.txt') -Value 'edited' -Encoding UTF8
 Set-Content -Path (Join-Path $g21cc '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=$g21ccBase`nTASK_BASE_REF_OWNER=55" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='$g21ccBase'`nTASK_BASE_REF_OWNER='55'" -Encoding UTF8
 $r21cc = Invoke-CaptureRun -Dir $g21cc -TaskId '99'
 Assert-Eq "21cc: a foreign-owned base yields an empty snapshot, not another task's diff" "[]" `
     ((Get-Content -Raw -Path (Join-Path $g21cc '.stride-changed-files.json')).Trim())
@@ -5607,7 +5611,7 @@ Set-Content -Path $g21ddVictim -Value 'PRECIOUS CONTENT MUST SURVIVE' -Encoding 
 $g21ddBefore = Get-Content -Raw -Path $g21ddVictim
 Set-Content -Path (Join-Path $g21dd 'seed.txt') -Value 'edited' -Encoding UTF8
 Set-Content -Path (Join-Path $g21dd '.stride-env-cache') `
-    -Value "TASK_ID=42`nTASK_BASE_REF=--output=$g21ddVictim" -Encoding UTF8
+    -Value "TASK_ID='42'`nTASK_BASE_REF='--output=$g21ddVictim'" -Encoding UTF8
 $null = Invoke-CaptureRun -Dir $g21dd
 Assert-Eq "21dd: an option-shaped TASK_BASE_REF does not overwrite a file outside the repo" `
     $g21ddBefore (Get-Content -Raw -Path $g21ddVictim)
@@ -5633,7 +5637,7 @@ Assert-Eq "21dd: and the capture still produces a well-formed snapshot" "True" `
 Write-Host ""
 Start-SuiteGroup '22' "W2101 per-task record layer"
 
-$g22Want = @(
+$g22Want = $StateFileFns + @(
     'ConvertTo-ShSingleQuoted', 'Get-TaskRecordKey', 'Get-TaskBaseRefKey', 'Get-TaskHeadRefKey',
     'Get-TaskOwnedKey', 'Get-TaskBaseAtKey', 'Get-TaskNarrowedKey', 'Get-EnvCacheLine',
     'Split-EnvCacheRecord', 'Read-TaskRecord',
@@ -8518,7 +8522,7 @@ $ProjectDir = $g24SavedProjectDir
 Write-Host ""
 Start-SuiteGroup '25' "W2103 per-window eviction"
 
-$g25Want = @(
+$g25Want = $StateFileFns + @(
     'Get-DeadOpenWindowId', 'Select-KeptWindowRecord', 'Get-CarriedWindowRecordLine',
     'Resolve-CaptureNarrowing', 'Invoke-ReplayNarrowingDecision',
     'Get-TaskNarrowedRecord', 'Test-AnotherOpenWindowExists', 'Get-OpenWindowMaxAgeSecs',
@@ -10758,7 +10762,7 @@ Start-SuiteGroup '31' "D286 non-ASCII dirty baseline"
 # hash-object outputs proves the arithmetic, not the filter. The set mirrors the
 # bash parity case 7ff's own want-list, which is the established list for
 # driving this function out of process.
-$g31Want = @('Write-DirtyBaseline', 'Read-DirtyBaseline', 'Split-NulList', 'Get-GitDiffBody',
+$g31Want = $StateFileFns + @('Write-DirtyBaseline', 'Read-DirtyBaseline', 'Split-NulList', 'Get-GitDiffBody',
              'Invoke-GitCapture', 'Get-NumstatBinarySet', 'Test-SafeRepoPath', 'Expand-OwnRanges',
              'Build-ChangedFilesSnapshot')
 $g31Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
@@ -15597,15 +15601,15 @@ $g54Skips = '{"step":"explorer","state":"skipped","reason_code":"ran_inline","re
 $g54Canon = '{"step":"planner","state":"skipped","reason":"q\"b\\n\nt\tc\u0001d\u007f/' + [char]0x2028 + [char]0xe9 +
     '"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}'
 [IO.File]::WriteAllText((Join-Path $g54Dir 'long.json'),
-    ('{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"' + ('\u00e9\ud83d\ude00' * 125) +
+    ('{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"' + ('\u00e9\ud83d\ude00' * 100) + ' ' + ('\u00e9\ud83d\ude00' * 25) +
      '"},{"name":"explorer","dispatched":false,"reason":"' + ('a' * 200) +
-     '"},{"name":"reviewer","dispatched":false,"reason":"' + ('b' * 201) + '"}]}'), $g54Utf8)
+     '"},{"name":"reviewer","dispatched":false,"reason":"' + ('b' * 200) + ' b' + '"}]}'), $g54Utf8)
 $g54Pair = [string][char]0xe9 + [char]::ConvertFromUtf32(0x1F600)
 
 # The unit rows load the functions under test from the hook's own text.
 $g54Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
 foreach ($f in $g54Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
-    if ($f.Name -in @('New-HeartbeatBody', 'ConvertTo-StrideJsonString', 'Get-StrideCodePointPrefix',
+    if ($f.Name -in @('New-HeartbeatBody', 'ConvertTo-StrideJsonString', 'Get-StrideCodePointPrefix', 'Get-StrideWordCut',
                       'Read-StrideWorkflowSteps', 'Get-StrideSkippedStepEvents')) {
         . ([scriptblock]::Create($f.Extent.Text))
     }
@@ -16139,7 +16143,7 @@ Write-Host ""
 Start-SuiteGroup '56' "W3280 after_doing and before_review hook outcomes (PowerShell)"
 
 foreach ($f in $g54Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
-    if ($f.Name -in @('ConvertTo-StrideOutcomeMs', 'New-StrideHookOutcomeEvent', 'Get-StrideOutcomeCommand', 'Get-StrideCodePointPrefix')) {
+    if ($f.Name -in @('ConvertTo-StrideOutcomeMs', 'New-StrideHookOutcomeEvent', 'Get-StrideWordCut', 'Get-StrideCodePointPrefix')) {
         . ([scriptblock]::Create($f.Extent.Text))
     }
 }

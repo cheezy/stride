@@ -2542,7 +2542,8 @@ param([string]$HookPs1, [string]$Dir, [string]$Base)
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($HookPs1, [ref]$null, [ref]$null)
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 $want = @('Get-GitDiffBody','Split-NulList','Get-NumstatBinarySet','Test-SafeRepoPath',
-          'Invoke-GitCapture','Expand-OwnRanges','Build-ChangedFilesSnapshot','Read-DirtyBaseline')
+          'Invoke-GitCapture','Expand-OwnRanges','Build-ChangedFilesSnapshot','Read-DirtyBaseline',
+          'Get-StridePathAttribute','Test-StrideDirOk','Get-StrideDir')
 $got = @()
 foreach ($f in $fns) { if ($want -contains $f.Name) { $got += $f.Name; . ([scriptblock]::Create($f.Extent.Text)) } }
 # A silently-incomplete extraction would make the comparison pass vacuously on
@@ -2644,7 +2645,9 @@ PARITY_PS1
 param([string]$HookPs1, [string]$Dir, [string]$Base)
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($HookPs1, [ref]$null, [ref]$null)
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
-$want = @('Write-DirtyBaseline','Split-NulList','Get-GitDiffBody','Invoke-GitCapture')
+$want = @('Write-DirtyBaseline','Split-NulList','Get-GitDiffBody','Invoke-GitCapture',
+          'Get-StridePathAttribute','Test-StrideLink','Remove-StrideLink','Move-StrideStateFile',
+          'Test-StrideDirOk','Get-StrideDir','Write-StrideStateFile')
 $got = @()
 foreach ($f in $fns) { if ($want -contains $f.Name) { $got += $f.Name; . ([scriptblock]::Create($f.Extent.Text)) } }
 if ($got.Count -ne $want.Count) {
@@ -9982,8 +9985,7 @@ end")"
   dead_open_window_ids 0 > "$D287_OUT.dead" 2>/dev/null
 
   # The loader gate: what actually reaches the environment.
-  D287_LINES=$(filter_cache_records)
-  set -a; eval "$D287_LINES" 2>/dev/null || true; set +a
+  load_env_cache
   printf '%s' "${TASK_BASE_REF_99:-<unset>}" > "$D287_OUT.env99"
   printf '%s' "$(task_base_ref_for 99)" > "$D287_OUT.reader99"
   printf '%s' "$(task_base_ref_for 6403)" > "$D287_OUT.reader6403"
@@ -9997,12 +9999,11 @@ end")"
 
   # FIXTURE GUARD, and it is not decoration. Several rows below assert that
   # something did NOT reach the environment, and a missing function produces
-  # exactly that shape: `$(filter_cache_records)` on a tree without it expands
-  # to nothing, `eval ""` sets nothing, and the row passes having tested
-  # nothing. Measured, not supposed — run against the pre-D287 tree, six of
+  # exactly that shape: a load_env_cache that is not there sets nothing, and the
+  # row passes having tested nothing. Measured, not supposed — run against the pre-D287 tree, six of
   # these nine rows passed for that reason. Recording what the harness actually
   # bound turns those into one loud failure instead of six quiet successes.
-  printf '%s %s' "$(type -t cache_record_start_lines)" "$(type -t filter_cache_records)" > "$D287_OUT.guard"
+  printf '%s %s' "$(type -t cache_record_start_lines)" "$(type -t load_env_cache)" > "$D287_OUT.guard"
 ) > /dev/null 2>&1 || true
 
 assert_eq "23z22 (D287): FIXTURE GUARD — both readers under test are actually bound (a missing one makes every did-not-reach row vacuous)" \
@@ -10094,8 +10095,7 @@ D287_E2E_READ=$(
   HAS_JQ=true RESPONSE_PAYLOAD='{}' source "$HOOK_SCRIPT" > /dev/null 2>&1 || true
   PROJECT_DIR="$D287_E2E"
   ENV_CACHE="$D287_E2E/.stride-env-cache"
-  STRIDE_CACHE_LINES=$(filter_cache_records)
-  set -a; eval "$STRIDE_CACHE_LINES" 2>/dev/null || true; set +a
+  load_env_cache
   printf '%s' "$(task_base_ref_for 777)"
 )
 assert_eq "23z24 (D287): task_base_ref_for reads nothing for the planted id after a real claim rebuild" \
@@ -13265,7 +13265,7 @@ else
 fi
 # The positive control: same fixture, jq restored, must BLOCK. Without it,
 # "exit 0 and empty stderr" is equally satisfied by a gate that simply crashed.
-g34_farm "$G34_FARM" bash jq mkdir date grep head cat tr rm id sed awk
+g34_farm "$G34_FARM" bash jq mkdir mktemp mv date grep head cat tr rm id sed awk
 g34_stub "$G34_FARM" "$G34_OK_BODY" 200
 printf '{}' | env -i CLAUDE_PROJECT_DIR="$G34_P" PATH="$G34_FARM" "$G34_BASH" "$STOP_GATE" > /dev/null 2>&1
 assert_exit "[bash-only] 34u: control — the same fixture blocks once jq is present" 2 "$?"
@@ -13391,9 +13391,9 @@ done
 # whose very next line permits rather than checking only the last one — with two
 # instances, a tail-based check could pass while the other arm failed closed.
 assert_eq "[bash-only] 34aa: the counter mkdir permits rather than failing closed" "2" \
-  "$(grep -c 'mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null \\' "$STOP_GATE" | tr -d ' ')"
+  "$(grep -c 'mkdir -p "$STRIDE_DIR" 2>/dev/null \\' "$STOP_GATE" | tr -d ' ')"
 assert_eq "[bash-only] 34aa: and EVERY failure arm reports rather than exiting bare" "2" \
-  "$(grep -A1 'mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null \\' "$STOP_GATE" \
+  "$(grep -A1 'mkdir -p "$STRIDE_DIR" 2>/dev/null \\' "$STOP_GATE" \
      | grep -c 'permit_undetermined' | tr -d ' ')"
 
 # 34p: the Windows delegation shim must PERMIT when the .ps1 is missing.
@@ -22603,8 +22603,9 @@ G86_SKIPS='{"step":"explorer","state":"skipped","reason_code":"ran_inline","reas
 # as a [datetime] through ConvertFrom-Json).
 printf '%s' '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}' > "$G86_DIR/canon.json"
 G86_CANON=$(printf '{"step":"planner","state":"skipped","reason":"q\\"b\\\\n\\nt\\tc\\u0001d\\u007f/\342\200\250\303\251"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}')
-# 250 code points, half of them outside the Basic Multilingual Plane.
-python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*125},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*201}]}))' > "$G86_DIR/long.json" 2>/dev/null
+# 251 code points in two words, half of them outside the Basic Multilingual
+# Plane; the first word is exactly 200 (D600: a cut ends at a whole word).
+python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*100+" "+"\u00e9\U0001F600"*25},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*200+" b"}]}))' > "$G86_DIR/long.json" 2>/dev/null
 
 # g86_unit <function and args> -- runs a hook function with the hook sourced.
 g86_unit() {

@@ -85,9 +85,12 @@ project_root() {
   printf '%s' "$start"
 }
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(project_root)}"
-STOP_FILE="$PROJECT_DIR/.stride/.continuous-stop"
-MARKER="$PROJECT_DIR/.stride/.orchestrator_active"
-SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+# (D600) A .stride that is a link is never used: below a file, no path exists.
+STRIDE_DIR="$PROJECT_DIR/.stride"
+[ -L "$STRIDE_DIR" ] && STRIDE_DIR=/dev/null/.stride
+STOP_FILE="$STRIDE_DIR/.continuous-stop"
+MARKER="$STRIDE_DIR/.orchestrator_active"
+SKIP_FILE="$STRIDE_DIR/.session-skip"
 SKIP_HELPER="$(cd "$(dirname "$0")" && pwd)/stride-skip-list.sh"
 NO_EXCLUDE=0
 EXCL=''

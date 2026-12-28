@@ -95,13 +95,16 @@
 set -uo pipefail
 
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-.}"
-LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
-BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
+# (D600) A .stride that is a link is never used: below a file, no path exists.
+STRIDE_DIR="$PROJECT_DIR/.stride"
+[ -L "$STRIDE_DIR" ] && STRIDE_DIR=/dev/null/.stride
+LOOP_STATE_FILE="$STRIDE_DIR/.loop-state.json"
+BLOCK_COUNTER_FILE="$STRIDE_DIR/.stop-gate-blocks"
 # (W2125) The record carrying the two terminal states that cannot be derived —
 # an explicit user halt, and an unrecoverable error. States 1 and 2 need no
 # file: they already follow from the loop-state file plus the API. The full
 # contract is in skills/stride-workflow/terminal-states.md.
-TERMINAL_STATE_FILE="$PROJECT_DIR/.stride/.terminal-state.json"
+TERMINAL_STATE_FILE="$STRIDE_DIR/.terminal-state.json"
 # (W2178) Written only by stride-hook.sh, and read here as a POINTER, never as
 # a fact: its TASK_IDENTIFIER survives a completion, an unclaim, and the session
 # that wrote it, and a claim whose response did not parse leaves the PREVIOUS
@@ -111,11 +114,25 @@ TERMINAL_STATE_FILE="$PROJECT_DIR/.stride/.terminal-state.json"
 ENV_CACHE_FILE="$PROJECT_DIR/.stride-env-cache"
 # (W2255) When a held-claim stop was first permitted for a pending subagent, and
 # how long such a wait may last before the gate treats the subagent as hung.
-STOP_PENDING_FILE="$PROJECT_DIR/.stride/.stop-pending-since.json"
+STOP_PENDING_FILE="$STRIDE_DIR/.stop-pending-since.json"
 STOP_PENDING_MAX_SECS=1800
 # (W3324) The session's skip list, read only through stride-skip-list.sh, which
 # validates every identifier. A task on it is never named claimable here.
-SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+SKIP_FILE="$STRIDE_DIR/.session-skip"
+
+# Writes stdin to the state file $1 through a temporary file and a rename, so a
+# link there is replaced, never written through.
+stride_state_write() {
+  local _sw_tmp
+  mkdir -p "$STRIDE_DIR" 2>/dev/null || return 1
+  _sw_tmp=$(mktemp "$STRIDE_DIR/state.XXXXXX" 2>/dev/null) || return 1
+  [ -L "$1" ] && rm -f "$1" 2>/dev/null
+  if cat > "$_sw_tmp" 2>/dev/null && [ ! -L "$1" ] && [ ! -d "$1" ] && mv -f "$_sw_tmp" "$1" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_sw_tmp" 2>/dev/null
+  return 1
+}
 # The helper sits beside this script. Parameter expansion, not dirname: nothing
 # at top level may run an external command before the jq check below, which
 # permits silently on a host missing tools (34u).
@@ -355,7 +372,7 @@ emit_block() {
 # otherwise it returns and the caller applies the gate. <clause> completes the
 # permit sentence: "still holds a claim" or "completed with no claim after it".
 permit_if_subagent_running() {
-  local _ident="$1" _clause="$2" _pending _pending_ids _now _since _recorded _sp_tmp _waited
+  local _ident="$1" _clause="$2" _pending _pending_ids _now _since _recorded _waited
   # (W2255, W3324) A stride subagent is still running for <ident>: the claim it
   # holds (the held-claim branch) or the task it just completed (the
   # unfollowed-completion branch). One check serves both branches, so they can
@@ -414,14 +431,10 @@ permit_if_subagent_running() {
     case "$_since" in ( '' | *[!0-9]* )
       _since=$_now; _recorded=0
       if [ -e "$STOP_PENDING_FILE" ] && [ ! -f "$STOP_PENDING_FILE" ]; then :
-      elif mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null && _sp_tmp=$(mktemp "$PROJECT_DIR/.stride/stop-pending.XXXXXX" 2>/dev/null); then
-        if jq -nc --arg id "$_ident" --arg ag "$_pending_ids" --argjson e "$_now" \
-             '{identifier: $id, agents: $ag, since_epoch: $e}' > "$_sp_tmp" 2>/dev/null \
-           && mv -f "$_sp_tmp" "$STOP_PENDING_FILE" 2>/dev/null; then
-          _recorded=1
-        else
-          rm -f "$_sp_tmp" 2>/dev/null
-        fi
+      elif jq -nc --arg id "$_ident" --arg ag "$_pending_ids" --argjson e "$_now" \
+             '{identifier: $id, agents: $ag, since_epoch: $e}' 2>/dev/null \
+           | stride_state_write "$STOP_PENDING_FILE"; then
+        _recorded=1
       fi ;;
     esac
     _waited=$((_now - _since))
@@ -568,8 +581,8 @@ fi
 # A waiting record that is ours but does not parse or validate is reported as
 # an unsanctioned stop — never a crash and never a block — unless a claim is
 # held, when the held-claim rule decides.
-CONTINUOUS_MODE_FILE="$PROJECT_DIR/.stride/.continuous-mode"
-CONTINUOUS_WAITING_FILE="$PROJECT_DIR/.stride/.continuous-waiting"
+CONTINUOUS_MODE_FILE="$STRIDE_DIR/.continuous-mode"
+CONTINUOUS_WAITING_FILE="$STRIDE_DIR/.continuous-waiting"
 if [ -f "$CONTINUOUS_WAITING_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
   _cw_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
   [ -n "$_cw_current" ] || _cw_current="${CLAUDE_SESSION_ID:-}"
@@ -782,9 +795,9 @@ if [ ! -f "$LOOP_STATE_FILE" ]; then
   # WRITE FIRST, AND PERMIT IF THE WRITE FAILS -- the same rule and the same
   # reason as the completion branch: a block this gate cannot count is a block
   # it cannot bound, and an unbounded block wedges the session.
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null \
+  mkdir -p "$STRIDE_DIR" 2>/dev/null \
     || permit_undetermined "the .stride directory could not be created"
-  if ! printf '%s %s\n' "$_held_key" "$((_held_count + 1))" > "$BLOCK_COUNTER_FILE" 2>/dev/null; then
+  if ! printf '%s %s\n' "$_held_key" "$((_held_count + 1))" | stride_state_write "$BLOCK_COUNTER_FILE"; then
     permit_undetermined "the block count could not be recorded, and an uncounted block cannot be bounded"
   fi
 
@@ -968,9 +981,9 @@ fi
 # block wedges the session. This guard exists precisely because wedging is
 # worse than missing a gate, so its own failure has to resolve on the
 # missing-a-gate side.
-mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null \
+mkdir -p "$STRIDE_DIR" 2>/dev/null \
   || permit_undetermined "the .stride directory could not be created"
-if ! printf '%s %s\n' "$COMPLETED_IDENT" "$((_count + 1))" > "$BLOCK_COUNTER_FILE" 2>/dev/null; then
+if ! printf '%s %s\n' "$COMPLETED_IDENT" "$((_count + 1))" | stride_state_write "$BLOCK_COUNTER_FILE"; then
   permit_undetermined "the block count could not be recorded, and an uncounted block cannot be bounded"
 fi
 

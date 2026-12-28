@@ -75,7 +75,9 @@ project_root() {
   printf '%s' "$start"
 }
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(project_root)}"
+# (D600) A .stride that is a link is never used: below a file, no path exists.
 STRIDE_DIR="$PROJECT_DIR/.stride"
+[ -L "$STRIDE_DIR" ] && STRIDE_DIR=/dev/null/.stride
 SKIP_FILE="$STRIDE_DIR/.session-skip"
 USAGE='usage: stride-skip-list.sh add <IDENTIFIER> <reason> [+seconds|epoch] | list | exclude | clear'
 TAB=$(printf '\t')
@@ -168,7 +170,9 @@ cmd_add() {
     echo "stride-skip-list: could not create .stride/; $id is not on the skip list" >&2
     finish 'not added' 0
   fi
-  if ! (umask 077; printf '%s\t%s\t%s\t%s\t%s\n' "$(current_sid)" "$id" "$reason" "$recheck" "$now" >> "$SKIP_FILE") 2>/dev/null; then
+  # (D600) A link in the file's place is removed, never appended through.
+  [ -L "$SKIP_FILE" ] && rm -f "$SKIP_FILE" 2>/dev/null
+  if [ -L "$SKIP_FILE" ] || ! (umask 077; printf '%s\t%s\t%s\t%s\t%s\n' "$(current_sid)" "$id" "$reason" "$recheck" "$now" >> "$SKIP_FILE") 2>/dev/null; then
     echo "stride-skip-list: could not write .stride/.session-skip; $id is not on the skip list" >&2
     finish 'not added' 0
   fi

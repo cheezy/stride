@@ -37,7 +37,8 @@ $script:NoExclude = $false
 # ancestor holding .stride.md, else the working directory. Using the same root
 # keeps the stop file, the marker, the token and the skip list together.
 $ProjectDir = $SkipProjectDir
-$StrideDir = Join-Path $ProjectDir '.stride'
+# (D600) The helper points this below a file when .stride is a link.
+$StrideDir = $SkipStrideDir
 $StopFile = Join-Path $StrideDir '.continuous-stop'
 $Marker = Join-Path $StrideDir '.orchestrator_active'
 $Usage = 'usage: stride-wait.sh ready | review <task-id> <completed-at>'

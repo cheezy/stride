@@ -44,10 +44,11 @@ The orchestrator writes a marker file when it starts and clears it when it stops
 | Lifecycle | Written in Step 0, cleared in Step 8 (success OR abort) |
 | Freshness window | 4 hours — markers older than `started_at + 4h` are treated as stale |
 | Stale handling | The PreToolUse hook treats stale markers as missing (and may delete them) |
-| Directory | `.stride/` is created with `mkdir -p` if absent |
 | `.gitignore` | The `.stride/` directory should be in the project's `.gitignore` — and so should the exploratory-testing artifact directory, `.exploratory/`, when that plugin is installed (mention both to operators on first install — see Step 0 item 4) |
 
 ### Write Command (Step 0)
+
+If `.stride` is a link, stop: ask for a real folder.
 
 ```bash
 mkdir -p "$CLAUDE_PROJECT_DIR/.stride"

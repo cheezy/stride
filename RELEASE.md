@@ -78,6 +78,7 @@ an entry before the release.
    bash hooks/test-dispatch-dirty-tree.sh
    bash hooks/test-stride-stop-gate.sh
    bash hooks/test-stride-auth.sh
+   bash hooks/test-stride-state.sh
    bash scripts/check-skill-budgets.sh
    bash scripts/check-ps1-compat.sh
    bash scripts/check-port-canon.sh

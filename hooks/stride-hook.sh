@@ -28,6 +28,79 @@ RESPONSE_FILE="$PROJECT_DIR/.stride/.last-api-response.json"
 # agent-written marker is exactly as skippable as the instruction it replaces.
 LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
 
+# (D600) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it. Every state file in .stride and in
+# the project folder is written through these helpers.
+
+# True while .stride may be used: a real directory, or absent. A link, or
+# anything else of that name, is never used, and nothing is then recorded.
+stride_dir_ok() {
+  [ ! -L "$PROJECT_DIR/.stride" ] || return 1
+  [ ! -e "$PROJECT_DIR/.stride" ] || [ -d "$PROJECT_DIR/.stride" ]
+}
+
+stride_dir_make() {
+  stride_dir_ok && mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null
+}
+
+# Renames the finished temporary file $1 onto the state file $2. A link at $2 is
+# removed first: mv replaces a link to a file, but moves INTO a linked
+# directory. On failure (a directory at $2, say) $1 is removed.
+stride_state_commit() {
+  [ -L "$2" ] && rm -f "$2" 2>/dev/null
+  if [ ! -L "$2" ] && [ ! -d "$2" ] && mv -f "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$1" 2>/dev/null
+  return 1
+}
+
+# Writes stdin to the state file $1 through a temporary file and a rename.
+stride_state_write() {
+  local _sw_tmp
+  if ! stride_dir_make || ! _sw_tmp=$(mktemp "$PROJECT_DIR/.stride/state.XXXXXX" 2>/dev/null); then
+    cat > /dev/null 2>&1
+    return 1
+  fi
+  if ! cat > "$_sw_tmp" 2>/dev/null; then
+    rm -f "$_sw_tmp" 2>/dev/null
+    return 1
+  fi
+  stride_state_commit "$_sw_tmp" "$1"
+}
+
+# Appends stdin to the state file $1 only while it is a regular file; anything
+# else is replaced, never written through.
+stride_state_append() {
+  if stride_dir_ok && [ -f "$1" ] && [ ! -L "$1" ]; then
+    cat >> "$1" 2>/dev/null
+  else
+    stride_state_write "$1"
+  fi
+}
+
+# The skills' own commands write files in .stride with a plain > or tee, which
+# would follow a link. So the hook removes the links in it before every Bash
+# command, whatever their names, and those one folder down. Real files stay.
+# attachments is left alone: a download through a link there is refused below.
+stride_agent_links_clear() {
+  stride_dir_ok && [ -d "$PROJECT_DIR/.stride" ] || return 0
+  find "$PROJECT_DIR/.stride/" -maxdepth 2 \
+    \( -path '*/.stride/attachments' -o -path '*/.stride//attachments' \) -prune \
+    -o -type l -exec rm -f {} + > /dev/null 2>&1 || :
+  return 0
+}
+if [ "$PHASE" = "pre" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_agent_links_clear
+fi
+
+# The two state paths kept in variables name nothing at all while .stride is not
+# used: below a file, no path can exist.
+if ! stride_dir_ok; then
+  RESPONSE_FILE=/dev/null/.stride
+  LOOP_STATE_FILE=/dev/null/.stride
+fi
+
 # (D234) Durable per-hook result. run_stride_section emits its structured JSON
 # to bare STDOUT and exits 0, but Claude Code's PreToolUse contract sends exit-0
 # stdout to the transcript, NOT to the model — only exit 2 feeds output back. So
@@ -52,10 +125,10 @@ hook_result_file() {
 write_hook_result() {
   local _hook="$1" _json="$2" _dest _tmp
   _dest=$(hook_result_file "$_hook")
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  stride_dir_make || return 0
   _tmp=$(mktemp "$PROJECT_DIR/.stride/hook-result.XXXXXX" 2>/dev/null) || return 0
   if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dest" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    stride_state_commit "$_tmp" "$_dest" || :
   else
     rm -f "$_tmp" 2>/dev/null
   fi
@@ -106,7 +179,7 @@ write_task_file() {
     printf 'stride-hook: task-file path is not a regular file; not recording\n' >&2
     return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
+  stride_dir_make || {
     printf 'stride-hook: could not create .stride/ for the task file; continuing\n' >&2
     return 0
   }
@@ -115,7 +188,7 @@ write_task_file() {
     return 0
   }
   if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dest" 2>/dev/null || {
+    stride_state_commit "$_tmp" "$_dest" || {
       printf 'stride-hook: could not move the task file into place; continuing\n' >&2
       rm -f "$_tmp" 2>/dev/null
     }
@@ -572,7 +645,7 @@ write_loop_state() {
     printf 'stride-hook: loop-state path is not a regular file; not recording\n' >&2
     return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
+  stride_dir_make || {
     printf 'stride-hook: could not create .stride/ for the loop state; continuing\n' >&2
     return 0
   }
@@ -581,7 +654,7 @@ write_loop_state() {
     return 0
   }
   if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$LOOP_STATE_FILE" 2>/dev/null || {
+    stride_state_commit "$_tmp" "$LOOP_STATE_FILE" || {
       printf 'stride-hook: could not move the loop state into place; continuing\n' >&2
       rm -f "$_tmp" 2>/dev/null
     }
@@ -618,10 +691,10 @@ write_session_key() {
     { IFS= read -r _old < "$_file"; } 2>/dev/null || :
     [ "$_old" = "$_key" ] && return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  stride_dir_make || return 0
   _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
   if printf '%s\n' "$_key" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    stride_state_commit "$_tmp" "$_file" || :
   else
     rm -f "$_tmp" 2>/dev/null
   fi
@@ -645,10 +718,10 @@ record_completed_claim() {
   esac
   _id=$(printf '%s' "${1:-}" | jq -r '.data.id // empty | tostring' 2>/dev/null || echo "")
   [ "$_id" = "$_tid" ] || return 0
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  stride_dir_make || return 0
   _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
   if printf '%s:%s\n' "$_tid" "$_cid" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    stride_state_commit "$_tmp" "$_file" || :
   else
     rm -f "$_tmp" 2>/dev/null
   fi
@@ -1130,15 +1203,16 @@ stride_heartbeat_auth_token() {
 stride_heartbeat_log() {
   local _dir="$PROJECT_DIR/.stride" _log _size
   _log="$_dir/heartbeat.log"
-  mkdir -p "$_dir" 2>/dev/null || return 0
+  stride_dir_make || return 0
   if [ -f "$_log" ]; then
     _size=$(wc -c < "$_log" 2>/dev/null | tr -d ' ')
     case "$_size" in
       '' | *[!0-9]*) : ;;
-      *) [ "$_size" -gt 65536 ] && mv -f "$_log" "$_log.1" 2>/dev/null ;;
+      *) [ "$_size" -gt 65536 ] && stride_state_commit "$_log" "$_log.1" ;;
     esac
   fi
-  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" >> "$_log" 2>/dev/null || :
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" \
+    | stride_state_append "$_log" || :
 }
 
 # (W3189) True for the 409 codes that mean this agent no longer holds the
@@ -1153,13 +1227,7 @@ stride_heartbeat_stop_code_notifies() {
 # (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
 # temp file and moved so a reader never sees half a line.
 stride_heartbeat_record_notice() {
-  local _dir="$PROJECT_DIR/.stride" _tmp
-  _tmp=$(mktemp "$_dir/.heartbeat-notice.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s:%s %s\n' "$1" "$2" "$3" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dir/.heartbeat-notice" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-  else
-    rm -f "$_tmp" 2>/dev/null
-  fi
+  printf '%s:%s %s\n' "$1" "$2" "$3" | stride_state_write "$PROJECT_DIR/.stride/.heartbeat-notice" || :
   return 0
 }
 
@@ -1181,7 +1249,9 @@ stride_heartbeat_deliver_notice() {
   local _dir="$PROJECT_DIR/.stride" _notice _taken _line="" _pair _out _tid _rest _cid
   _notice="$_dir/.heartbeat-notice"
   [ -f "$_notice" ] || return 0
+  stride_dir_ok || return 0
   _taken="$_dir/.heartbeat-notice-taken.$$"
+  [ ! -e "$_taken" ] && [ ! -L "$_taken" ] || return 0
   mv "$_notice" "$_taken" 2>/dev/null || return 0
   { IFS= read -r _line < "$_taken"; } 2>/dev/null || :
   rm -f "$_taken" 2>/dev/null
@@ -1268,7 +1338,7 @@ stride_heartbeat_send() {
     404)
       # An older server has no activity route: say so once, not every minute.
       if [ ! -f "$_dir/.heartbeat-404" ]; then
-        : > "$_dir/.heartbeat-404" 2>/dev/null
+        stride_state_write "$_dir/.heartbeat-404" < /dev/null || :
         stride_heartbeat_log "$_who http=404 error=${_err:-not_found} (logged once)"
       fi
       ;;
@@ -1279,7 +1349,7 @@ stride_heartbeat_send() {
       # PostToolUse heartbeat hands to the agent as its stop message.
       [ "$_notice" != "nonotice" ] && stride_heartbeat_stop_code_notifies "$_err" \
         && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
-      printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
+      printf '%s:%s\n' "$_tid" "$_cid" | stride_state_write "$_dir/.heartbeat-stopped" || :
       stride_heartbeat_log "$_who http=409 error=${_err:-conflict} stopped"
       ;;
     *)
@@ -1397,9 +1467,9 @@ stride_session_signal_send() {
 # Fails (1) when it cannot, so the caller sends nothing.
 stride_heartbeat_stamp() {
   local _tmp
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 1
+  stride_dir_make || return 1
   _tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
-  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$1" 2>/dev/null; then
+  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! stride_state_commit "$_tmp" "$1"; then
     rm -f "$_tmp" 2>/dev/null
     return 1
   fi
@@ -1464,14 +1534,14 @@ STRIDE_STEP_EVENT_NAMES='["explorer","planner","implementation","reviewer"]'
 # dispatched false whose name is an accepted step, in payload order, at most
 # 19 (with complete started a request holds at most 20). Keys in a fixed order:
 # step, state, reason_code (only one of the six codes), reason (only a string,
-# cut to 200 code points, as the server counts; jq slices a string by code
-# point whatever the locale). jq's escaping is the canon the PowerShell twin
+# cut by word_cut at 200 code points, as the server counts; jq slices a string by
+# code point whatever the locale; left out when no whole word fits). jq's escaping is the canon the PowerShell twin
 # writes by hand. A payload that is not valid UTF-8 is outside the canon: jq
 # replaces its bad bytes with U+FFFD, which the twin need not match.
 stride_step_skipped_events() {
   [ -n "${1:-}" ] && [ -f "$1" ] || return 0
   [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
-  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" '
+  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" "$STRIDE_JQ_WORD_CUT"'
     if type == "object" and (.workflow_steps | type) == "array" then
       [ .workflow_steps[]
         | select(type == "object" and .dispatched == false and (.name | type) == "string")
@@ -1479,7 +1549,9 @@ stride_step_skipped_events() {
         | {step: .name, state: "skipped"}
           + (if (.reason_code | type) == "string" and ((.reason_code as $c | $codes | index([$c])) != null)
              then {reason_code: .reason_code} else {} end)
-          + (if (.reason | type) == "string" then {reason: .reason[0:200]} else {} end)
+          + (if (.reason | type) == "string"
+             then (.reason | word_cut) as $r | (if $r == "" and .reason != "" then {} else {reason: $r} end)
+             else {} end)
       ] | .[0:19] | map(tojson) | join(",")
     else empty end' "$1" 2>/dev/null
   return 0
@@ -1492,8 +1564,8 @@ stride_step_skipped_events() {
 # the post: a failed post is not retried, as reporting is best effort.
 stride_step_mark() {
   local _dir="$PROJECT_DIR/.stride"
-  mkdir -p "$_dir" 2>/dev/null || return 1
-  ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
+  stride_dir_make || return 1
+  [ ! -L "$_dir/.step-sent.$1.$2.$3" ] && ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
 }
 
 # (W3273) Posts one step event request: step $2 (claim or complete) for task $1,
@@ -1557,6 +1629,7 @@ stride_step_gate() {
   STRIDE_GATE_TID=""
   STRIDE_GATE_CID=""
   [ -f "$STRIDE_MD" ] || return 1
+  stride_dir_ok || return 1
   stride_live_reporting_env_off && return 1
   [ "${STRIDE_ACTIVITY_DOWN:-0}" = "1" ] && return 1
   [ -f "$ENV_CACHE" ] || return 1
@@ -1594,6 +1667,7 @@ stride_step_gate() {
 # never fires PostToolUse, and its stamp would otherwise stay.
 stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
+  stride_dir_ok || return 0
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
   # (W3280) And the hook outcome attempt files of any other pair, so a new
   # claim counts its attempts from 1 again. (W3378) And its waiting records.
@@ -1671,7 +1745,7 @@ stride_hook_outcome_event() {
   if [ "$_state" = "failed" ]; then
     [ "$_timed" = "true" ] && _ev="$_ev,\"reason_code\":\"timed_out\""
     if [ -n "$_cmd" ] && { [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1; }; then
-      _fc=$(printf '%s' "$_cmd" | jq -Rsc 'if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end' 2>/dev/null) || _fc=""
+      _fc=$(printf '%s' "$_cmd" | jq -Rsc "$STRIDE_JQ_WORD_CUT word_cut" 2>/dev/null) || _fc=""
     fi
     [ "$_fc" = '""' ] && _fc=""
     [ -n "$_fc" ] && _ev="$_ev,\"failed_command\":$_fc"
@@ -1688,7 +1762,7 @@ stride_hook_outcome_event() {
 # exist means .stride/ is unusable: no number, so nothing is posted.
 stride_hook_attempt_next() {
   local _dir="$PROJECT_DIR/.stride" _n=1 _f
-  mkdir -p "$_dir" 2>/dev/null || return 1
+  stride_dir_make || return 1
   while [ "$_n" -le 999 ]; do
     _f="$_dir/.hook-attempt.$1.$2.$3.$_n"
     if [ -e "$_f" ] || [ -L "$_f" ]; then
@@ -1806,6 +1880,7 @@ stride_agent_step_main() {
   local _mode="$1" _dir="$PROJECT_DIR/.stride" _out _rest _tid _cid _f _seen
   local _in _type _key _step _stamp _taken _start="" _now _dur="" _mark
   [ -f "$STRIDE_MD" ] || return 0
+  stride_dir_ok || return 0
   stride_live_reporting_env_off && return 0
   [ -f "$ENV_CACHE" ] || return 0
   _out=$(stride_heartbeat_read_cache) || return 0
@@ -1844,7 +1919,8 @@ stride_agent_step_main() {
   fi
   # Take the stamp with a rename, so of two racing posts only one reads it.
   _taken="$_stamp.taken.$$"
-  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && mv -f "$_stamp" "$_taken" 2>/dev/null; then
+  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && [ ! -e "$_taken" ] && [ ! -L "$_taken" ] \
+     && mv -f "$_stamp" "$_taken" 2>/dev/null; then
     { IFS= read -r _start < "$_taken"; } 2>/dev/null || _start=""
     rm -f "$_taken" 2>/dev/null
   fi
@@ -2035,7 +2111,7 @@ stride_user_wait_kind() {
 stride_user_wait_lock() {
   local _seen _prev="" _same=0 _i=0
   while [ "$_i" -lt 150 ]; do
-    if ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
+    if [ ! -L "$1" ] && ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
     _seen=$(stride_user_wait_read "$1")
     if [ "$_seen" = "$_prev" ]; then
       _same=$((_same + 1))
@@ -2112,6 +2188,7 @@ stride_user_wait_input() {
 # $1 is start or end. Never fails.
 stride_user_wait_main() {
   local _d="$PROJECT_DIR/.stride" _f _any="" _t _c _p _on _in _ev _kind _agent _ids _gone=""
+  stride_dir_ok || return 0
   if [ "$1" = "end" ]; then
     # Nothing open, the usual case: leave before the input or the cache is read.
     for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
@@ -2219,6 +2296,10 @@ expand_own_ranges() {
     [ -n "$_r" ] || continue
     [ "$_r" = "$STRIDE_NO_OWN_COMMITS" ] && continue
     _rf="${_r%% *}"; _rt="${_r##* }"
+    # (D600) The ends can come from the env cache, and git takes an end that
+    # starts with a dash as an option: --output=<file> writes to that file.
+    case "$_rf" in -*) continue ;; esac
+    case "$_rt" in -*) continue ;; esac
     if [ -n "$_path" ]; then
       git "$@" "$_rf" "$_rt" -- ":(literal)$_path" "$_no_auth" 2>/dev/null || true
     else
@@ -2634,8 +2715,8 @@ record_dirty_baseline() {
     else
       _h="absent"
     fi
-    printf '%s %s\n' "$_h" "$_p" >> "$_bl_file" 2>/dev/null || true
-  done
+    printf '%s %s\n' "$_h" "$_p"
+  done | stride_state_write "$_bl_file"
   return 0
 }
 
@@ -2807,7 +2888,7 @@ record_diff_upload_state() {
     if [ -n "${3:-}" ]; then
       printf 'base=%s\n' "$3"
     fi
-  } > "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+  } | stride_state_write "$PROJECT_DIR/.stride-diff-upload-state" || true
 }
 
 # --- Bash-command routing (D220) ---
@@ -3837,6 +3918,10 @@ stride_completion_payload_file() {
 # are printed, never a value from the payload.
 STRIDE_SKIP_REASONS='["no_subagent_support","small_task_0_1_key_files","trivial_change_docs_only","self_reported_exploration","self_reported_review"]'
 STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+# (D600) At most 200 code points, cut back to the end of the last whole word (a
+# run with no space, tab, CR or LF): half a secret would pass the server's
+# redaction. Empty when the first word is longer than that.
+STRIDE_JQ_WORD_CUT='def word_cut: if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end;'
 stride_completion_payload_problems() {
   if ! jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
     printf 'the payload (not a JSON object)'
@@ -4132,10 +4217,12 @@ write_env_cache() {
     _floor=1
     shift
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || true
-  _tmp=$(mktemp "$PROJECT_DIR/.stride/env-cache.XXXXXX" 2>/dev/null || printf '')
+  _tmp=$(stride_dir_make && mktemp "$PROJECT_DIR/.stride/env-cache.XXXXXX" 2>/dev/null || printf '')
   if [ -z "$_tmp" ]; then
     cat > /dev/null 2>&1 || true
+    if ! stride_dir_ok; then
+      printf 'stride-hook: .stride is a link or not a folder, so it is not used and nothing is recorded\n' >&2
+    fi
     printf 'stride-hook: could not stage an env-cache write; keeping the previous cache\n' >&2
     return 1
   fi
@@ -4218,7 +4305,7 @@ write_env_cache() {
       return 1
     fi
   fi
-  if ! mv -f "$_tmp" "$ENV_CACHE" 2>/dev/null; then
+  if ! stride_state_commit "$_tmp" "$ENV_CACHE"; then
     rm -f "$_tmp" 2>/dev/null || true
     printf 'stride-hook: could not commit an env-cache write; keeping the previous cache\n' >&2
     return 1
@@ -4658,17 +4745,18 @@ cache_window_record_lines() {
 # promoted a planted interior line and write_env_cache committed it. The upstream
 # D275 allow-list also stops NEW poisoning without cleaning a cache already
 # written by a pre-D275 hook — one that accepted PATH, BASH_ENV, LD_PRELOAD and
-# the rest — and that line is sourced on every non-claim invocation until the next
+# the rest — and that line was sourced on every non-claim invocation until the next
 # claim rebuilds the cache. Every machine that ran the old hook against a hostile
 # response carries one until then.
 #
 # The ruling's OTHER ground was sound and is honoured rather than overturned: an
 # allow-list must not cost the reassembly of a quoted multi-line value, which is
 # the one thing this side does right and the ps1 had to work to imitate. So the
-# mechanism is unchanged — the filtered text is still interpreted by the shell,
-# under `set -a`, exactly as apply_env_lines already does with `eval` — and only
-# the CONTENT is gated. A record is admitted or dropped whole, so a multi-line
-# TASK_TITLE still arrives as one value.
+# records are reassembled here, quotes and all, and load_env_cache exports each
+# value as data (D600): the shell never interprets the text. A record is admitted
+# or dropped whole, so a multi-line TASK_TITLE still arrives as one value. One
+# line per record is printed: KEY=, then the value with \\ for a backslash and \n
+# for a line break.
 #
 # NO THIRD KEY LIST. Admission is STRIDE_HOOK_ENV_ALLOW — the same 17 documented
 # hook-env names D275 fenced the server down to — plus the five client-owned
@@ -4678,13 +4766,13 @@ cache_window_record_lines() {
 # or legacy one, and admitting it would re-open the D273 age-horizon knob.
 #
 # Fails closed on an unterminated quote for the same reason and by the same
-# buffering as cache_record_start_lines: nothing is sourced, so the hook falls
+# buffering as cache_record_start_lines: nothing is loaded, so the hook falls
 # back to the server-supplied env applied immediately below it.
 filter_cache_records() {
   local _allow
   [ -f "$ENV_CACHE" ] || return 0
   _allow=$(printf '%s' "$STRIDE_HOOK_ENV_ALLOW" | tr -d '[]"' | tr ',' ' ')
-  awk -v q="'" -v allow="$_allow TASK_BASE_REF" '
+  LC_ALL=C awk -v q="'" -v allow="$_allow TASK_BASE_REF" '
     function scan(s,   i, c) {
       for (i = 1; i <= length(s); i++) {
         c = substr(s, i, 1)
@@ -4694,13 +4782,25 @@ filter_cache_records() {
         else if (c == q) { inq = 1 }
       }
     }
-    function quoted(s, k,   v) {
-      v = substr(s, length(k) + 2)
-      if (length(v) < 2) return 0
-      if (substr(v, 1, 1) != q) return 0
-      if (substr(v, length(v), 1) != q) return 0
-      if (index(substr(v, 2, length(v) - 2), q) != 0) return 0
-      return 1
+    # The value of one record as a single line, with each backslash written as
+    # two and each line break as \n. A record is one complete quoted value, as
+    # sq_escape writes it, with nothing before or after it; else bad is set.
+    function decode(v,   i, c, out) {
+      bad = 1; out = ""
+      if (substr(v, 1, 1) != q) return ""
+      for (i = 2; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == q) {
+          if (i == length(v)) { bad = 0; return out }
+          if (substr(v, i, 4) != q "\\" q q) return ""
+          out = out q
+          i += 3
+        }
+        else if (c == "\\") out = out "\\\\"
+        else if (c == "\n") out = out "\\n"
+        else out = out c
+      }
+      return ""
     }
     BEGIN {
       inq = 0; esc = 0; keep = 0; n = 0
@@ -4713,15 +4813,14 @@ filter_cache_records() {
       # one, the start line'"'"'s verdict carries, which is what keeps a
       # multi-line value whole.
       if (!inq) {
-        keep = 0
+        keep = 0; plain = 0; rec = $0
         if (index($0, "=") > 1) {
           key = substr($0, 1, index($0, "=") - 1)
           # (D287 r2) Anchored, and charset-checked before anything else. The
           # family test used to be an unanchored prefix with no validation of
           # the key at all, so a start line such as
-          # `TASK_OWNED_0;curl ...|sh; x=1` satisfied it and was handed verbatim
-          # to `eval` under `set -a` — arbitrary execution rather than an
-          # assignment. Not reachable today, because extract_hook_env has
+          # `TASK_OWNED_0;curl ...|sh; x=1` satisfied it. Not reachable
+          # today, because extract_hook_env has
           # enforced this same charset on server keys since W1453 — but this
           # gate exists precisely to be the last line of defence for a cache the
           # file already treats as hostile, so it validates rather than assumes.
@@ -4729,18 +4828,21 @@ filter_cache_records() {
             if (key in ok) keep = 1
             else if (key == "TASK_BASE_REF_TRUSTED" || key == "TASK_BASE_REF_OWNER" \
                      || key == "TASK_BASE_REF_UNPROVEN") keep = 1
-            else if (key ~ /^TASK_(BASE_REF|HEAD_REF|OWNED|NARROWED|BASE_AT)_[0-9]+$/ \
-                     && quoted($0, key)) keep = 1
+            else if (key ~ /^TASK_(BASE_REF|HEAD_REF|OWNED|NARROWED|BASE_AT)_[0-9]+$/) { keep = 1; plain = 1 }
           }
         }
       }
-      if (keep) { n++; out[n] = $0 }
+      else rec = rec "\n" $0
       scan($0)
+      if (keep && !inq) {
+        val = decode(substr(rec, length(key) + 2))
+        if (!bad && !(plain && index(val, q))) { n++; kept[n] = key "=" val }
+      }
     }
-    END { if (inq) exit 1; for (i = 1; i <= n; i++) print out[i] }
+    END { if (inq) exit 1; for (i = 1; i <= n; i++) print kept[i] }
   ' "$ENV_CACHE" 2>/dev/null || {
     # (D287 r3) The loader's degrade is the quietest one in the file and the
-    # most confusing to hit: nothing is sourced, so the hook runs with no
+    # most confusing to hit: nothing is loaded, so the hook runs with no
     # TASK_ID, TASK_IDENTIFIER or TASK_TITLE and every downstream symptom looks
     # like a server problem. Say so here rather than leaving the operator to
     # infer it.
@@ -4757,6 +4859,18 @@ filter_cache_records() {
     printf 'stride-hook: env cache could not be read (unterminated quote, or awk unavailable); continuing without cached values\n' >&2
     return 0
   }
+}
+
+# (D600) Exports the cached values as data: nothing in the cache is ever run as
+# shell code. printf %b undoes only the two escapes filter_cache_records wrote.
+load_env_cache() {
+  local _rec _val
+  while IFS= read -r _rec; do
+    # For an empty text, printf -v in Bash 3.2 stores what it last printed.
+    _val=${_rec#*=}
+    [ -z "$_val" ] || printf -v _val '%b' "$_val"
+    export "${_rec%%=*}=$_val"
+  done < <(filter_cache_records)
 }
 
 # (D274) Liveness sweep for OPEN windows — the replacement for D268's
@@ -5735,7 +5849,10 @@ finalize_after_doing() {
       fi
       snapshot=$(capture_changed_files "${SNAP_BASE_RESOLVED:-}" "$_cap_ranges" 2>/dev/null || printf '[]')
     fi
-    printf '%s\n' "$snapshot" > "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+    # (D600) Not written means nothing to send: what a link of that name points at
+    # is never read as the diff.
+    printf '%s\n' "$snapshot" | stride_state_write "$PROJECT_DIR/.stride-changed-files.json" \
+      || rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
     # (D236) Stamp where THIS task's commits stop, so an outer task completing
     # later can subtract this window. Written after the capture so it records
     # the HEAD the snapshot was actually taken against.
@@ -5772,13 +5889,13 @@ finalize_after_doing() {
         # one commit then attributed to two tasks. A decision reached at
         # capture time is a fact about THIS capture; re-deriving it later asks
         # a different question and gets a different answer.
-        printf 'narrowed=%s\n' "$_narrowed" >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+        printf 'narrowed=%s\n' "$_narrowed" | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
         # (D226) A refusal is durable, not just a line on stderr that scrolls
         # away — the same reasoning as W1658's unresolved marker. It also stops
         # the before_review self-heal from re-capturing against the foreign
         # base and quietly undoing the refusal on its fresh budget.
         if [ "${SNAP_BASE_REFUSED:-false}" = "true" ]; then
-          printf 'refused_base=yes\n' >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+          printf 'refused_base=yes\n' | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
         fi
       fi
     fi
@@ -6133,7 +6250,10 @@ self_heal_changed_files_upload() {
   else
     _snapshot=$( (cd "$PROJECT_DIR" && capture_changed_files "$_snap_base" "${_own_ranges:-}") 2>/dev/null || printf '[]')
   fi
-  printf '%s\n' "$_snapshot" > "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+  # (D600) Not written means nothing to send: what a link of that name points at
+  # is never read as the diff.
+  printf '%s\n' "$_snapshot" | stride_state_write "$PROJECT_DIR/.stride-changed-files.json" \
+    || rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
   _http_code=$(upload_changed_files_snapshot "$_tid" "$_api_base" "$_token")
   record_diff_upload_state "$_tid" "$_http_code" "$_snap_base"
   # (D273) Same truncation reasoning as the refusal stamp below: re-record the
@@ -6144,13 +6264,13 @@ self_heal_changed_files_upload() {
   # file a human reads and false of the one the code reads. They can genuinely
   # diverge: _retry_narrowed is yes only when owned_set_to_range resolved, so a
   # replayed yes whose range comes back empty uploads wide.
-  printf 'narrowed=%s\n' "$_retry_narrowed" >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+  printf 'narrowed=%s\n' "$_retry_narrowed" | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
   record_task_narrowed "$_tid" "$_retry_narrowed"
   # (D226) record_diff_upload_state TRUNCATES the state file, so a refusal
   # that reaches the retry must be re-stamped or the durable record is erased
   # by the very path that most needs it on file.
   if [ "$_refused" = "true" ]; then
-    printf 'refused_base=yes\n' >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+    printf 'refused_base=yes\n' | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
   fi
   # (W1658) before_review is the LAST retry. If it still did not land, the diff
   # is definitively lost for this task — surface it LOUDLY (distinct from the
@@ -6162,7 +6282,7 @@ self_heal_changed_files_upload() {
     *)
       printf 'stride-hook: CHANGED_FILES UPLOAD UNRESOLVED for task %s (HTTP %s) after the before_review retry — the review will show NO file diffs. Re-run the changed_files PUT to recover.\n' \
         "$_tid" "$_http_code" >&2
-      printf 'unresolved=yes\n' >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+      printf 'unresolved=yes\n' | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
       ;;
   esac
   return 0
@@ -6734,8 +6854,7 @@ capture_canonical_response() {
   # overwrite a good (e.g. curl-tee'd) canonical file.
   echo "$_payload" | jq -e . > /dev/null 2>&1 || return 0
 
-  mkdir -p "$(dirname "$RESPONSE_FILE")" 2>/dev/null || return 0
-  printf '%s' "$_payload" > "$RESPONSE_FILE" 2>/dev/null || true
+  printf '%s' "$_payload" | stride_state_write "$RESPONSE_FILE" || true
 }
 
 # --- (D511) The claim reply inside a claim command's mixed output ---
@@ -7182,8 +7301,8 @@ extract_response_payload() {
 # contain an apostrophe. Comments belong here, not inside it.
 # (D275) The key filter is an ALLOW-list of the exact names the executor
 # documents, and it has to be: everything that gets past here is eval'd under
-# `set -a` by apply_env_lines AND appended to .stride-env-cache, which is
-# `.`-sourced under `set -a` on every later invocation. So a key that slips
+# `set -a` by apply_env_lines AND appended to .stride-env-cache, which
+# load_env_cache exports on every later invocation. So a key that slips
 # through is not a one-off — it is durable until the next claim truncates the
 # cache, and it arrives from an API response body.
 #
@@ -7323,7 +7442,7 @@ apply_env_lines() {
       printf '%s\n' "$_lines"
     } | write_env_cache || true
   else
-    printf '%s\n' "$_lines" >> "$ENV_CACHE" 2>/dev/null || true
+    printf '%s\n' "$_lines" | stride_state_append "$ENV_CACHE" || true
   fi
 }
 
@@ -7576,7 +7695,7 @@ report_after_goal_failure() {
   local _dir="$PROJECT_DIR/.stride" _ctx
   _ctx=$(after_goal_failure_context)
   printf 'stride-hook: AFTER_GOAL UNRESOLVED — %s\n' "$_ctx" >&2
-  mkdir -p "$_dir" 2>/dev/null || return 0
+  stride_dir_make || return 0
   # Plain key=value, matching .stride-diff-upload-state's existing convention
   # rather than inventing a second one — and it sidesteps hand-rolled JSON
   # escaping for a value that contains both quotes and backticks.
@@ -7586,7 +7705,7 @@ report_after_goal_failure() {
     printf 'goal_id=%s\n' "${GOAL_ID:-}"
     printf 'goal_identifier=%s\n' "${GOAL_IDENTIFIER:-}"
     printf 'detail=%s\n' "$_ctx"
-  } > "$_dir/after-goal-unresolved" 2>/dev/null || true
+  } | stride_state_write "$_dir/after-goal-unresolved" || true
 }
 
 run_after_goal_section() {
@@ -7644,7 +7763,7 @@ run_after_goal_section() {
     # because the flag never propagates back. The ps1 can use a flag precisely
     # because it writes its JSON to the host stream and needs no subshell.
     # Same semantics, different mechanism, structural rather than a preference.
-    rm -f "$PROJECT_DIR/.stride/after-goal-unresolved" 2>/dev/null || true
+    stride_dir_ok && rm -f "$PROJECT_DIR/.stride/after-goal-unresolved" 2>/dev/null || true
   fi
   # (D238) Stash rather than print. stdout must carry exactly ONE JSON document
   # per invocation, and this object is the SECOND one whenever a primary section
@@ -8873,7 +8992,7 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
   # so this task writes nothing and the previous task's figure survives to be
   # read as this one's. Clearing here makes absence mean what the reader is
   # told it means.
-  rm -f "$PROJECT_DIR"/.stride/.hook-result-*.json 2>/dev/null || true
+  stride_dir_ok && rm -f "$PROJECT_DIR"/.stride/.hook-result-*.json 2>/dev/null || true
   # (W2123) The loop state belongs to the task window too, and it is the one
   # file whose staleness has teeth: it exists so a Stop gate can refuse to end
   # a session on an un-followed completion, so a record left over from the
@@ -8898,7 +9017,7 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
   # is precisely the event that proves a halt was resumed or an error resolved,
   # and a record surviving one would silently disable the Stop gate in every
   # later session. Cleared unconditionally, like its siblings above.
-  rm -f "$PROJECT_DIR/.stride/.terminal-state.json" 2>/dev/null || true
+  stride_dir_ok && rm -f "$PROJECT_DIR/.stride/.terminal-state.json" 2>/dev/null || true
   if [ -e "$LOOP_STATE_FILE" ]; then
     rm -f "$LOOP_STATE_FILE" 2>/dev/null || true
     if [ -e "$LOOP_STATE_FILE" ]; then
@@ -8910,21 +9029,9 @@ fi
 
 # Load cached env vars if available (all hooks benefit from this)
 if [ -f "$ENV_CACHE" ]; then
-  # (D287, superseding the D281 loader ruling) The cache is filtered by key
-  # before the shell sees it. The reasoning — which of D281's two grounds
-  # survived, and why the mechanism is still shell interpretation rather than a
-  # hand-rolled parse-and-export — is above filter_cache_records.
-  #
-  # `eval` rather than `.` because the content is now a filtered STRING, not the
-  # file. The two are equivalent for assignment lines, and apply_env_lines has
-  # used `eval` under `set -a` on exactly this content since it was written.
-  # An empty result — an absent cache, a cache with nothing admissible, or a
-  # broken quote — evaluates to nothing, which is the fail-closed outcome.
-  STRIDE_CACHE_LINES=$(filter_cache_records)
-  set -a
-  eval "$STRIDE_CACHE_LINES" 2>/dev/null || true
-  set +a
-  unset STRIDE_CACHE_LINES
+  # (D287, D600) Only the known names, and each value as data: see
+  # filter_cache_records and load_env_cache. A broken cache loads nothing.
+  load_env_cache
 fi
 
 # (W1453) Forward the server-supplied hook env for the routed hook. The
@@ -9055,7 +9162,7 @@ if [ "$PHASE" = "post" ] && [ "$HOOK_NAME" = "before_doing" ] \
 fi
 
 PRIMARY_JSON_FILE=""
-if mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null; then
+if stride_dir_make; then
   PRIMARY_JSON_FILE=$(mktemp "$PROJECT_DIR/.stride/.primary-section-out.XXXXXX" 2>/dev/null) || PRIMARY_JSON_FILE=""
 fi
 if [ -z "$PRIMARY_JSON_FILE" ]; then

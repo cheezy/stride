@@ -34,12 +34,18 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 - **An address or token with a character that does not belong is refused whole** (D599). The address used to be cut at that character, which could name another server. The wait script (`stride-wait`) now follows the same rule.
 - A request to a server on your own computer no longer goes through a proxy set in your environment (D599). For any other server your proxy settings, `no_proxy` included, apply as before.
 - `stride-hook.ps1` and `stride-stop-gate.ps1` follow the same rules, and the diff upload and after-goal check no longer follow a redirect with the token (D599).
+- **The hooks no longer write through a link in the project folder** (D600). A project made by someone else could hold a link in place of one of the plugin's state files, in `.stride` or beside it, and a hook would overwrite the file it pointed at, before any task was claimed. The hooks and scripts now write a state file to a temporary file and rename it into place, or create it only where nothing exists, so what a link points at is left alone. The log and the skip list are appended to only while they are regular files. For the files the agent's own commands write in `.stride`, such as the saved server reply, the hook removes the links in `.stride` before every Bash command; a download into `.stride/attachments` through a link is still refused.
+- **A commit range in `.stride-env-cache` can no longer be an option to `git`** (D600). A planted record could make the diff upload's `git diff` write to a file outside the project.
+- **A `.stride` folder that is itself a link is not used** (D600). Your `.stride.md` commands still run, but the hooks record nothing: no live reports and no diff are sent, continuous mode and the skip list stay off, the stop check allows the stop, and commands other than the claim's no longer get `TASK_ID` and the like from a new claim. The workflow stops at its first step and says so. **If you link `.stride` yourself, for example from a git worktree, make it a real folder.**
+- **Nothing in `.stride-env-cache` is run as shell code any more** (D600). `stride-hook.sh` ran the file's text, so it could hold a command that someone who had read only `.stride.md` would not see. It now takes the known names only, each with one complete quoted value, as plain text. A file that ends inside a quote loads nothing, and line breaks in a title are kept.
+- **A skipped step's reason is no longer cut in the middle of a word** (D600). Half a token at the cut could pass the server's redaction. A reason over 200 characters now ends at its last whole word, and is left out when not even one fits, as a failed command already was.
 
 ### Changed
 
 - Each file's diff is handed to `jq` on standard input too, and a file whose name starts with a dash is never read as an option by `git` (D599).
 - `SECURITY.md` lists every request the plugin makes and the rules for the token (D599). It said there was only one kind.
 - The new suite `hooks/test-stride-auth.sh` tests all of this against a local stand-in server, for both the Bash and the PowerShell scripts (D599).
+- `SECURITY.md` has a new section on project folders made by someone else, and the new suite `hooks/test-stride-state.sh` tests its rules for both the Bash and the PowerShell scripts (D600).
 
 ## [1.102.0] - 2026-12-26
 

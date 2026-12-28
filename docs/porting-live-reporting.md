@@ -443,8 +443,9 @@ names the agent). Every event object is compact JSON in a fixed key order:
 | `{"step":"reviewer",…}` | the same pair, for a `stride:task-reviewer` dispatch |
 
 `state` is `started`, `finished` or `skipped`. A skipped event carries a
-`reason_code` only when it is one the server accepts and a `reason` cut to 200
-code points; a started event never carries `duration_ms`. Example body:
+`reason_code` only when it is one the server accepts and a `reason`. A
+reason over 200 code points ends at its last whole word within them, and is left
+out when none fits, since half a token would pass the server's redaction. A started event never carries `duration_ms`. Example body:
 
 ```
 {"claim_id":777,"events":[{"step":"reviewer","state":"finished","duration_ms":71000}],"client":{"plugin":"stride","version":"1.96.0"}}

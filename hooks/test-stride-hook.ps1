@@ -222,6 +222,27 @@ function Invoke-HookScript {
     $tempInput = [System.IO.Path]::GetTempFileName()
     $tempOutput = [System.IO.Path]::GetTempFileName()
     $tempError = [System.IO.Path]::GetTempFileName()
+    # (D599) The hook takes the API address and token from .stride_auth.md only,
+    # never from the command. A case whose command spells out both gets a file
+    # holding the same two, unless its project already has one of its own.
+    if ($ProjectDir -and (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
+        $authFile = Join-Path $ProjectDir '.stride_auth.md'
+        $authMark = '<!-- written by Invoke-HookScript -->'
+        if ((-not (Test-Path -LiteralPath $authFile) -or
+             [System.IO.File]::ReadAllText($authFile).StartsWith($authMark)) -and
+            $InputJson -match '(https?://[A-Za-z0-9._-]+(?::[0-9]+)?)/api/' ) {
+            $authUrl = $Matches[1]
+            if ($InputJson -match 'Bearer ([A-Za-z0-9._+/=-]+)') {
+                [System.IO.File]::WriteAllText($authFile, "$authMark`n- **API URL:** ``$authUrl```n- **API Token:** ``$($Matches[1])```n")
+                # Hidden from git, as a real project's is: an untracked file
+                # would count as the task's own change.
+                $exclude = Join-Path $ProjectDir '.git/info/exclude'
+                if (Test-Path -LiteralPath (Join-Path $ProjectDir '.git/info')) {
+                    Add-Content -LiteralPath $exclude -Value '.stride_auth.md'
+                }
+            }
+        }
+    }
     try {
         Set-Content -Path $tempInput -Value $InputJson -Encoding UTF8 -NoNewline
         $envArgs = @{}
@@ -4123,7 +4144,8 @@ Add-Content -Path (Join-Path $blUpProj 'remod.txt') -Value 'task edit' -Encoding
 # the capture itself rather than by a filter applied to someone else's list.
 # It is deliberately NOT gitignored, so the exclusion is what removes it.
 Set-Content -Path (Join-Path $blUpProj 'work.txt') -Value 'task work' -Encoding UTF8
-Set-Content -Path (Join-Path $blUpProj '.stride_auth.md') -Value 'SECRET' -Encoding UTF8
+Set-Content -Path (Join-Path $blUpProj '.stride_auth.md') -Encoding UTF8 `
+    -Value '- **API URL:** `http://localhost:18877`', '- **API Token:** `test_token_bl`'
 Set-Content -Path (Join-Path $blUpProj '.stride.md') -Value @'
 ## after_doing
 ```bash

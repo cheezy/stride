@@ -89,7 +89,7 @@ main() {
   [[ "$_installed" =~ $VERSION_RE ]] || return 0
   command -v curl > /dev/null 2>&1 || return 0
   command -v jq > /dev/null 2>&1 || return 0
-  _body="$(curl -sS --proto '=https' --connect-timeout 2 --max-time 3 -A 'curl/stride-plugin-check' "$PIN_URL" 2> /dev/null)" || return 0
+  _body="$(curl -q -sS --proto '=https' --connect-timeout 2 --max-time 3 -A 'curl/stride-plugin-check' "$PIN_URL" 2> /dev/null)" || return 0
   [ -n "$_body" ] || return 0
   _published="$(published_version <<< "$_body")"
   [[ "$_published" =~ $VERSION_RE ]] || return 0

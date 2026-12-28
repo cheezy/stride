@@ -12,16 +12,20 @@ PowerShell variants `*.ps1`).
 
 - **What runs on your machine:** only the shell commands **you** write in your
   project-local `.stride.md` file, plus a small set of read-only `git` commands
-  and one `curl` upload the plugin makes itself (enumerated below). The plugin
+  and the `curl` requests the plugin makes itself (listed below). The plugin
   ships **no** hook commands of its own to execute against your code.
-- **What leaves your machine:** exactly one kind of network request — a `PUT`
-  of your task's per-file diff to **your configured Stride server**
-  (`stridelikeaboss.com` by default). Nothing else is transmitted by the plugin.
+- **What leaves your machine:** requests to the Stride server **you** name in
+  `.stride_auth.md`: the task's per-file diff, small fixed progress reports, and
+  a few reads of a task's state and attachments. One more request, with no token,
+  reads the plugin's own published version from GitHub. The full list is in
+  [What data leaves the machine, and where](#what-data-leaves-the-machine-and-where).
 - **Where your secret lives:** a project-local `.stride_auth.md` file that you
   create and that is **never committed** (documented in the README). The plugin
   reads it; it never bundles, prints, or logs the token.
-- **What the plugin does NOT do:** no telemetry/analytics, no background
-  processes, no auto-update of itself, no arbitrary code execution beyond the
+- **What the plugin does NOT do:** no telemetry/analytics to anyone but your
+  Stride server, no lasting background process (a progress report runs in one
+  that ends within 2 seconds, and the wait for new work runs only when you start
+  it), no auto-update of itself, no arbitrary code execution beyond the
   `.stride.md` sections you author, and no credential access from the skill gate.
 
 ## What the plugin installs
@@ -173,50 +177,75 @@ executes are read-only bookkeeping for the per-file diff feature:
 - `git rev-parse HEAD` (record the claim-time base commit)
 - `git diff` / `git ls-files --others --exclude-standard` (compute the
   working-tree diff since that base, including untracked files)
-- one `curl -X PUT` upload (below)
+- the `curl` requests below
 - `rm -f` of its own scratch files (`.stride-changed-files.json`,
   `.stride-diff-upload-state`, `.stride-env-cache`)
 
 ## What data leaves the machine, and where
 
-The plugin makes **exactly one** kind of outbound request: after the
-`after_doing` phase it PUTs the task's per-file diff snapshot to
+These are all the requests the plugin's hooks and scripts make:
 
-```
-PUT {your API URL}/api/tasks/{task_id}/changed_files
-Authorization: Bearer {your token}
-```
+| Request | When | What it sends |
+|---------|------|---------------|
+| `PUT /api/tasks/{id}/changed_files` | before and after the `after_doing` section, and once more if that upload failed | the task's per-file diff |
+| `POST /api/tasks/{id}/activity` | while a task is claimed | the fixed progress reports described above |
+| `POST /api/agent_sessions/signal` | while no task is claimed, at most once a minute | the session signal described above |
+| `GET /api/tasks/{id}/attachments/{id}` | after a claim that lists attachments | nothing |
+| `GET /api/tasks/{id}/after_goal_status` | after a completion or review whose reply was cut short | nothing |
+| `GET /api/tasks/{id}` and `GET /api/tasks/next` | when the agent stops, to see whether work is left | the identifiers to leave out, in the address |
+| `GET /api/tasks/next` and `GET /api/tasks/{id}` | in `stride-wait`, the wait for new work or a review | the identifiers to leave out, in the address |
+| `GET` of the `stride-marketplace` catalog on GitHub | once when the agent starts working on tasks (`check-plugin-current`) | nothing, and **no token** |
 
-- **Destination host** is whatever you configured as the API URL in
-  `.stride_auth.md` — `https://www.stridelikeaboss.com` by default. The plugin
-  does not contact any other host.
+These rules hold for every request that carries the token:
+
+- **The address and the token come from `.stride_auth.md` together.** If either
+  is missing or holds a character that does not belong in it, nothing is sent.
+  Neither is ever taken from the text of a command the agent runs or from an
+  environment variable.
+- **The address must be `https`.** Plain `http` is accepted only for `localhost`
+  and `127.0.0.1`, spelled exactly so, and such a request does not go through a
+  proxy set in your environment.
+- **The token and the diff never appear in curl's arguments**, which other
+  programs on the computer can read. curl gets the token on standard input, and
+  the diff from a temporary file only you can read. It is deleted after the
+  request, or when the hook is interrupted; only a hook killed outright can
+  leave it behind.
+- **Your curl settings file is ignored** (`curl -q`), and every request has a
+  time limit.
+- **Redirects are not followed**, so the token cannot be carried to another
+  server.
+
+About the diff:
+
 - **Payload** is the working-tree diff for the current task (a JSON array of
   `{path, diff}` entries, base64-wrapped only so an edge request filter does not
   misread a code diff as an attack). It contains your code changes for the task
   — the same diff a reviewer sees in Stride. Binary files are replaced with a
   placeholder and large diffs are truncated at 500 lines.
-- The upload is **fire-and-forget and non-fatal**: a failed PUT warns on stderr
-  and never blocks your work. Its bookkeeping file records only the task id and
-  HTTP status — **never** the URL or token.
+- **A file named `.stride_auth.md` is never in it**, in any folder and in any
+  letter case, whether or not git tracks or ignores it. A submodule appears only
+  as its commit. A copy under another name is an ordinary file, so keep such
+  copies out of the project.
+- The upload is **non-fatal**: a failed PUT warns on stderr and never blocks
+  your work. Its bookkeeping file records only the task id, the HTTP status,
+  the base commit and whether the diff was narrowed to the task's own commits —
+  **never** the URL or token.
 
 Network calls made by **your own `.stride.md` commands** (e.g. a `gh pr create`
 you wrote) are your configuration, not the plugin's, and pass through untouched.
 
 ## Token & credential handling
 
-The bearer token and API URL are resolved at runtime, in this order:
-
-1. **Project-local `.stride_auth.md`** — the `**API URL:**` and `**API Token:**`
-   lines. The token resolver deliberately matches the production `**API Token:**`
-   line and **not** a `**Local API Token:**` line.
-2. **Fallback:** the `Bearer <token>` and URL literally present in the
-   intercepted completion `curl` command (back-compat for when the auth file is
-   absent).
+The bearer token and API URL are read at runtime from one place, the
+project-local `.stride_auth.md`: its `**API URL:**` and `**API Token:**` lines. A
+`**Local API Token:**` line is **not** read. There is no fallback: without a
+valid pair the plugin sends nothing, and your hook sections still run.
 
 There is **no hardcoded credential anywhere in the plugin**, and the resolver
-does not read process environment variables. The token is passed only as a
-`curl -H "Authorization: Bearer …"` header; it is **never** echoed, written to
-stdout/stderr, or stored in any scratch file. `.stride_auth.md` is user-created
+does not read process environment variables. curl receives the token as an
+`Authorization` header on standard input (`-H @-`); PowerShell passes it inside
+its own process. It is **never** echoed, written to stdout/stderr, or stored in
+any scratch file. `.stride_auth.md` is user-created
 and the README explicitly instructs that it must never be committed.
 
 A full credential-hygiene sweep of this repository (no tracked secrets, no
@@ -250,10 +279,9 @@ above).
 
 The PowerShell variants (`stride-hook.ps1`, `stride-skill-gate.ps1`) implement
 the **same** model with no security-relevant drift: same lifecycle dispatch,
-same two-source token resolution, same single `changed_files` upload (via
-`Invoke-WebRequest` — though on **Windows PowerShell 5.1** that PUT does not
-currently issue at all, because `-SkipHttpErrorCheck` is a PowerShell 7.0+
-parameter and binding fails before the request; see **D277**), same
+same `.stride_auth.md`-only credentials, same address rule, same refusal to
+follow a redirect, same requests (through
+PowerShell's own web calls rather than `curl`), same
 marker-based skill gate. On native Windows the `.sh`
 entrypoint delegates to the `.ps1` script so behavior is consistent everywhere.
 

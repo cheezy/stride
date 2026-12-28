@@ -84,7 +84,8 @@
 # that can never clear the gate.
 #
 # Never echoes the token. It is read by resolve_stride_api_token, reaches
-# exactly one place — curl's Authorization header argument — and is never
+# exactly one place — curl's Authorization header, on stdin and never in its
+# arguments, where other local users could read it (D599) — and is never
 # logged, exported, or interpolated into any message.
 #
 # Exit codes:
@@ -265,14 +266,26 @@ if [ "${STRIDE_ALLOW_STOP:-}" = "1" ]; then
   permit_undetermined "STRIDE_ALLOW_STOP=1 was set"
 fi
 
-# Resolvers duplicated from stride-hook.sh:791-816 rather than sourced: sourcing
+# (D599) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
+# Resolvers of this script's own rather than stride-hook.sh's sourced: sourcing
 # that file would execute 6,000 lines of file-scope code on every Stop event.
 # Both functions are pure and stable.
+# (D599) The same rules as that file's stride_heartbeat_auth_url and
+# stride_heartbeat_auth_token: https, or plain http to this computer only, and
+# characters that cannot start a new header line. Anything else prints nothing.
 resolve_stride_api_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`' || true)
+  _url=${_url%/}
+  printf '%s' "$_url" | grep -qE '^(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?$' || return 0
   printf '%s' "$_url"
 }
 
@@ -280,9 +293,11 @@ resolve_stride_api_url() {
 # (the pattern does not match the longer label). Prints the token; never logs it.
 resolve_stride_api_token() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
+  case "$_tok" in
+    '' | *[!A-Za-z0-9._~+/=-]*) return 0 ;;
+  esac
   printf '%s' "$_tok"
 }
 
@@ -663,9 +678,9 @@ if [ ! -f "$LOOP_STATE_FILE" ]; then
   fi
   # A field projection, not the full document. curl's own stderr is discarded
   # so it can never reach this hook's stderr, and the token reaches only the
-  # header argument.
-  _held_resp=$(curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-    -H "Authorization: Bearer $_held_token" \
+  # header, on stdin.
+  _held_resp=$(printf 'Authorization: Bearer %s\n' "$_held_token" | curl -q -s --globoff $(stride_no_proxy "$_held_base") \
+    --proto '=http,https' --connect-timeout 3 --max-time 5 -w '\n%{http_code}' -H @- \
     "$_held_base/api/tasks/$HELD_IDENT?fields=status,claim_expires_at,completed_by_id" \
     2>/dev/null || printf '')
   [ -n "$_held_resp" ] \
@@ -838,8 +853,8 @@ fi
 # third bound, and a harness kill exits non-2, which permits.
 # curl's own stderr is discarded so it can never reach this hook's stderr.
 next_get() {
-  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-    -H "Authorization: Bearer $_token" \
+  printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") \
+    --proto '=http,https' --connect-timeout 3 --max-time 5 -w '\n%{http_code}' -H @- \
     "$_api_base$1" 2>/dev/null || printf ''
 }
 

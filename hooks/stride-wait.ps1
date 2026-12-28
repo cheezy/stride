@@ -62,7 +62,7 @@ function Resolve-StrideApiUrl {
     $url = ''
     if (Test-Path -LiteralPath $auth) {
         $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API URL:\*\*' } | Select-Object -First 1
-        if ($line -and $line -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if ($line -and $line -match '`https?://[^`]*|https?://[^`<>)"\s]+') { $url = $Matches[0].TrimStart('`') }
     }
     return $url
 }
@@ -230,6 +230,15 @@ $script:Token = Resolve-StrideApiToken
 $protoOk = $false
 if ($Api -match '^https://.+') { $protoOk = $true }
 elseif ($Api -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?$') { $protoOk = $true }
+# (D599) The same rules as the hooks: a value with any other character is
+# refused whole, never cut short to something else.
+if ($Api -cnotmatch '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?\z') { $protoOk = $false }
+if ($script:Token -cnotmatch '^[A-Za-z0-9._~+/=-]+\z') { $script:Token = '' }
+if ($Api -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+    # (D599) PowerShell 7 sends even a request to this computer through a
+    # proxy named in http_proxy; Windows PowerShell never does.
+    [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
+}
 if (-not $script:Token -or -not $protoOk) { Exit-WithLine -Line 'config missing' -Code 4 }
 
 # --- one poll: 'none' (nothing yet), 'transient' (back off); exits on a result

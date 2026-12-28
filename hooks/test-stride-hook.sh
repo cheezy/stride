@@ -3229,6 +3229,13 @@ assert_eq "7ij (D288): absent cache is a clean empty result; an unreadable one r
 echo ""
 suite_group_begin 8 "PUT snapshot upload (W780)"
 
+# (D599) The hooks take the API address and token from .stride_auth.md only.
+# $1 = project dir, $2 = token, $3 = address.
+write_auth() {
+  printf -- '- **API URL:** `%s`\n- **API Token:** `%s`\n' \
+    "${3:-https://stride.example.com}" "${2:-tok}" > "$1/.stride_auth.md"
+}
+
 if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
   echo "  SKIP: jq or git missing — Group 8 requires both"
 else
@@ -3257,6 +3264,10 @@ for a in "\$@"; do
       ;;
   esac
   case "\$a" in
+    @-)
+      # (D599) The Authorization header, which arrives on stdin.
+      { printf 'STDIN: '; cat; } >> "$fixture"
+      ;;
     @*)
       printf 'BODY:\n' >> "$fixture"
       cat "\${a#@}" >> "$fixture" 2>/dev/null || true
@@ -3312,9 +3323,10 @@ echo "ran after_doing"
 ```
 STRIDE
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$PUT_BASE" > .stride-env-cache
+    write_auth . test_token_abc123
   }
 
-  # 8a: PUT-success — token+URL in $COMMAND triggers a PUT with the snapshot body
+  # 8a: PUT-success — token+URL in .stride_auth.md trigger a PUT with the snapshot body
   PUT_DIR=$(mktemp -d)
   STUB_DIR=$(mktemp -d)
   PUT_FIXTURE="$PUT_DIR/curl-call.txt"
@@ -3328,7 +3340,7 @@ STRIDE
     PUT_CONTENTS=$(cat "$PUT_FIXTURE")
     assert_contains "8a: PUT call targets /api/tasks/42/changed_files" \
       "https://stride.example.com/api/tasks/42/changed_files" "$PUT_CONTENTS"
-    assert_contains "8a: PUT call sends Bearer token from \$COMMAND" \
+    assert_contains "8a: PUT call sends the token of .stride_auth.md on stdin" \
       "Bearer test_token_abc123" "$PUT_CONTENTS"
     # The stub's ARGS line includes "X PUT" (the "-" is recorded but assert_contains
     # via `grep -qF` treats a leading "-" as an option; use the un-dashed substring).
@@ -3396,21 +3408,22 @@ STRIDE
     "$(grep -o '/api/tasks/[0-9]*/changed_files' "$B8_FIXTURE" 2>/dev/null | tr '\n' '|' | sed 's/|$//')"
   rm -rf "$B8_DIR" "$B8_STUB"
 
-  # 8b: No Authorization header in $COMMAND → no PUT call
+  # 8b: no .stride_auth.md → no PUT call, whatever the command holds (D599)
   NOTOK_DIR=$(mktemp -d)
   STUB_DIR=$(mktemp -d)
   NOTOK_FIXTURE="$NOTOK_DIR/curl-call.txt"
   make_curl_stub "$STUB_DIR" "$NOTOK_FIXTURE" 0
   (
     setup_put_repo "$NOTOK_DIR" || exit 1
-    COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete"}}'
+    rm -f .stride_auth.md
+    COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer test_token\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
   if [ ! -f "$NOTOK_FIXTURE" ]; then
-    echo -e "  ${GREEN}PASS${RESET}: 8b: no Bearer token in \$COMMAND → PUT skipped"
+    echo -e "  ${GREEN}PASS${RESET}: 8b: no .stride_auth.md → PUT skipped"
     PASS=$((PASS + 1))
   else
-    echo -e "  ${RED}FAIL${RESET}: 8b: PUT was made despite missing token: $(cat "$NOTOK_FIXTURE")"
+    echo -e "  ${RED}FAIL${RESET}: 8b: PUT was made without a .stride_auth.md: $(cat "$NOTOK_FIXTURE")"
     FAIL=$((FAIL + 1))
   fi
   # Snapshot file must still be written for legacy --argjson cf consumers.
@@ -3455,6 +3468,7 @@ echo "ran"
 STRIDE
     # No TASK_ID line — only TASK_BASE_REF. The /complete URL still carries id 42.
     printf "TASK_BASE_REF='%s'\n" "$BASE" > .stride-env-cache
+    write_auth .
     COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer test_token\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -3503,6 +3517,7 @@ echo "ran"
 ```
 STRIDE
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$BASE" > .stride-env-cache
+    write_auth .
     COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -3642,27 +3657,12 @@ AUTH
     source "$HOOK_SCRIPT" 2>/dev/null || true
     PROJECT_DIR="$RESOLVE_DIR"
     COMMAND=''
-    printf 'URL=%s TOKEN=%s\n' "$(resolve_stride_api_url)" "$(resolve_stride_api_token)"
+    printf 'URL=%s TOKEN=%s\n' "$(stride_heartbeat_auth_url)" "$(stride_heartbeat_auth_token)"
   ) > "$RESOLVE_DIR/out.txt" 2>/dev/null
   RESOLVE_OUT=$(grep '^URL=' "$RESOLVE_DIR/out.txt" || true)
   assert_eq "8h: resolvers read .stride_auth.md (production token, not Local)" \
     "URL=https://auth-file.example.com TOKEN=PROD_tok" "$RESOLVE_OUT"
   rm -rf "$RESOLVE_DIR"
-
-  # 8i (D54): fallback — no .stride_auth.md → resolvers use the $COMMAND literals.
-  RESOLVE2_DIR=$(mktemp -d)
-  (
-    cd "$RESOLVE2_DIR" || exit 1
-    # shellcheck disable=SC1090
-    source "$HOOK_SCRIPT" 2>/dev/null || true
-    PROJECT_DIR="$RESOLVE2_DIR"
-    COMMAND='curl -X PATCH https://literal.example.com/api/tasks/9/complete -H "Authorization: Bearer LITERAL_tok"'
-    printf 'URL=%s TOKEN=%s\n' "$(resolve_stride_api_url)" "$(resolve_stride_api_token)"
-  ) > "$RESOLVE2_DIR/out.txt" 2>/dev/null
-  RESOLVE2_OUT=$(grep '^URL=' "$RESOLVE2_DIR/out.txt" || true)
-  assert_eq "8i: resolvers fall back to \$COMMAND literals when no auth file" \
-    "URL=https://literal.example.com TOKEN=LITERAL_tok" "$RESOLVE2_OUT"
-  rm -rf "$RESOLVE2_DIR"
 
   # 8j (D127): task_id_from_command extracts the id from a /complete or
   # /mark_reviewed URL and returns empty for the claim/next paths (no id) and for
@@ -6468,6 +6468,7 @@ echo "after_goal ran for $GOAL_IDENTIFIER"
 ```
 STRIDE
     printf "TASK_ID='42'\n" > "$_dir/.stride-env-cache"
+    write_auth "$_dir"
     printf '%s' "$_dir"
   }
 
@@ -6496,8 +6497,7 @@ CURLSTUB
     chmod +x "$_stub/curl"
   }
 
-  # A /complete input with a truncated stdout (invalid JSON) and a URL+Bearer in
-  # the command so resolve_stride_api_url/token succeed with no .stride_auth.md.
+  # A /complete input with a truncated stdout (invalid JSON).
   D119_TRUNC_INPUT='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""},"tool_response":{"stdout":"{\"data\":{\"id\":42},\"hoo"}}'
 
   # 19a: truncated response + NO response file + armed endpoint → the fresh call
@@ -7212,6 +7212,7 @@ git push -q origin main
 ```
 STRIDE
     printf "TASK_ID='55'\nTASK_BASE_REF='%s'\n" "$(cat base.ref)" > .stride-env-cache
+    write_auth .
     D142_PUSH_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/55/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_PUSH_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_PUSH_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -9533,14 +9534,13 @@ assert_eq "23z18 (D273): the surviving stamp keeps the outer window live, so nes
 rm -rf "$D273_K" "$D273_KSTUB"
 
 # --- D273: self-heal replays the capture-time verdict ----------------------
-# The Group 23 drives above never PUT: resolve_stride_api_{url,token} read the
-# completion COMMAND, and d255_complete's command carries no Authorization
-# header, so finalize_after_doing stops before the upload block. These cases
-# need the upload to happen (a failed PUT is what arms the self-heal), so they
-# drive a command that carries one — the Group 13 idiom, in Group 23 geometry.
+# The Group 23 drives above never PUT: their projects have no .stride_auth.md,
+# so finalize_after_doing stops before the upload block. These cases need the
+# upload to happen (a failed PUT is what arms the self-heal), so they write one.
 d273_complete_auth() { # $1 = dir, $2 = task id, $3 = stub dir
   (
     cd "$1" || exit 1
+    write_auth .
     jq -nc --arg cmd "curl -X PATCH https://stride.example.com/api/tasks/$2/complete -H \"Authorization: Bearer tok\"" \
       '{tool_input:{command:$cmd}}' \
       | CLAUDE_PROJECT_DIR="$PWD" PATH="$3:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
@@ -9549,6 +9549,7 @@ d273_complete_auth() { # $1 = dir, $2 = task id, $3 = stub dir
 d273_before_review() { # $1 = dir, $2 = task id, $3 = stub dir
   (
     cd "$1" || exit 1
+    write_auth .
     jq -nc --arg cmd "curl -X PATCH https://stride.example.com/api/tasks/$2/complete -H \"Authorization: Bearer tok\"" \
       --arg out "{\"data\":{\"id\":$2},\"hooks\":[{\"name\":\"before_review\"}]}" \
       '{tool_input:{command:$cmd},tool_response:{stdout:$out}}' \

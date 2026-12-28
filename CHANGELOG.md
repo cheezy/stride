@@ -23,6 +23,24 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [1.103.0] - 2026-12-28
+
+### Security
+
+- **The API address and the token come only from `.stride_auth.md`** (D599). The diff upload, its retry and the after-goal check could take either from the text of the agent's command, or pair one from the command with one from the file. Now both come from the file, or nothing is sent. **If your project has no `.stride_auth.md`, diffs are no longer uploaded.**
+- **Plain `http` is refused** for every request with the token, unless the address is exactly `localhost` or `127.0.0.1` (D599). A Stride server you reach over plain `http` at another address no longer receives diffs, and the stop check no longer asks it for work. Give it `https`.
+- **The token and the diff are no longer in curl's arguments**, where other programs on the computer could read them (D599). curl gets the token on standard input and the diff from a private temporary file. Every request with curl now ignores your curl settings file and has a time limit; the diff upload had none.
+- **A `.stride_auth.md` in any folder is never in the uploaded diff**, in any letter case, tracked by git or not (D599). Only the one in the project's root was left out before. Its text also stays out of other files' entries, where a file named like a pattern (`*.md`), a file replaced by a folder, or a submodule could bring it in.
+- **An address or token with a character that does not belong is refused whole** (D599). The address used to be cut at that character, which could name another server. The wait script (`stride-wait`) now follows the same rule.
+- A request to a server on your own computer no longer goes through a proxy set in your environment (D599). For any other server your proxy settings, `no_proxy` included, apply as before.
+- `stride-hook.ps1` and `stride-stop-gate.ps1` follow the same rules, and the diff upload and after-goal check no longer follow a redirect with the token (D599).
+
+### Changed
+
+- Each file's diff is handed to `jq` on standard input too, and a file whose name starts with a dash is never read as an option by `git` (D599).
+- `SECURITY.md` lists every request the plugin makes and the rules for the token (D599). It said there was only one kind.
+- The new suite `hooks/test-stride-auth.sh` tests all of this against a local stand-in server, for both the Bash and the PowerShell scripts (D599).
+
 ## [1.102.0] - 2026-12-26
 
 ### Added

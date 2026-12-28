@@ -374,14 +374,12 @@ download_task_attachments() {
     return 0
   fi
 
-  # The URL and token come from .stride_auth.md ONLY. Both resolvers fall
-  # back to text in the intercepted command, which is right for the
-  # changed_files upload but not here: the contract joins download paths to
-  # the configured API URL and nothing else. Plain http is allowed only for a
-  # loopback API URL; anything else, or no token, fetches nothing.
-  _api=$(COMMAND='' resolve_stride_api_url)
+  # The contract joins download paths to the configured API URL and nothing
+  # else. Plain http is allowed only for a loopback API URL; anything else, or
+  # no token, fetches nothing.
+  _api=$(stride_heartbeat_auth_url)
   _api="${_api%/}"
-  _tok=$(COMMAND='' resolve_stride_api_token)
+  _tok=$(stride_heartbeat_auth_token)
   _proto=''
   case "$_api" in
     https://?*) _proto='=https' ;;
@@ -392,7 +390,7 @@ download_task_attachments() {
       ;;
   esac
   [ -n "$_tok" ] || _proto=
-  _ua=$(curl --version 2>/dev/null | head -n 1)
+  _ua=$(curl -q --version 2>/dev/null | head -n 1)
   _ua="${_ua#curl }"; _ua="${_ua%% *}"
   case "$_ua" in '' | *[!0-9.]*) _ua='8' ;; esac
   _ua="curl/$_ua"
@@ -432,7 +430,7 @@ download_task_attachments() {
       if [ -z "$_codef" ]; then
         _code=000; _rc=6
       else
-        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff --proto "$_proto" \
+        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff $(stride_no_proxy "$_api") --proto "$_proto" \
           --max-time "$_left" --max-filesize "$(( _size > 0 ? _size : 1 ))" -A "$_ua" -H @- \
           -w '%{stderr}%{http_code}' -o - "$_api$_path" 2> "$_codef" \
           | head -c "$(( _size + 1 ))" > "$_part" 2>/dev/null
@@ -1085,13 +1083,23 @@ stride_heartbeat_body() {
   printf '%s}' "$_body"
 }
 
+# (D599) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 # The production API URL and token from .stride_auth.md, and nothing else: no
-# fallback to the tool input, which this path never reads. Each is validated so
-# a CR or LF can never reach a header.
+# fallback to the tool input, whose text a project can shape. Every request
+# this script makes takes them from here (D599), and a caller that gets an
+# empty URL or token sends nothing. Each is validated so a CR or LF can never
+# reach a header.
 stride_heartbeat_auth_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
   [ -f "$_auth" ] || return 0
-  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1)
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`')
   _url=${_url%/}
   printf '%s' "$_url" | grep -qE '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?$' || return 0
   # Plain http only to a loopback API: the token rides in every heartbeat, so
@@ -1228,7 +1236,7 @@ stride_heartbeat_send() {
   # local user listing processes for as long as the post runs.
   _bodyf=$(umask 077 && mktemp "$_dir/.heartbeat-body.XXXXXX" 2>/dev/null) || { rm -f "$_resp"; return 0; }
   printf '%s' "$_body" > "$_bodyf" 2>/dev/null || { rm -f "$_resp" "$_bodyf"; return 0; }
-  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout "$_max" --max-time "$_max" -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
     -o "$_resp" -w '%{http_code} %{time_total}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
@@ -1352,7 +1360,7 @@ stride_session_signal_send() {
   local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
   command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "signal error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
-  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
     -o "$_resp" -w '%{http_code}' "$_url/api/agent_sessions/signal" 2>/dev/null)
@@ -2206,12 +2214,13 @@ fi
 expand_own_ranges() {
   local _ranges="$1" _path="$2"; shift 2
   local _r _rf _rt
+  local _no_auth=':(exclude,top,icase,glob)**/.stride_auth.md'
   while IFS= read -r _r; do
     [ -n "$_r" ] || continue
     [ "$_r" = "$STRIDE_NO_OWN_COMMITS" ] && continue
     _rf="${_r%% *}"; _rt="${_r##* }"
     if [ -n "$_path" ]; then
-      git "$@" "$_rf" "$_rt" -- "$_path" 2>/dev/null || true
+      git "$@" "$_rf" "$_rt" -- ":(literal)$_path" "$_no_auth" 2>/dev/null || true
     else
       git "$@" "$_rf" "$_rt" 2>/dev/null || true
     fi
@@ -2231,6 +2240,13 @@ capture_changed_files() {
   local max_lines=500
   local trunc_marker="[diff truncated at 500 lines]"
   local bin_placeholder="[binary file — no diff captured]"
+  # (D599) git reads the path of a per-file diff as a pattern: "*.md" would
+  # match the credentials file, and a file replaced by a folder would match
+  # everything in it. So each path is passed as literal text, and the
+  # credentials file is excluded from every one of those diffs as well. A
+  # submodule shows as its commit only (--submodule=short): a user's
+  # diff.submodule=diff would write out the files inside it.
+  local no_auth=':(exclude,top,icase,glob)**/.stride_auth.md'
 
   if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
     printf '[]\n'
@@ -2310,7 +2326,8 @@ capture_changed_files() {
   # still captured.
   # (W1457) Also hard-exclude by name: .stride.md (the hook script itself,
   # routinely dirty in working repos), .stride_auth.md (credentials — must
-  # NEVER be uploaded, tracked, untracked, or edited), and the claim-time
+  # NEVER be uploaded, tracked, untracked, or edited, in any folder), and the
+  # claim-time
   # dirty-baseline state file (a hook artifact like the two above).
   # (W1609) Hard-exclude the whole root-level .stride/ state directory — it
   # holds hook-internal artifacts (the orchestrator marker, the canonical
@@ -2323,7 +2340,11 @@ capture_changed_files() {
   for _cf_cand in ${tracked_files[@]+"${tracked_files[@]}"} ${untracked_files[@]+"${untracked_files[@]}"}; do
     [ -n "$_cf_cand" ] || continue
     case "$_cf_cand" in
-      .stride-diff-upload-state|.stride-changed-files.json|.stride-dirty-baseline|.stride.md|.stride_auth.md) continue ;;
+      .stride-diff-upload-state|.stride-changed-files.json|.stride-dirty-baseline|.stride.md) continue ;;
+      # (D599) The credentials file at ANY depth, in any letter case: a
+      # monorepo can hold one per folder, and macOS and Windows open it
+      # whatever its case.
+      .[sS][tT][rR][iI][dD][eE]_[aA][uU][tT][hH].[mM][dD] | */.[sS][tT][rR][iI][dD][eE]_[aA][uU][tT][hH].[mM][dD]) continue ;;
       .stride/*) continue ;;
     esac
     # Dedupe. The membership index is a newline-delimited string because bash
@@ -2476,7 +2497,7 @@ capture_changed_files() {
       # instead of a unified patch. Sniffing that prefix is more reliable
       # than a NUL-byte grep (bash truncates $'\0' to an empty pattern,
       # which matches every line and falsely flags text files as binary).
-      diff_text=$(git diff --no-index --no-color /dev/null "$file" 2>/dev/null)
+      diff_text=$(git diff --no-index --no-color -- /dev/null "$file" 2>/dev/null)
       # For new files, --no-index emits a header (`diff --git`,
       # `new file mode`, `index ...`) BEFORE the "Binary files ... differ"
       # sentinel line, so we have to check anywhere in the output rather
@@ -2508,13 +2529,13 @@ capture_changed_files() {
           # both this task and a nested task touched shows only THIS task's
           # hunks, which is the whole point.
           diff_text=$( {
-            expand_own_ranges "$own_ranges" "$file" diff
-            git diff HEAD -- "$file" 2>/dev/null || true
+            expand_own_ranges "$own_ranges" "$file" diff --submodule=short
+            git diff --submodule=short HEAD -- ":(literal)$file" "$no_auth" 2>/dev/null || true
           } )
         else
           # Tracked: working-tree diff vs base (committed + staged + unstaged
           # changes all in one diff).
-          diff_text=$(git diff "$base" -- "$file" 2>/dev/null || printf '')
+          diff_text=$(git diff --submodule=short "$base" -- ":(literal)$file" "$no_auth" 2>/dev/null || printf '')
         fi
       fi
       # diff_text for untracked was already captured above.
@@ -2551,7 +2572,8 @@ ${trunc_marker}"
       fi
     fi
 
-    jq -n --arg path "$file" --arg diff "$diff_text" '{path: $path, diff: $diff}' >> "$jsonl_file"
+    # The diff goes in on stdin: other local users can read arguments (D599).
+    printf '%s' "$diff_text" | jq -Rs --arg path "$file" '{path: $path, diff: .}' >> "$jsonl_file"
   done
 
   if [ -s "$jsonl_file" ]; then
@@ -2679,39 +2701,6 @@ resolve_snapshot_base() {
   printf '%s' "$_bp"
 }
 
-# Helper: resolve the Stride API base URL for the changed_files upload.
-# Primary source is $PROJECT_DIR/.stride_auth.md (the same file the agent
-# reads) — its `**API URL:** `<url>`` line. Falls back to a literal URL in the
-# intercepted $COMMAND for back-compat when the auth file is absent. Prints the
-# URL (or empty) on stdout.
-resolve_stride_api_url() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
-  if [ -z "$_url" ]; then
-    _url=$(printf '%s' "${COMMAND:-}" | grep -oE 'https?://[A-Za-z0-9._-]+(:[0-9]+)?' | head -n 1 || true)
-  fi
-  printf '%s' "$_url"
-}
-
-# Helper: resolve the Stride API bearer token for the changed_files upload.
-# Primary source is the production `**API Token:** `<token>`` line in
-# $PROJECT_DIR/.stride_auth.md — deliberately NOT the `**Local API Token:**`
-# line (the `**API Token:**` pattern does not match `**Local API Token:**`).
-# Falls back to a literal `Bearer <token>` in the intercepted $COMMAND. Prints
-# the token (or empty) on stdout; never logs it.
-resolve_stride_api_token() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
-  if [ -z "$_tok" ]; then
-    _tok=$(printf '%s' "${COMMAND:-}" | grep -oE 'Bearer +[A-Za-z0-9._+/=-]+' | head -n 1 | sed 's/^Bearer  *//' || true)
-  fi
-  printf '%s' "$_tok"
-}
-
 # (W2993) Should this completion send no diff at all? True only when the
 # server said the task needs no review: TASK_NEEDS_REVIEW is "false" (or "0",
 # in any case) in the env cache the claim response wrote, or in the server's
@@ -2755,25 +2744,37 @@ task_skips_diff_upload() {
 # Shared by finalize_after_doing and the before_review self-heal (W1094) —
 # callers MUST capture stdout or the code would leak into the hook's
 # structured-JSON stdout contract.
+# (D599) Neither the token nor the diff is ever a curl argument, which any local
+# user can read in the process list: the token goes in on stdin and the body
+# from a 0600 temporary file, deleted once curl returns.
 upload_changed_files_snapshot() {
   local _task_id="$1" _api_base="$2" _token="$3"
-  local _b64="" _http_code
+  local _snap="$PROJECT_DIR/.stride-changed-files.json" _b64="" _http_code=000
+  _bodyf=""
   if command -v base64 > /dev/null 2>&1; then
-    _b64=$(base64 < "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null | tr -d '\r\n')
+    _b64=$(base64 < "$_snap" 2>/dev/null | tr -d '\r\n')
   fi
 
-  if [ -n "$_b64" ]; then
-    _http_code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-      -H "Authorization: Bearer $_token" \
-      -H 'Content-Type: application/json' \
-      -d "{\"changed_files\":{\"encoding\":\"base64\",\"data\":\"$_b64\"}}" \
-      "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null || printf '000')
-  else
-    _http_code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-      -H "Authorization: Bearer $_token" \
-      -H 'Content-Type: application/json' \
-      -d "{\"changed_files\":$(cat "$PROJECT_DIR/.stride-changed-files.json")}" \
-      "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null || printf '000')
+  # Every caller runs this in a command substitution, so the traps cover that
+  # subshell alone: the file goes when it ends, an interrupt included. _bodyf is
+  # not local, so that the EXIT trap can still read it.
+  trap 'rm -f "$_bodyf" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+  _bodyf=$(umask 077 && mktemp "${TMPDIR:-/tmp}/stride-upload.XXXXXX" 2>/dev/null) || _bodyf=""
+  if [ -n "$_bodyf" ]; then
+    if {
+      if [ -n "$_b64" ]; then
+        printf '{"changed_files":{"encoding":"base64","data":"%s"}}' "$_b64"
+      else
+        printf '{"changed_files":' && cat "$_snap" && printf '}'
+      fi
+    } > "$_bodyf" 2>/dev/null; then
+      _http_code=$(printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") \
+        --proto '=http,https' --connect-timeout 5 --max-time 30 -o /dev/null -w '%{http_code}' \
+        -X PUT -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
+        "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null) || _http_code=000
+    fi
+    rm -f "$_bodyf" 2>/dev/null || true
   fi
 
   # Surface a failed upload instead of dropping it silently. The diff is
@@ -5602,11 +5603,9 @@ select_task_snapshot_base() {
 
 # Helper: persist the per-file diff snapshot, then fire-and-forget PUT it to
 # the Stride server. Runs only for after_doing; capture and upload failures
-# are both non-fatal. URL and token are resolved by resolve_stride_api_url /
-# resolve_stride_api_token — preferring $PROJECT_DIR/.stride_auth.md so the
-# upload works regardless of whether the agent's completion curl used literal
-# values or shell variables ($STRIDE_API_URL / $STRIDE_API_TOKEN), with the
-# $COMMAND literal extraction kept as a back-compat fallback.
+# are both non-fatal. The URL and token come from .stride_auth.md only
+# (stride_heartbeat_auth_url / stride_heartbeat_auth_token), never from the
+# agent's command (D599); without both, nothing is sent.
 # Placed before the early-return guards so tests can source this script and
 # invoke finalize_after_doing in isolation.
 finalize_after_doing() {
@@ -5751,8 +5750,8 @@ finalize_after_doing() {
     # snapshot for legacy --argjson cf consumers.
     if [ "${HAS_JQ:-false}" = "true" ] && command -v curl > /dev/null 2>&1 && [ -n "$_tid" ]; then
       local _api_base _token
-      _api_base=$(resolve_stride_api_url)
-      _token=$(resolve_stride_api_token)
+      _api_base=$(stride_heartbeat_auth_url)
+      _token=$(stride_heartbeat_auth_token)
       if [ -n "$_api_base" ] && [ -n "$_token" ]; then
         # Upload via the shared D61 transport-envelope helper.
         local _http_code
@@ -6056,8 +6055,8 @@ self_heal_changed_files_upload() {
   # Resolve credentials BEFORE overwriting the snapshot — when no PUT is
   # possible the stale on-disk snapshot must be left untouched.
   local _api_base _token
-  _api_base=$(resolve_stride_api_url)
-  _token=$(resolve_stride_api_token)
+  _api_base=$(stride_heartbeat_auth_url)
+  _token=$(stride_heartbeat_auth_token)
   if [ -z "$_api_base" ] || [ -z "$_token" ]; then
     return 0
   fi
@@ -7675,13 +7674,12 @@ detect_after_goal_via_api() {
   [ -n "${TASK_ID:-}" ] || return 1
 
   local _api_base _token _resp _armed _payload
-  _api_base=$(resolve_stride_api_url)
-  _token=$(resolve_stride_api_token)
+  _api_base=$(stride_heartbeat_auth_url)
+  _token=$(stride_heartbeat_auth_token)
   [ -n "$_api_base" ] && [ -n "$_token" ] || return 1
 
-  _resp=$(curl -s --max-time 10 \
-    -H "Authorization: Bearer $_token" \
-    "$_api_base/api/tasks/$TASK_ID/after_goal_status" 2>/dev/null || printf '')
+  _resp=$(printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") --proto '=http,https' \
+    --max-time 10 -H @- "$_api_base/api/tasks/$TASK_ID/after_goal_status" 2>/dev/null || printf '')
   [ -n "$_resp" ] || return 1
   echo "$_resp" | jq -e . > /dev/null 2>&1 || return 1
 

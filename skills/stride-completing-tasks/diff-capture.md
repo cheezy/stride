@@ -58,10 +58,10 @@ request filter cannot misread a unified code diff as an attack and drop the
 upload (the envelope and its rules are owned by
 [`docs/diff-contract.md`](https://raw.githubusercontent.com/cheezy/kanban/refs/heads/main/docs/diff-contract.md);
 do not duplicate them here). URL and Bearer token are resolved from
-`$PROJECT_DIR/.stride_auth.md` FIRST (its `**API URL:**` and `**API Token:**`
-lines — placeholder example: `stride_dev_<token>`), falling back to values
-extracted from the agent's intercepted completion curl when the auth file is
-absent or incomplete — so the upload works whether the curl used literal
+`$PROJECT_DIR/.stride_auth.md` ONLY (its `**API URL:**` and `**API Token:**`
+lines — placeholder example: `stride_dev_<token>`), never from the agent's
+completion curl: without both there, no diff is sent (v1.103.0+). So the upload
+works whether the curl used literal
 values or `$STRIDE_API_URL`/`$STRIDE_API_TOKEN` shell variables. The PUT
 runs BEFORE the agent's completion request executes (inside the PreToolUse
 path) so the server has the diff data attached to the task by the time

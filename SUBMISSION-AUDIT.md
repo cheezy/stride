@@ -77,6 +77,9 @@ handling. **No leak found; no rotation or history remediation required.**
 
 ### Credential-sourcing model (verified in `hooks/stride-hook.sh`)
 
+> Superseded in 1.103.0: the fallback below is gone. `SECURITY.md` has the
+> current model.
+
 The token and API base URL are resolved at runtime from **user-local sources
 only** — never hardcoded:
 

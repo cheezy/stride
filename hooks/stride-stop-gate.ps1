@@ -139,12 +139,21 @@ function Get-BlockCount {
     return $n
 }
 
+# (D599) The same rules as stride-hook.ps1's Read-HeartbeatAuth: https, or plain
+# http to this computer only, and characters that cannot start a new header line.
 function Resolve-StrideApiUrl {
     $auth = Join-Path $ProjectDir '.stride_auth.md'
     $url = ''
     if (Test-Path -LiteralPath $auth) {
         $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API URL:\*\*' } | Select-Object -First 1
-        if ($line -and $line -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if ($line -and $line -match '`https?://[^`]*|https?://[^`<>)"\s]+') { $url = $Matches[0].TrimStart('`') }
+    }
+    if ($url.EndsWith('/')) { $url = $url.Substring(0, $url.Length - 1) }
+    if ($url -cnotmatch '\A(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?\z') { return '' }
+    if ($url -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+        # (D599) PowerShell 7 sends even a request to this computer through a
+        # proxy named in http_proxy; Windows PowerShell never does.
+        [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
     }
     return $url
 }
@@ -158,6 +167,7 @@ function Resolve-StrideApiToken {
         $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API Token:\*\*' } | Select-Object -First 1
         if ($line -and $line -match '`([^`]+)`') { $token = $Matches[1] }
     }
+    if ($token -cnotmatch '\A[A-Za-z0-9._~+/=-]+\z') { return '' }
     return $token
 }
 

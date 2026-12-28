@@ -2111,14 +2111,11 @@ function Invoke-TaskAttachmentDownload {
     }
     if (-not (Test-AttachmentDirOk $tdir)) { return }
 
-    # The URL and token come from .stride_auth.md ONLY. Both resolvers fall
-    # back to text in the intercepted $Command, which is right for the
-    # changed_files upload but not here, so this scope hides it from them.
-    # Plain http is allowed only for a loopback API URL; anything else, or no
-    # token, fetches nothing.
-    $Command = ''
-    $api = ([string](Resolve-StrideApiUrl)).TrimEnd('/')
-    $token = [string](Resolve-StrideApiToken)
+    # The URL and token come from .stride_auth.md only. Plain http is allowed
+    # only for a loopback API URL; anything else, or no token, fetches nothing.
+    $auth = Read-HeartbeatAuth
+    $api = $auth.Url
+    $token = $auth.Token
     $apiOk = $false
     if ($api -cmatch '\Ahttps://.') { $apiOk = $true }
     elseif ($api -cmatch '\Ahttp://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?\z') { $apiOk = $true }
@@ -3779,7 +3776,9 @@ function New-HeartbeatBody {
 }
 
 # The production API URL and token from .stride_auth.md and nothing else: no
-# fallback to the tool input. Validated so a CR or LF never reaches a header.
+# fallback to the tool input, whose text a project can shape. Every request this
+# script makes takes them from here (D599), and a caller that gets an empty Url
+# or Token sends nothing. Validated so a CR or LF never reaches a header.
 function Read-HeartbeatAuth {
     $r = @{ Url = ''; Token = '' }
     $auth = Join-Path $ProjectDir '.stride_auth.md'
@@ -3787,7 +3786,7 @@ function Read-HeartbeatAuth {
     $url = ''
     $tok = ''
     foreach ($l in [IO.File]::ReadAllLines($auth)) {
-        if (-not $url -and $l -match '\*\*API URL:\*\*' -and $l -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if (-not $url -and $l -match '\*\*API URL:\*\*' -and $l -match '`https?://[^`]*|https?://[^`<>)"\s]+') { $url = $Matches[0].TrimStart('`') }
         if (-not $tok -and $l -match '\*\*API Token:\*\*' -and $l -match '`([^`]+)`') { $tok = $Matches[1] }
     }
     if ($url.EndsWith('/')) { $url = $url.Substring(0, $url.Length - 1) }
@@ -3798,6 +3797,11 @@ function Read-HeartbeatAuth {
     if (($url -cmatch '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?\z') -and
         (($url -cmatch '^https://') -or ($url -cmatch '^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9._/-]*)?\z'))) { $r.Url = $url }
     if ($tok -cmatch '^[A-Za-z0-9._~+/=-]+\z') { $r.Token = $tok }
+    if ($r.Url -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+        # (D599) PowerShell 7 sends even a request to this computer through a
+        # proxy named in http_proxy; Windows PowerShell never does.
+        [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
+    }
     return $r
 }
 
@@ -7051,36 +7055,6 @@ if ($Phase -eq 'post') {
     Write-LoopStateForCompletion -InputJson $RawInput -ResponsePayload $responsePayload
 }
 
-# Resolve the Stride API base URL for the changed_files upload. Primary source
-# is $ProjectDir\.stride_auth.md (the same file the agent reads) — its
-# `**API URL:** `<url>`` line — falling back to a literal URL in $Command.
-function Resolve-StrideApiUrl {
-    $auth = Join-Path $ProjectDir '.stride_auth.md'
-    $url = ''
-    if (Test-Path $auth) {
-        $line = Get-Content -Path $auth | Where-Object { $_ -match '\*\*API URL:\*\*' } | Select-Object -First 1
-        if ($line -and $line -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
-    }
-    if (-not $url -and $Command -match 'https?://[A-Za-z0-9._-]+(:[0-9]+)?') { $url = $Matches[0] }
-    return $url
-}
-
-# Resolve the Stride API bearer token for the changed_files upload. Primary
-# source is the production `**API Token:** `<token>`` line in
-# $ProjectDir\.stride_auth.md — deliberately NOT the `**Local API Token:**`
-# line (the `**API Token:**` pattern does not match `**Local API Token:**`) —
-# falling back to a literal `Bearer <token>` in $Command. Never logged.
-function Resolve-StrideApiToken {
-    $auth = Join-Path $ProjectDir '.stride_auth.md'
-    $token = ''
-    if (Test-Path $auth) {
-        $line = Get-Content -Path $auth | Where-Object { $_ -match '\*\*API Token:\*\*' } | Select-Object -First 1
-        if ($line -and $line -match '`([^`]+)`') { $token = $Matches[1] }
-    }
-    if (-not $token -and $Command -match 'Bearer\s+([A-Za-z0-9._+/=-]+)') { $token = $Matches[1] }
-    return $token
-}
-
 # ============================================================================
 # (W2100) The changed-files CAPTURE engine — the BUILD half.
 #
@@ -7623,7 +7597,7 @@ function Expand-OwnRanges {
         $to = $t.Substring($t.LastIndexOf(' ') + 1)
         if (-not $from -or -not $to) { continue }
         $args2 = @($GitArgs) + @($from, $to)
-        if ($Path) { $args2 = $args2 + @('--', $Path) }
+        if ($Path) { $args2 = $args2 + @('--', ":(literal)$Path", ':(exclude,top,icase,glob)**/.stride_auth.md') }
         $body = Get-GitDiffBody -GitArgs $args2
         if ($body) { $out.Add($body) }
     }
@@ -7818,6 +7792,8 @@ function Test-ChangedFilesTextNamesHardExcluded {
         # (W1609) The root .stride/ state directory, matched as a prefix,
         # mirroring the prefix arm of the structured filter.
         if ($candidate -match '"path"\s*:\s*"\.stride/') { return $true }
+        # (D599) The credentials file in any folder.
+        if ($candidate -match '"path"\s*:\s*"([^"]*/)?\.stride_auth\.md"') { return $true }
     }
     return $false
 }
@@ -7915,6 +7891,8 @@ function Build-ChangedFilesSnapshot {
                 if (-not $p) { continue }
                 if ($selfNames -contains $p) { continue }
                 if ($p -match '^\.stride/') { continue }
+                # (D599) The credentials file at any depth, in any letter case.
+                if ($p -match '(^|/)\.stride_auth\.md\z') { continue }
                 if (-not (Test-SafeRepoPath $p)) {
                     # NAME the path. A dropped entry is the same class of event
                     # as a missing snapshot — silent either way — and an
@@ -7952,6 +7930,10 @@ function Build-ChangedFilesSnapshot {
         $dirtyBaseline = Read-DirtyBaseline
         $committedRange = Split-NulList (Get-GitDiffBody -GitArgs @('diff', '--name-only', '-z', $useBase, 'HEAD'))
 
+        # (D599) git reads the path of a per-file diff as a pattern, so it is
+        # passed as literal text, with the credentials file excluded as well. A
+        # submodule shows as its commit only, whatever diff.submodule says.
+        $noAuth = ':(exclude,top,icase,glob)**/.stride_auth.md'
         $entries = New-Object System.Collections.Generic.List[object]
         foreach ($p in $paths) {
             # (W1457/D142) Claim-time dirty-baseline filter: a path already dirty
@@ -7993,12 +7975,12 @@ function Build-ChangedFilesSnapshot {
                 if ($binSet.ContainsKey($p)) { $isBinary = $true }
                 if (-not $isBinary) {
                     if ($OwnRanges) {
-                        $rangePart = Expand-OwnRanges -Ranges $OwnRanges -Path $p -GitArgs @('diff')
-                        $headPart = Get-GitDiffBody -GitArgs @('diff', 'HEAD', '--', $p)
+                        $rangePart = Expand-OwnRanges -Ranges $OwnRanges -Path $p -GitArgs @('diff', '--submodule=short')
+                        $headPart = Get-GitDiffBody -GitArgs @('diff', '--submodule=short', 'HEAD', '--', ":(literal)$p", $noAuth)
                         $joined = @($rangePart, $headPart) | Where-Object { $_ }
                         $diffText = ($joined -join "`n")
                     } else {
-                        $diffText = Get-GitDiffBody -GitArgs @('diff', $useBase, '--', $p)
+                        $diffText = Get-GitDiffBody -GitArgs @('diff', '--submodule=short', $useBase, '--', ":(literal)$p", $noAuth)
                     }
                 }
             }
@@ -8228,6 +8210,7 @@ function Invoke-ChangedFilesUpload {
                 # (orchestrator marker, the .last-api-response.json capture) —
                 # mirrors stride-hook.sh's `$0 !~ /^\.stride\//`.
                 if ($_.path -match '^\.stride/') { return $false }
+                if ($_.path -match '(^|/)\.stride_auth\.md\z') { return $false }
                 if ($dirtyBaseline -and $dirtyBaseline.ContainsKey($_.path)) {
                     # (D142) Committed-range override: a path the task's
                     # commits contain is task work by definition — never
@@ -8330,13 +8313,15 @@ function Invoke-ChangedFilesUpload {
             # shipping 5.1 host, where the ParameterBindingException was then
             # misread as a transport failure. A non-2xx now throws on both hosts
             # and the status is recovered from the exception.
+            # (D599) No redirect is followed: Windows PowerShell 5.1 would send
+            # the token on to wherever the redirect points.
             $resp = Invoke-WebRequest `
                 -Uri "$ApiBase/api/tasks/$TaskId/changed_files" `
                 -Method Put `
                 -Body $body `
                 -ContentType 'application/json' `
                 -Headers @{ Authorization = "Bearer $Token" } `
-                -UseBasicParsing -TimeoutSec 10
+                -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0 -ErrorAction Stop
             $httpCode = "$([int]$resp.StatusCode)"
         }
     } catch {
@@ -8433,11 +8418,9 @@ function Get-TaskIdFromCommand {
 }
 
 # Fire-and-forget upload of the per-file diff snapshot to the Stride server.
-# Mirror of stride-hook.sh's finalize_after_doing PUT path. URL and token are
-# resolved by Resolve-StrideApiUrl / Resolve-StrideApiToken — preferring
-# $ProjectDir\.stride_auth.md so the upload works whether the agent's
-# completion curl used literal values or shell variables ($STRIDE_API_URL /
-# $STRIDE_API_TOKEN), with the $Command literal extraction kept as a fallback.
+# Mirror of stride-hook.sh's finalize_after_doing PUT path. The URL and token
+# come from .stride_auth.md only (Read-HeartbeatAuth), never from the agent's
+# command (D599).
 # Silently no-ops if any prerequisite is missing (snapshot file, URL, token,
 # TASK_ID) so behavior degrades to the legacy on-disk-only snapshot.
 function Invoke-FinalizeAfterDoing {
@@ -8592,8 +8575,9 @@ function Invoke-FinalizeAfterDoing {
     # was taken against and BEFORE any PUT is attempted.
     if ($taskId) { $null = Set-TaskNarrowedRecord -TaskId $taskId -Value $narrowed }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token -or -not $taskId) { return }
 
     $httpCode = Invoke-ChangedFilesUpload -TaskId $taskId -ApiBase $apiBase -Token $token
@@ -9033,8 +9017,9 @@ function Invoke-SelfHealChangedFilesUpload {
     if ($stateTask -ne $taskId) { $stateNarrowed = ''; $stateBase = '' }
     if ($stateTask -eq $taskId -and $stateCode -match '^2') { return }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token) { return }
 
     # (W2100) Build only when nothing is on disk — the after_doing gate was
@@ -9717,8 +9702,9 @@ function Invoke-AfterGoalDetectionViaApi {
     $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
     if (-not $taskId) { return }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token) { return }
 
     $resp = $null
@@ -9732,7 +9718,7 @@ function Invoke-AfterGoalDetectionViaApi {
             -Uri "$apiBase/api/tasks/$taskId/after_goal_status" `
             -Method Get `
             -Headers @{ Authorization = "Bearer $token" } `
-            -UseBasicParsing -TimeoutSec 10
+            -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
     } catch {
         # A non-2xx from this endpoint is genuinely nothing to act on — there is
         # no armed goal to read — so returning is right. What changed is that we

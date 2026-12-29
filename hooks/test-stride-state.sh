@@ -153,6 +153,7 @@ beat() {
   sleep 0.3
 }
 permission() { run "$1" stride-hook user-wait '{"session_id":"s1","hook_event_name":"PermissionRequest","tool_name":"Bash"}'; }
+turn_end() { run "$1" stride-hook user-wait-stop '{"session_id":"s1","hook_event_name":"Stop","background_tasks":[]}'; }
 
 # payload [reason of the skipped planner]: a completion the hook accepts.
 payload() {
@@ -201,6 +202,7 @@ life() {
   run "$1" stride-skip-list "add W7 failed" ""
   run "$1" stride-wait ready ""
   settle
+  turn_end "$1"
   stop "$1"
   rm -f "$P/.stride/.heartbeat-last"
   echo 404 > "$ROOT/activity"; beat "$1"
@@ -219,7 +221,7 @@ DIR_STATE=".last-api-response.json .loop-state.json .task-W42.json .hook-result-
   .heartbeat-stopped .heartbeat-completed .heartbeat-notice .session-signal-last heartbeat.log heartbeat.log.1
   .stop-gate-blocks .stop-pending-since.json .orchestrator_active .continuous-mode .continuous-stop
   .session-skip after-goal-unresolved .agent-step.42.7.explorer.tu1 .step-sent.42.7.claim
-  .hook-attempt.42.7.after_doing.1 .user-wait.42.7.main .user-wait-on.42.7 .user-wait-lock.42.7
+  .hook-attempt.42.7.after_doing.1 .user-wait.42.7.main .user-wait.42.7.turn .user-wait-on.42.7 .user-wait-lock.42.7
   .heartbeat-child.out .heartbeat-child.err .step-child.out .step-child.err"
 
 # plant <file|missing|folder>: a link to a victim of that kind for every state
@@ -340,7 +342,7 @@ for R in $RUNNERS; do
   T="[$R] a .stride folder that is a link stops the hook's writes"
   new_project
   mkdir -p "$ROOT/elsewhere"
-  for f in .hook-result-after_doing.json .terminal-state.json .loop-state.json .user-wait.42.7.main .user-wait-on.42.7 \
+  for f in .hook-result-after_doing.json .terminal-state.json .loop-state.json .user-wait.42.7.main .user-wait.42.7.turn .user-wait-on.42.7 \
     .step-sent.1.1.claim .heartbeat-notice .session-skip .continuous-mode .stop-gate-blocks after-goal-unresolved heartbeat.log \
     .agent-step.42.7.explorer.tu1; do
     echo SENTINEL > "$ROOT/elsewhere/$f"
@@ -467,9 +469,9 @@ RANGE
   T="[$R] a project with no .stride_auth.md and no .stride folder sends nothing and prints nothing"
   new_project; rm "$P/.stride_auth.md" "$P/.stride.md"
   said=""
-  for phase in heartbeat heartbeat-post agent-step agent-step-post user-wait user-wait-end; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
+  for phase in heartbeat heartbeat-post agent-step agent-step-post user-wait user-wait-end user-wait-stop; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
   for phase in pre post; do run "$R" stride-hook "$phase" '{"session_id":"s1","tool_input":{"command":"ls"}}'; said="$said$RC$OUT$ERR"; done
-  assert_eq "$T" "00000000||no" "$said|$(requests)|$([ -e "$P/.stride" ] && echo yes || echo no)"
+  assert_eq "$T" "000000000||no" "$said|$(requests)|$([ -e "$P/.stride" ] && echo yes || echo no)"
 
   T="[$R] a full claim and completion sends every report as before"
   new_project; payload; claim "$R"

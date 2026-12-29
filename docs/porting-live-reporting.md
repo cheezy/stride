@@ -190,7 +190,7 @@ The rules for the delivery:
 - **Whatever the opt-out says.** Deliver before the 60-second check and the
   opt-out check: a notice exists only because a heartbeat went out, and the
   agent must still stop.
-- **Which event.** The hook never reads stdin, so it cannot tell PreToolUse
+- **Which event.** The hook does not read stdin for this, so it cannot tell PreToolUse
   from PostToolUse by itself. `stride` registers two phases: PreToolUse runs
   `stride-hook.sh heartbeat`, PostToolUse runs `stride-hook.sh heartbeat-post`,
   and only `heartbeat-post` delivers. PostToolUse does not fire for a tool call
@@ -300,7 +300,8 @@ Authorization: Bearer <token>
 The key is the SHA-256, as lowercase hex, of the runtime's session id. The raw
 id never leaves the machine and is never written to disk.
 
-- The heartbeat path never reads stdin (section 3), and the session id arrives
+- The heartbeat path does not read stdin (section 3; the one exception, in
+  section 27, takes no session id), and the session id arrives
   only in the hook input. So the hook path that already reads stdin (the Bash
   tool's `pre` and `post` phases) reads `session_id` and nothing else from it,
   hashes it, and writes the hash to `.stride/.session-key` through a temp file
@@ -410,7 +411,7 @@ Group 53):
 - Each opt-out, no `.stride_auth.md` and a non-loopback http URL send nothing.
 - A hanging server never slows the tool call and the timeout is logged; a 404
   is logged once; 429s, 401 and 403 are logged and never fatal.
-- The heartbeat path still never reads stdin: a session id offered there is
+- The heartbeat path never takes a session id from stdin: one offered there is
   never used.
 - `CLAUDE_SESSION_ID` is used when set; an unsafe id gives no key; a
   subagent's tool call keeps its parent's key.
@@ -647,8 +648,32 @@ whose tool is `AskUserQuestion`. It ends on the first of these, which
 | `Stop` of the main agent | Also every subagent whose id is not in `background_tasks`. With no such list, none |
 | `SessionEnd` | Every agent |
 
-The end of a turn while a task is held is not reported yet. What `Stop` tells a
-hook then, and when to start and end that wait, is in
+**The end of a turn (W3405).** An agent that ends its turn while it holds a task
+goes on only when the user writes, so that is a wait of kind `question` too.
+`Stop` runs a phase of its own, `user-wait-stop`. It ends the prompts as in the
+table, then records the turn's wait when all of these hold:
+
+- the event is the main agent's `Stop`;
+- `background_tasks` is a list with no `running` entry. An entry without a status
+  counts as running, and with no list there is no wait;
+- `session_crons` is absent or empty.
+
+The start is sent **15 seconds later**, and only when the record is still there
+and the Stop gate's counter, `.stop-gate-blocks`, still has the first line it had
+at the `Stop` or none: a new count means that the gate refused the stop. A new
+`Stop` in that time starts the 15 seconds again. A `Stop` during the wait leaves
+it as it is, unless something now runs, which ends it.
+
+| Event of the main agent | What it does to the turn's wait |
+|---|---|
+| `UserPromptSubmit`, `Interrupt`, `PostToolBatch`, `SessionEnd` | Ends it |
+| `PreToolUse` | Ends it, and never a prompt's wait. The `heartbeat` phase does this after its post, and reads the hook input only while a turn's record exists |
+
+An event with an `agent_id` never ends it. `STRIDE_TURN_WAIT_SECS` shortens the
+delay for the tests, from 1 to 15; any other value means 15. Do not decide on the
+last message, `stop_hook_active` or a tool's flag. A port needs its runtime's own
+answer to "is the agent still at work in the background"; without one it does not
+send this wait. The trials behind this are in
 [When the turn ends while a task is held](waiting-signal.md#when-the-turn-ends-while-a-task-is-held).
 
 `PostToolUse` is left out on purpose. A tool call that needed no permission runs
@@ -664,6 +689,7 @@ where T is the task id and C the claim id:
 | File | Meaning |
 |---|---|
 | `.user-wait.T.C.<agent>` | That agent has a prompt open; holds the kind. `<agent>` is `main` or `sub-<agent_id>` |
+| `.user-wait.T.C.turn` | The main agent's turn ended; holds the time of the `Stop` and the gate's counter line at that moment. Counts as a `question` once it is 15 seconds old |
 | `.user-wait-on.T.C` | The kind the server was told; no file means no wait |
 | `.user-wait-lock.T.C` | Held by one worker while it compares and posts |
 | `.user-wait-refused.T.C` | An older server refused the signal; send no more for this claim |
@@ -695,7 +721,8 @@ answer sends the end, and an end never overtakes its start. The rules:
   claim deletes the wait files of every other task and claim.
 
 **What it may read.** The event name, whether the tool is the question tool, the
-agent id and the background tasks' ids. Check the event name and the agent id
+agent id, the background tasks' ids and status, and whether a scheduled prompt
+exists. Check the event name and the agent id
 against a fixed charset (`[A-Za-z0-9_-]`, 1 to 64 characters for an id). An agent
 id outside it makes the event a no-op, because the id becomes part of a file
 name. The background tasks' ids are only compared with ids already recorded. The input also holds
@@ -710,8 +737,9 @@ writes files and starts the worker, so a slow server never holds it.
 
 | Concern | `stride` file |
 |---|---|
-| The registration | `hooks/hooks.json`: `PermissionRequest`, `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop`, `SessionEnd`, 5-second timeout, no matcher |
-| The hook, its input and the worker | `stride_user_wait_main`, `stride_user_wait_input`, `stride_user_wait_sync` in `hooks/stride-hook.sh` / `Invoke-StrideUserWait`, `Read-StrideUserWaitInput`, `Sync-StrideUserWait` in `hooks/stride-hook.ps1`; the `user-wait`, `user-wait-end` and (PowerShell) `user-wait-sync` phases |
+| The registration | `hooks/hooks.json`: `PermissionRequest`, `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop` (`user-wait-stop`), `SessionEnd`, 5-second timeout, no matcher; `PreToolUse` through the `heartbeat` entry |
+| The hook, its input and the worker | `stride_user_wait_main`, `stride_user_wait_input`, `stride_user_wait_sync` in `hooks/stride-hook.sh` / `Invoke-StrideUserWait`, `Read-StrideUserWaitInput`, `Sync-StrideUserWait` in `hooks/stride-hook.ps1`; the `user-wait`, `user-wait-end`, `user-wait-stop` and (PowerShell) `user-wait-sync` phases |
+| The turn's wait | `stride_turn_wait_secs`, `stride_turn_wait_counts` / `Get-StrideTurnWaitSecs`, `Test-StrideTurnWaitCounts`; the `stop` and `resume` modes of the hook function |
 | Clearing at a claim and a completion | `stride_step_post_claim`, `record_completed_claim` / `Invoke-StrideStepClaim`, `Write-CompletedClaim` |
 | Tests | `hooks/test-stride-hook.sh` Group 91, `hooks/test-stride-hook.ps1` Group 57 |
 | User docs and release | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `.claude-plugin/plugin.json` |
@@ -723,4 +751,8 @@ next event; another agent's tool call does not end it; a hanging server never
 holds the hook; no claim, a completed task and each opt-out send nothing; a `404`
 and a `422` stop the signal and not the heartbeat; broken input sends nothing;
 no sentinel from the prompt reaches a request or a file; and both runtimes of
-one port send the same bytes.
+one port send the same bytes. For the turn's wait: a `Stop` with nothing running
+sends one start after the delay; something running, a scheduled prompt, a missing
+list or a refused stop sends none; two stops send one start; each ending event
+ends it, a helper's never does; and a prompt open at the same time is one wait
+with it.

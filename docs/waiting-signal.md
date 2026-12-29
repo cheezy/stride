@@ -6,6 +6,7 @@ the desktop app runs). Every trial but one ran on both, and the hooks
 behaved the same. The end of a turn was tested on 2026-12-29 for task **W3404**
 with 2.1.358, in
 [When the turn ends while a task is held](#when-the-turn-ends-while-a-task-is-held).
+**W3405** built that wait on the same day.
 
 ## The answer in short
 
@@ -206,12 +207,13 @@ start time, and two close events can still arrive out of order.
   of its own. After a stop, the main session's next `Stop` clears it a second or
   two later. After an interrupt, that `Stop` comes only once the user has sent
   another prompt, so the signal needs an expiry.
-- **A question in plain text.** It cannot be told from a finished turn. While a
-  task is held it does not have to be: see
-  [below](#when-the-turn-ends-while-a-task-is-held).
 - **A sandboxed command's network prompt.** `PermissionRequest` does not run for
   it, only the `permission_prompt` notification (**docs**).
 - **An MCP server's form**, unless `Elicitation` is hooked as well (**docs**).
+
+A question in plain text cannot be told from a finished turn. While a task is
+held it does not have to be, and since W3405 it is shown: see
+[below](#when-the-turn-ends-while-a-task-is-held).
 
 So the later tasks can rely on the start, for background subagents too, but
 **they must not treat the end as exact**: show "waiting since", and let it
@@ -365,8 +367,13 @@ when all of these hold:
 1. The session holds a task.
 2. No entry of `background_tasks` has the status `running`, whatever its type.
 3. `session_crons` is empty: a scheduled prompt starts the agent again by itself.
-4. The Stop gate let the stop through. Let the gate start the wait where it
-   permits the stop, rather than a second hook that cannot see its decision.
+4. The Stop gate let the stop through. The gate keeps the number of its refusals
+   in `.stride/.stop-gate-blocks`. W3405's hook copies that line at the `Stop` and
+   compares it after the 15 seconds: a line that is unchanged or gone means that
+   the gate refused nothing. The two hooks run in parallel, but the hook copies the
+   line before anything else and the gate asks the server before it refuses. If the
+   gate ever won, the agent's next tool call would end the false wait. A project
+   without the gate gets the same answer.
 5. **15 seconds** have passed with no other event of the main session. The gate
    is not the only hook that can refuse a stop, and the longest gap measured was
    9.7 seconds.
@@ -381,6 +388,7 @@ in the 78 seconds after a question (**seen**).
 |---|---|
 | `UserPromptSubmit` | The user answered, or a finished task started a new turn |
 | `PreToolUse` of the main session (no `agent_id`) | The agent went on after a refused stop. For a permission prompt this event must still not end the wait |
+| `Interrupt`, `PostToolBatch` of the main session | Added by W3405. The agent worked or was stopped after the `Stop`, so the wait is over even if its `PreToolUse` was missed |
 | `SessionEnd` | Nobody is there to wait |
 
 A new `Stop` of the main session during the 15 seconds starts them again. Once

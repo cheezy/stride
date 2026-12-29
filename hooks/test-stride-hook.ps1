@@ -14575,8 +14575,9 @@ echo "ran"
 echo "br_ran"
 ```
 '@
-    $cache = "TASK_ID=$CacheTaskId`nTASK_BASE_REF=abc"
-    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW=$Flag" }
+    # Quoted, as a claim writes them: a bare value is not read (D600).
+    $cache = "TASK_ID='$CacheTaskId'`nTASK_BASE_REF='abc'"
+    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW='$Flag'" }
     Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value $cache -Encoding UTF8
     return $dir
 }
@@ -16452,7 +16453,7 @@ $g57Reg = @(foreach ($g57P in $g57Hooks.hooks.PSObject.Properties) {
                 if ($g57H.command -match 'stride-hook\.sh (user-wait\S*)$') { "$($g57P.Name)=$($Matches[1])=$($g57H.timeout)" } } } })
 Assert-Eq "57l: hooks.json runs the waiting hooks for the recommended events" (
     'Interrupt=user-wait-end=5 PermissionRequest=user-wait=5 PostToolBatch=user-wait-end=5 SessionEnd=user-wait-end=5 ' +
-    'Stop=user-wait-end=5 SubagentStop=user-wait-end=5 UserPromptSubmit=user-wait-end=5') (($g57Reg | Sort-Object) -join ' ')
+    'Stop=user-wait-stop=5 SubagentStop=user-wait-end=5 UserPromptSubmit=user-wait-end=5') (($g57Reg | Sort-Object) -join ' ')
 
 function Invoke-G57Raw {
     param([string]$Dir, [string]$Phase, [string]$Text)
@@ -16709,6 +16710,171 @@ $null = Invoke-G57Ask $g57D '' 'AskUserQuestion'; $null = Wait-G57 2
 $null = Invoke-G57End $g57D 'PostToolBatch' 'h1'; $null = Wait-G57 2
 $null = Invoke-G57End $g57D
 Assert-Eq "57r: a question during a permission wait reports the new kind, and one end" 'started:permission started:question finished' (Wait-G57 3)
+Reset-G54
+
+# 57u (W3405): a turn that ends while the task is held, each case named as in the
+# task and in bash 91u. The delay is one second here; its default is pinned below.
+$g57Q = 'started:question'
+$g57Idle = '"background_tasks":[],"session_crons":[]'
+function Invoke-G57Stop {
+    param([string]$Dir, [string]$Extra = $g57Idle, [string]$Phase = 'user-wait-stop', [string]$Agent = '')
+    $a = if ($Agent) { '"agent_id":"' + $Agent + '",' } else { '' }
+    $sep = if ($Extra) { ',' } else { '' }
+    return (Invoke-G57Raw $Dir $Phase ('{' + $a + '"hook_event_name":"Stop","last_assistant_message":"G57MESSAGESENTINEL"' + $sep + $Extra + '}'))
+}
+function Invoke-G57Tool {
+    param([string]$Dir, [string]$Agent = '', [string]$Text = '')
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.heartbeat-last'), "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+    if (-not $Text) { $Text = Get-G57Input 'PreToolUse' $Agent }
+    return (Invoke-G57Raw $Dir 'heartbeat' $Text)
+}
+function Get-G57None { param([string]$Dir) Start-Sleep -Milliseconds 3000; return "$(Get-G57Seen)|$(Get-G57Files $Dir)" }
+$g57Fn = [regex]::Match((Get-Content -Raw -LiteralPath $HookScript), '(?ms)^function Get-StrideTurnWaitSecs \{.*?^\}').Value
+$g57Secs = & {
+    . ([scriptblock]::Create($g57Fn))
+    foreach ($v in @('', '1', '15', '0', '16', '99', 'x', '1x')) { $env:STRIDE_TURN_WAIT_SECS = $v; Get-StrideTurnWaitSecs }
+}
+Assert-Eq "57u: turn_wait_is_15_seconds_and_only_shorter" '15 1 15 15 15 15 15 15' ($g57Secs -join ' ')
+$env:STRIDE_TURN_WAIT_SECS = '1'
+
+$g57D = New-G54Project 'g57u1'
+$g57R = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_starts_question_wait" "0||$g57Q|True" "$($g57R.Out)|$(Wait-G57 1)|$((Get-G54Last).body -ceq (Get-G55Body '{"step":"user_wait","state":"started","kind":"question"}'))"
+$g57All = [string](Get-Content -Raw -LiteralPath $g54Log -ErrorAction SilentlyContinue) + ((Get-ChildItem -Force -Recurse -File -LiteralPath (Join-Path $g57D '.stride') | ForEach-Object { $_.Name + [IO.File]::ReadAllText($_.FullName) }) -join '|')
+Assert-Eq "57u: turn_end_starts_question_wait: no text of the turn in a request or a file" 'False' ([string]($g57All -cmatch 'G57[A-Z]+SENTINEL'))
+# Longer than a PowerShell worker takes to start, so a wait begun afresh would show.
+$env:STRIDE_TURN_WAIT_SECS = '3'
+$null = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_starts_question_wait: a Stop during the wait leaves it as it is" $g57Q (Wait-G57 1)
+$env:STRIDE_TURN_WAIT_SECS = '1'
+$g57R = Invoke-G57End $g57D 'UserPromptSubmit'
+Assert-Eq "57u: user_prompt_ends_turn_wait" "0||$g57Q finished|" "$($g57R.Out)|$(Wait-G57 2)|$(Get-G57Files $g57D)"
+
+Reset-G54
+$g57D = New-G54Project 'g57u2'
+foreach ($g57T in @('"background_tasks":[{"id":"r1","type":"subagent","status":"running"}]', '"background_tasks":[{"id":"s1","status":"completed"},{"id":"s2","type":"shell","status":"running"}]',
+        '"background_tasks":[{"id":"s1","type":"shell"}]', '"background_tasks":["s1"]')) {
+    $null = Invoke-G57Stop $g57D $g57T
+    Assert-Eq "57u: turn_end_with_running_background_task_sends_nothing: $g57T" '|' (Get-G57None $g57D)
+}
+$null = Invoke-G57Stop $g57D '"background_tasks":[],"session_crons":[{"id":"c1"}]'
+Assert-Eq "57u: turn_end_with_a_scheduled_prompt_sends_nothing" '|' (Get-G57None $g57D)
+$null = Invoke-G57Stop $g57D '"background_tasks":[{"id":"s1","status":"completed"},{"id":"s2","type":"subagent","status":"failed"}]'
+Assert-Eq "57u: turn_end_with_finished_background_tasks_starts_wait" $g57Q (Wait-G57 1)
+$null = Invoke-G57Stop $g57D '"background_tasks":[{"id":"s3","status":"running"}]'
+Assert-Eq "57u: turn_end_with_running_background_task_ends_a_wait_that_is_on" "$g57Q finished|" "$(Wait-G57 2)|$(Get-G57Files $g57D)"
+
+# A PowerShell hook takes longer than the one-second delay to start, so a longer
+# delay leaves room for the event that comes within it.
+Reset-G54
+$g57D = New-G54Project 'g57u3'
+$env:STRIDE_TURN_WAIT_SECS = '3'
+$null = Invoke-G57Stop $g57D; $g57R = Invoke-G57Tool $g57D
+Start-Sleep -Milliseconds 2000
+Assert-Eq "57u: refused_stop_then_tool_call_sends_nothing" '0|||' "$($g57R.Out)|$(Get-G57None $g57D)"
+$null = Invoke-G57Stop $g57D; Start-Sleep -Milliseconds 300; $null = Invoke-G57Stop $g57D
+Assert-Eq "57u: second_stop_sends_one_start" $g57Q (Wait-G57 1)
+$env:STRIDE_TURN_WAIT_SECS = '1'
+Reset-G54
+$g57D = New-G54Project 'g57u4'
+$g57Gate = Join-Path $g57D '.stride/.stop-gate-blocks'
+$env:STRIDE_TURN_WAIT_SECS = '2'
+$null = Invoke-G57Stop $g57D; [IO.File]::WriteAllText($g57Gate, "held:W9001 1`n"); Start-Sleep -Milliseconds 1000
+Assert-Eq "57u: refused_stop_then_long_thinking_sends_nothing" '|.user-wait.turn' (Get-G57None $g57D)
+$null = Invoke-G57Stop $g57D; Remove-Item -Force -LiteralPath $g57Gate
+Assert-Eq "57u: a_gate_that_drops_its_record_has_refused_nothing" $g57Q (Wait-G57 1)
+$env:STRIDE_TURN_WAIT_SECS = '1'
+
+Reset-G54
+$g57D = New-G54Project 'g57u6'; Remove-Item -Force (Join-Path $g57D '.stride-env-cache')
+$g57R = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_without_claim_sends_nothing" '0|||' "$($g57R.Out)|$(Get-G57None $g57D)"
+$g57D = New-G54Project 'g57u7'; $env:STRIDE_LIVE_REPORTING = '0'; $null = Invoke-G57Stop $g57D; Remove-Item Env:STRIDE_LIVE_REPORTING
+$g57Seen = Get-G57None $g57D
+[IO.File]::WriteAllText((Join-Path $g57D '.stride.md'), "live_reporting: off`n"); $null = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_with_reporting_off_sends_nothing (environment, .stride.md)" '| |' "$g57Seen $(Get-G57None $g57D)"
+$g57D = New-G54Project 'g57u8'; [IO.File]::WriteAllText((Join-Path $g57D '.stride/.user-wait-refused.4242.777'), "1`n"); $null = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_after_refusal_sends_nothing" '|.user-wait-refused' (Get-G57None $g57D)
+Reset-G54 '422 0'
+$g57D = New-G54Project 'g57u9'; $null = Invoke-G57Stop $g57D
+Assert-Eq "57u: turn_end_after_refusal_sends_nothing: a refused start is the last" "$g57Q|.user-wait-refused" "$(Wait-G57 1)|$(Get-G57Files $g57D)"
+
+Reset-G54
+$g57D = New-G54Project 'g57u10'; $null = Invoke-G57Stop $g57D; $null = Wait-G57 1
+$null = Invoke-G57Tool $g57D 'h1'; $null = Invoke-G57End $g57D 'PostToolBatch' 'h1'; $null = Invoke-G57End $g57D 'SubagentStop' 'h1'
+Assert-Eq "57u: notification_turn_ends_turn_wait: not a helper's events" $g57Q (Wait-G57 1)
+$g57R = Invoke-G57Tool $g57D
+Assert-Eq "57u: notification_turn_ends_turn_wait" "0||$g57Q finished|" "$($g57R.Out)|$(Wait-G57 2)|$(Get-G57Files $g57D)"
+foreach ($g57E in @('Interrupt', 'PostToolBatch', 'SessionEnd')) {
+    Reset-G54
+    $g57D = New-G54Project 'g57u11'; $null = Invoke-G57Stop $g57D; $null = Wait-G57 1; $null = Invoke-G57End $g57D $g57E
+    $g57N = if ($g57E -ceq 'SessionEnd') { 'session_end_ends_turn_wait' } else { "turn_wait_ends_on_$g57E" }
+    Assert-Eq "57u: $g57N" "$g57Q finished|" "$(Wait-G57 2)|$(Get-G57Files $g57D)"
+}
+Reset-G54
+$g57D = New-G54Project 'g57u12'; $null = Invoke-G57Ask $g57D; $null = Wait-G57 1
+[IO.File]::WriteAllText((Join-Path $g57D '.stride/.user-wait.4242.777.turn'), "1 `n"); $null = Invoke-G57Tool $g57D
+Assert-Eq "57u: a_tool_call_never_ends_a_permission_wait" 'started:permission|.user-wait-on .user-wait.main' "$(Wait-G57 1)|$(Get-G57Files $g57D)"
+
+Reset-G54
+$g57D = New-G54Project 'g57u13'
+$null = Invoke-G57Raw $g57D 'user-wait-end' ('{"hook_event_name":"SubagentStop","agent_id":"h1",' + $g57Idle + '}')
+$null = Invoke-G57Raw $g57D 'user-wait-stop' ('{"hook_event_name":"SubagentStop",' + $g57Idle + '}')
+$null = Invoke-G57Stop $g57D $g57Idle 'user-wait-stop' 'h1'
+Assert-Eq "57u: subagent_stop_never_starts_turn_wait" '|' (Get-G57None $g57D)
+
+Reset-G54
+$g57D = New-G54Project 'g57u14'; $null = Invoke-G57Ask $g57D 'h1'; $null = Wait-G57 1
+$null = Invoke-G57Stop $g57D '"background_tasks":[{"id":"h1","type":"subagent","status":"blocked"}]'
+$g57Seen = Wait-G57 2
+$null = Invoke-G57End $g57D 'PostToolBatch' 'h1'; $g57Seen += "|$(Wait-G57 2)"
+$null = Invoke-G57End $g57D 'UserPromptSubmit'
+Assert-Eq "57u: turn_wait_and_subagent_prompt_are_one_wait" "started:permission $g57Q|started:permission $g57Q|started:permission $g57Q finished" "$g57Seen|$(Wait-G57 3)"
+
+Reset-G54
+$g57D = New-G54Project 'g57u15'
+foreach ($g57T in @('', '"background_tasks":{"a":1}')) {
+    $null = Invoke-G57Stop $g57D $g57T
+    Assert-Eq "57u: stop_without_background_tasks_field_sends_nothing: '$g57T'" '|' (Get-G57None $g57D)
+}
+$g57Seen = @(foreach ($g57T in @('not json', '[1]', '', '{"hook_event_name":"Stop","background_tasks":[],"agent_id":"../x"}')) { (Invoke-G57Raw $g57D 'user-wait-stop' $g57T).Out }) -join ''
+Assert-Eq "57u: malformed_stop_input_sends_nothing" '0|0|0|0||' "$g57Seen$(Get-G57None $g57D)"
+
+$g57D = New-G54Project 'g57u16'; $env:STRIDE_TURN_WAIT_SECS = '3'; $null = Invoke-G57Stop $g57D
+$null = Invoke-G57Raw $g57D 'post' (@{ session_id = 's'; cwd = $g57D; tool_name = 'Bash'; tool_input = @{ command = "curl -sS -X PATCH $g54Api/api/tasks/4242/complete -d @p.json | tee r.json" }
+        tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' } } | ConvertTo-Json -Compress -Depth 5)
+Start-Sleep -Milliseconds 1500
+Assert-Eq "57u: claim_end_clears_pending_turn_wait" '|' (Get-G57None $g57D)
+$env:STRIDE_TURN_WAIT_SECS = '1'
+
+# A release has no path of its own: its own call ends the wait like any tool
+# call, and the note of the 409 that follows stops a later Stop.
+Reset-G54
+$g57D = New-G54Project 'g57u20'; $env:STRIDE_TURN_WAIT_SECS = '3'; $null = Invoke-G57Stop $g57D
+$null = Invoke-G57Tool $g57D '' ('{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"curl -X POST ' + $g54Api + '/api/tasks/4242/unclaim -d @p.json"}}')
+Start-Sleep -Milliseconds 1500
+$g57Seen = Get-G57None $g57D
+$env:STRIDE_TURN_WAIT_SECS = '1'
+[IO.File]::WriteAllText((Join-Path $g57D '.stride/.heartbeat-stopped'), "4242:777`n")
+[IO.File]::WriteAllText((Join-Path $g57D '.stride/.user-wait.4242.777.turn'), "1 `n"); $null = Invoke-G57Stop $g57D
+Assert-Eq "57u: claim_release_clears_pending_turn_wait (at the call, at a later Stop)" '| |' "$g57Seen $(Get-G57None $g57D)"
+
+# The desktop app's next-step tool, whose flag plays no part, then a Stop the
+# gate refuses, the question again and a second Stop. Bash 91u runs the last
+# with the gate itself.
+$g57Wrap = '{"hook_event_name":"PreToolUse","tool_name":"mcp__ccd_turn__wrap_up","tool_input":{"ask":"G57ASKSENTINEL","actions":["G57LABELSENTINEL"],"blocked":true}}'
+Reset-G54
+$g57D = New-G54Project 'g57u17'; $null = Invoke-G57Tool $g57D '' $g57Wrap; $null = Invoke-G57End $g57D; $null = Invoke-G57Stop $g57D
+$g57Seen = Wait-G57 1
+$g57All = [string](Get-Content -Raw -LiteralPath $g54Log -ErrorAction SilentlyContinue) + ((Get-ChildItem -Force -Recurse -File -LiteralPath (Join-Path $g57D '.stride') | ForEach-Object { $_.Name + [IO.File]::ReadAllText($_.FullName) }) -join '|')
+Assert-Eq "57u: wrap_up_blocked_then_stop_starts_one_wait" "$g57Q|False" "$g57Seen|$($g57All -cmatch 'G57[A-Z]+SENTINEL')"
+Reset-G54
+$g57D = New-G54Project 'g57u18'; $env:STRIDE_TURN_WAIT_SECS = '2'; $null = Invoke-G57Tool $g57D '' $g57Wrap; $null = Invoke-G57End $g57D
+$null = Invoke-G57Stop $g57D; [IO.File]::WriteAllText((Join-Path $g57D '.stride/.stop-gate-blocks'), "held:W9001 1`n"); Start-Sleep -Milliseconds 1000
+$g57Seen = Get-G57None $g57D
+$null = Invoke-G57Stop $g57D
+Assert-Eq "57u: refused_then_second_stop_after_wrap_up_sends_one_start" "|.user-wait.turn $g57Q" "$g57Seen $(Wait-G57 1)"
+Remove-Item Env:STRIDE_TURN_WAIT_SECS
 Reset-G54
 
 Stop-Job $g54Job -ErrorAction SilentlyContinue

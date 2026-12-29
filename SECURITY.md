@@ -49,10 +49,12 @@ triggers):
 | `PreToolUse` | `*` | `stride-hook.sh heartbeat` | 5s |
 | `PostToolUse` | `*` | `stride-hook.sh heartbeat-post` | 5s |
 | `PermissionRequest` | none | `stride-hook.sh user-wait` | 5s |
-| `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `Stop`, `SessionEnd` | none | `stride-hook.sh user-wait-end` | 5s |
+| `PostToolBatch`, `SubagentStop`, `Interrupt`, `UserPromptSubmit`, `SessionEnd` | none | `stride-hook.sh user-wait-end` | 5s |
+| `Stop` | none | `stride-hook.sh user-wait-stop` | 5s |
 
 **The heartbeat entries (W3188)** run on every tool call but do almost nothing:
-the `heartbeat` phase never reads the tool input on stdin, and it returns at
+the `heartbeat` phase never reads the tool input on stdin (with one exception
+after its post, in "The waiting signal" below), and it returns at
 once unless a task is claimed (`TASK_ID` and `TASK_CLAIM_ID` in
 `.stride-env-cache`) and 60 seconds have passed since the last heartbeat
 (`.stride/.heartbeat-last`). Then it posts one fixed body,
@@ -147,6 +149,15 @@ The hooks print nothing and always exit 0, so they give no permission decision:
 they can neither approve nor refuse the prompt, block a stop nor change the
 user's prompt. The post runs in the background under the heartbeat's auth,
 2-second and opt-out rules.
+
+**The end of a turn (W3405).** `Stop` starts a wait of kind `question` 15 seconds
+after the main agent's turn ended while it holds a task. For it the hook reads two
+more facts: whether a background task still runs, from its `status`, and whether
+`session_crons` is empty. The last message is never read into a value, sent or
+written. Its file `.user-wait.<task>.<claim>.turn` holds a time and the first line
+of `.stride/.stop-gate-blocks`. While that file exists, the `heartbeat` phase
+reads the event name and `agent_id` of a `PreToolUse`, and nothing else of the
+tool input, to end the wait when the agent goes on.
 
 ### Lifecycle dispatch
 

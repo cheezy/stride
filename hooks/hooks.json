@@ -10,7 +10,7 @@
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh user-wait-end",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh user-wait-stop",
             "timeout": 5
           }
         ]

@@ -21437,6 +21437,15 @@ import http.server, json, os, socketserver, sys, time
 root, portfile, logfile = sys.argv[1], sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_GET(self):
+        # Not logged: only the Stop gate reads, in 91u.
+        p = os.path.normpath(os.path.join(root, self.path.lstrip("/").split("?")[0]))
+        ok = p.startswith(root) and os.path.isfile(p)
+        out = open(p, "rb").read() if ok else b"{}"
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
@@ -24095,18 +24104,18 @@ suite_group_begin 91 "W3378 waiting for the user (bash)"
 # --- 91l (matrix row 5): the hooks are registered ---
 G91_HOOKS="$SCRIPT_DIR/hooks.json"
 assert_eq "91l: hooks.json runs the waiting hooks for the recommended events" \
-  "Interrupt=user-wait-end PermissionRequest=user-wait PostToolBatch=user-wait-end SessionEnd=user-wait-end Stop=user-wait-end SubagentStop=user-wait-end UserPromptSubmit=user-wait-end" \
+  "Interrupt=user-wait-end PermissionRequest=user-wait PostToolBatch=user-wait-end SessionEnd=user-wait-end Stop=user-wait-stop SubagentStop=user-wait-end UserPromptSubmit=user-wait-end" \
   "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait")) | $e + "=" + (.command | sub("^.*/hooks/stride-hook\\.sh "; ""))] | sort | join(" ")' "$G91_HOOKS")"
 assert_eq "91l: each with a 5-second timeout and no matcher" "true" \
   "$(jq -r '[.hooks[][] | select([.hooks[].command | test("user-wait")] | any) | (has("matcher") | not) and ([.hooks[] | select(.command | test("user-wait")) | .timeout == 5] | all)] | all' "$G91_HOOKS")"
-# Exit 2 would refuse a prompt or block a stop, so on native Windows the two
+# Exit 2 would refuse a prompt or block a stop, so on native Windows the three
 # phases must leave before either exit 2 of the delegation block.
 assert_eq "91l: the Windows delegation answers the waiting phases before its first exit 2" "yes" \
-  "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
+  "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end \| user-wait-stop\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
 
 if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
    || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G84_DIR:-/nonexistent}/srv.py" ]; then
-  echo "  SKIP: 91a-91k, 91m-91t: python3, curl, jq or Group 84's stand-in server missing"
+  echo "  SKIP: 91a-91k, 91m-91u: python3, curl, jq or Group 84's stand-in server missing"
 else
   G91_DIR="$TMPDIR_TEST/w3378"
   G84_SRV="$G91_DIR/srv"
@@ -24432,6 +24441,175 @@ else
   else
     echo "  SKIP: 91t: pwsh not available"
   fi
+
+  # --- 91u (W3405): a turn that ends while the task is held ---
+  # Each case is named as in the task. The delay is one second here; its default
+  # and its limits are pinned below.
+  G91_ENV="STRIDE_TURN_WAIT_SECS=1"
+  G91_IDLE='{"background_tasks":[],"session_crons":[]}'
+  G91_Q="started:question"
+  # g91_stop <project> [extra JSON] [script] -- the main session's turn ends.
+  g91_stop() { g91_raw "$1" user-wait-stop "$(g91_in Stop "" "" "${2:-$G91_IDLE}")" "${3:-}"; }
+  # g91_tool <project> [agent_id] [tool] [extra] [script] -- a tool call begins.
+  g91_tool() { g84_stamp "$1" 0; g91_raw "$1" heartbeat "$(g91_in PreToolUse "${2:-}" "${3:-}" "${4:-}")" "${5:-}"; }
+  # The one record of the turn, or what is left of the wait.
+  g91_none() { sleep 2.2; printf '%s|%s' "$(g91_seen)" "$(g91_files "$1")"; }
+  g91_secs() {
+    (
+      # shellcheck source=/dev/null
+      . "$HOOK_SCRIPT" 2>/dev/null < /dev/null || true
+      for _v in unset 1 15 0 16 99 x 1x ''; do
+        STRIDE_TURN_WAIT_SECS=$_v
+        [ "$_v" != "unset" ] || unset STRIDE_TURN_WAIT_SECS
+        printf '%s ' "$(stride_turn_wait_secs)"
+      done
+    ) 2>/dev/null
+  }
+  assert_eq "91u: turn_wait_is_15_seconds_and_only_shorter" "15 1 15 15 15 15 15 15 15 " "$(g91_secs)"
+
+  g84_reset; G91_D=$(g91_proj u1); g91_stop "$G91_D"
+  assert_eq "91u: turn_end_starts_question_wait: the hook is silent and exits 0" "0|" "$(g91_silent)"
+  assert_eq "91u: turn_end_starts_question_wait: nothing before the delay is over" "|.user-wait.turn" "$(g91_seen)|$(g91_files "$G91_D")"
+  assert_eq "91u: turn_end_starts_question_wait: one start" "$G91_Q" "$(g91_settle 1)"
+  assert_eq "91u: turn_end_starts_question_wait: the documented body and nothing else" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"question"}],"client":{"plugin":"stride","version":"'"$G84_VER"'"}}' "$(g84_last .body)"
+  assert_eq "91u: turn_end_starts_question_wait: no text of the turn in a request or a file" "none" \
+    "$(grep -rlE 'G91[A-Z]+SENTINEL' "$G84_LOG" "$G91_D/.stride" 2>/dev/null || echo none)"
+  g91_stop "$G91_D"
+  assert_eq "91u: turn_end_starts_question_wait: a Stop during the wait leaves it as it is" "$G91_Q" "$(g91_settle 1)"
+  g91_end "$G91_D" UserPromptSubmit
+  assert_eq "91u: user_prompt_ends_turn_wait" "0| $G91_Q finished|" "$(g91_silent) $(g91_settle 2)|$(g91_files "$G91_D")"
+
+  g84_reset; G91_D=$(g91_proj u2)
+  g91_stop "$G91_D" '{"background_tasks":[{"id":"r1","type":"subagent","status":"running","agent_type":"stride:task-runner"}],"session_crons":[]}'
+  _g91_r=$(g91_none "$G91_D"); g91_stop "$G91_D" '{"background_tasks":[{"id":"s1","type":"shell","status":"completed"},{"id":"s2","type":"shell","status":"running"}]}'
+  assert_eq "91u: turn_end_with_running_background_task_sends_nothing (a runner, a command)" "| |" "$_g91_r $(g91_none "$G91_D")"
+  g91_stop "$G91_D" '{"background_tasks":[{"id":"s1","type":"shell"}]}'; _g91_r=$(g91_none "$G91_D")
+  g91_stop "$G91_D" '{"background_tasks":["s1"]}'
+  assert_eq "91u: turn_end_with_running_background_task_sends_nothing (a task with no status counts as running)" "| |" "$_g91_r $(g91_none "$G91_D")"
+  g91_stop "$G91_D" '{"background_tasks":[],"session_crons":[{"id":"c1"}]}'
+  assert_eq "91u: turn_end_with_a_scheduled_prompt_sends_nothing" "|" "$(g91_none "$G91_D")"
+  g91_stop "$G91_D" '{"background_tasks":[{"id":"s1","type":"shell","status":"completed"},{"id":"s2","type":"subagent","status":"failed"}]}'
+  assert_eq "91u: turn_end_with_finished_background_tasks_starts_wait" "$G91_Q" "$(g91_settle 1)"
+  g91_stop "$G91_D" '{"background_tasks":[{"id":"s3","type":"shell","status":"running"}]}'
+  assert_eq "91u: turn_end_with_running_background_task_ends_a_wait_that_is_on" "$G91_Q finished|" "$(g91_settle 2)|$(g91_files "$G91_D")"
+
+  # The gate's refusal as it leaves it, and the agent's next event.
+  g84_reset; G91_D=$(g91_proj u3); g91_stop "$G91_D"; g91_tool "$G91_D"
+  assert_eq "91u: refused_stop_then_tool_call_sends_nothing" "0||" "$(g91_silent)$(g91_none "$G91_D")"
+  g91_stop "$G91_D"; printf 'held:W9001 1\n' > "$G91_D/.stride/.stop-gate-blocks"
+  assert_eq "91u: refused_stop_then_long_thinking_sends_nothing" "|.user-wait.turn" "$(g91_none "$G91_D")"
+  g91_stop "$G91_D"
+  assert_eq "91u: second_stop_sends_one_start: the second one counts" "$G91_Q" "$(g91_settle 1)"
+  g84_reset; G91_D=$(g91_proj u4); g91_stop "$G91_D"; sleep 0.3; g91_stop "$G91_D"
+  assert_eq "91u: second_stop_sends_one_start" "$G91_Q" "$(sleep 1.2; g91_settle 1)"
+  g84_reset; G91_D=$(g91_proj u5); printf 'held:W9001 2\n' > "$G91_D/.stride/.stop-gate-blocks"
+  g91_stop "$G91_D"; rm -f "$G91_D/.stride/.stop-gate-blocks"
+  assert_eq "91u: a_gate_that_drops_its_record_has_refused_nothing" "$G91_Q" "$(g91_settle 1)"
+
+  g84_reset; G91_D=$(g91_proj u6); rm -f "$G91_D/.stride-env-cache"; g91_stop "$G91_D"
+  assert_eq "91u: turn_end_without_claim_sends_nothing" "0||" "$(g91_silent)$(g91_none "$G91_D")"
+  G91_D=$(g91_proj u7); G91_ENV="STRIDE_TURN_WAIT_SECS=1 STRIDE_LIVE_REPORTING=0"; g91_stop "$G91_D"; _g91_r=$(g91_none "$G91_D")
+  G91_ENV="STRIDE_TURN_WAIT_SECS=1"; printf 'live_reporting: off\n' > "$G91_D/.stride.md"; g91_stop "$G91_D"
+  assert_eq "91u: turn_end_with_reporting_off_sends_nothing (environment, .stride.md)" "| |" "$_g91_r $(g91_none "$G91_D")"
+  G91_D=$(g91_proj u8); printf '1\n' > "$G91_D/.stride/.user-wait-refused.4242.777"; g91_stop "$G91_D"
+  assert_eq "91u: turn_end_after_refusal_sends_nothing" "|.user-wait-refused" "$(g91_none "$G91_D")"
+  g84_reset; G91_D=$(g91_proj u9); echo 422 > "$G84_ACT.status"; g91_stop "$G91_D"
+  assert_eq "91u: turn_end_after_refusal_sends_nothing: a refused start is the last" "$G91_Q|.user-wait-refused" "$(g91_settle 1)|$(g91_files "$G91_D")"
+
+  # A background task's notification opens the new turn with UserPromptSubmit;
+  # the first tool call ends the wait as well, should that ever change.
+  g84_reset; G91_D=$(g91_proj u10); g91_stop "$G91_D"; g91_settle 1 > /dev/null
+  g91_tool "$G91_D" helper1; g91_end "$G91_D" PostToolBatch helper1; g91_end "$G91_D" SubagentStop helper1
+  assert_eq "91u: notification_turn_ends_turn_wait: not a helper's events" "$G91_Q" "$(g91_settle 1)"
+  g91_tool "$G91_D"
+  assert_eq "91u: notification_turn_ends_turn_wait" "0| $G91_Q finished|" "$(g91_silent) $(g91_settle 2)|$(g91_files "$G91_D")"
+  for _g91_e in Interrupt PostToolBatch SessionEnd; do
+    g84_reset; G91_D=$(g91_proj u11); g91_stop "$G91_D"; g91_settle 1 > /dev/null; g91_end "$G91_D" "$_g91_e"
+    _g91_n="turn_wait_ends_on_$_g91_e"; [ "$_g91_e" != "SessionEnd" ] || _g91_n=session_end_ends_turn_wait
+    assert_eq "91u: $_g91_n" "$G91_Q finished|" "$(g91_settle 2)|$(g91_files "$G91_D")"
+  done
+  g84_reset; G91_D=$(g91_proj u12); g91_ask "$G91_D"; g91_settle 1 > /dev/null; g91_tool "$G91_D"
+  _g91_t="$G91_D/.stride/.user-wait.4242.777.turn"; printf '1 \n' > "$_g91_t"; g91_tool "$G91_D"
+  assert_eq "91u: a_tool_call_never_ends_a_permission_wait" "started:permission|.user-wait-on .user-wait.main" "$(g91_settle 1)|$(g91_files "$G91_D")"
+
+  g84_reset; G91_D=$(g91_proj u13)
+  g91_raw "$G91_D" user-wait-end "$(g91_in SubagentStop h1 "" "$G91_IDLE")"
+  g91_raw "$G91_D" user-wait-stop "$(g91_in SubagentStop "" "" "$G91_IDLE")"; g91_raw "$G91_D" user-wait-stop "$(g91_in Stop h1 "" "$G91_IDLE")"
+  assert_eq "91u: subagent_stop_never_starts_turn_wait" "|" "$(g91_none "$G91_D")"
+
+  # The listed helper has a prompt open, so its record outlives the Stop.
+  g84_reset; G91_D=$(g91_proj u14); g91_ask "$G91_D" h1; g91_settle 1 > /dev/null
+  g91_stop "$G91_D" '{"background_tasks":[{"id":"h1","type":"subagent","status":"blocked"}]}'
+  assert_eq "91u: turn_wait_and_subagent_prompt_are_one_wait: of kind question" "started:permission $G91_Q" "$(g91_settle 2)"
+  g91_end "$G91_D" PostToolBatch h1
+  assert_eq "91u: turn_wait_and_subagent_prompt_are_one_wait: the prompt's answer does not end it" "started:permission $G91_Q" "$(g91_settle 2)"
+  g91_end "$G91_D" UserPromptSubmit
+  assert_eq "91u: turn_wait_and_subagent_prompt_are_one_wait: both over, one end" "started:permission $G91_Q finished" "$(g91_settle 3)"
+
+  g84_reset; G91_D=$(g91_proj u15); g91_stop "$G91_D" '{"session_crons":[]}'; _g91_r=$(g91_none "$G91_D")
+  g91_stop "$G91_D" '{"background_tasks":{"a":1}}'
+  assert_eq "91u: stop_without_background_tasks_field_sends_nothing (none, not a list)" "| |" "$_g91_r $(g91_none "$G91_D")"
+  _g91_r=""
+  for _g91_in in 'not json' '[1]' '' '{"hook_event_name":"Stop","background_tasks":[],"agent_id":"../x"}'; do
+    g91_raw "$G91_D" user-wait-stop "$_g91_in"; _g91_r="$_g91_r$(g91_silent)"
+  done
+  assert_eq "91u: malformed_stop_input_sends_nothing" "0|0|0|0||" "$_g91_r$(g91_none "$G91_D")"
+  mkdir -p "$G91_DIR/nojq"
+  for _g91_f in bash sh cat date mktemp rm mv mkdir grep sed head tr awk dirname basename curl sleep ls ln chmod uname; do
+    ln -sf "$(command -v "$_g91_f")" "$G91_DIR/nojq/$_g91_f"
+  done
+  G91_ENV="STRIDE_TURN_WAIT_SECS=1 PATH=$G91_DIR/nojq"; g91_stop "$G91_D"; G91_ENV="STRIDE_TURN_WAIT_SECS=1"
+  assert_eq "91u: malformed_stop_input_sends_nothing (jq is missing)" "0||" "$(g91_silent)$(g91_none "$G91_D")"
+
+  g84_reset; G91_D=$(g91_proj u16); g91_stop "$G91_D"
+  g91_raw "$G91_D" post "$(jq -nc --arg c "curl -X PATCH $G84_API/api/tasks/4242/complete -d @p.json" --arg o '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' \
+    '{tool_name: "Bash", tool_input: {command: $c}, tool_response: {stdout: $o, stderr: ""}}')"
+  assert_eq "91u: claim_end_clears_pending_turn_wait" "|" "$(g91_none "$G91_D")"
+
+  # A release has no path of its own: its own call ends the wait like any tool
+  # call, and the note of the 409 that follows stops a later Stop.
+  G91_D=$(g91_proj u20); g91_stop "$G91_D"
+  g91_tool "$G91_D" "" Bash "$(jq -nc --arg c "curl -X POST $G84_API/api/tasks/4242/unclaim -d @p.json" '{tool_input: {command: $c}}')"
+  _g91_r=$(g91_none "$G91_D"); printf '4242:777\n' > "$G91_D/.stride/.heartbeat-stopped"; printf '1 \n' > "$G91_D/.stride/.user-wait.4242.777.turn"; g91_stop "$G91_D"
+  assert_eq "91u: claim_release_clears_pending_turn_wait (at the call, at a later Stop)" "| |" "$_g91_r $(g91_none "$G91_D")"
+
+  # The desktop app's next-step tool, whose flag plays no part.
+  G91_WRAP='{"tool_input":{"ask":"G91ASKSENTINEL","recap":"G91RECAPSENTINEL","actions":["G91LABELSENTINEL"],"blocked":true}}'
+  g84_reset; G91_D=$(g91_proj u17)
+  g91_tool "$G91_D" "" mcp__ccd_turn__wrap_up "$G91_WRAP"; g91_end "$G91_D" PostToolBatch; g91_stop "$G91_D"
+  assert_eq "91u: wrap_up_blocked_then_stop_starts_one_wait" "$G91_Q|none" \
+    "$(g91_settle 1)|$(grep -rlE 'G91[A-Z]+SENTINEL' "$G84_LOG" "$G91_D/.stride" 2>/dev/null || echo none)"
+  # The live D561 case with the real Stop gate, both hooks started together.
+  g84_reset; G91_D=$(g91_proj u18); printf "TASK_STATUS='in_progress'\n" >> "$G91_D/.stride-env-cache"
+  printf '{"data":{"identifier":"W9001","status":"in_progress","completed_by_id":null,"claim_expires_at":"2099-01-01T00:00:00Z"}}' > "$G84_SRV/api/tasks/W9001"
+  g91_both() { # $1 = stop_hook_active -> the gate's exit code
+    local _i _p
+    _i=$(g91_in Stop "" "" "{\"background_tasks\":[],\"session_crons\":[],\"stop_hook_active\":$1}")
+    ( g91_raw "$G91_D" user-wait-stop "$_i" ) & _p=$!
+    printf '%s' "$_i" | env -u STRIDE_ALLOW_STOP CLAUDE_PROJECT_DIR="$G91_D" bash "$SCRIPT_DIR/stride-stop-gate.sh" > /dev/null 2>&1
+    printf '%s' "$?"; wait "$_p"
+  }
+  g91_tool "$G91_D" "" mcp__ccd_turn__wrap_up "$G91_WRAP"; g91_end "$G91_D" PostToolBatch
+  _g91_r=$(g91_both false); _g91_r="$_g91_r $(g91_none "$G91_D") $(g91_both true)"
+  assert_eq "91u: refused_then_second_stop_after_wrap_up_sends_one_start" "2 |.user-wait.turn 0 $G91_Q" "$_g91_r $(g91_settle 1)"
+
+  if command -v pwsh > /dev/null 2>&1; then
+    for _g91_o in sh ps1; do
+      _g91_a="$HOOK_SCRIPT"; _g91_b="$G91_PS1"
+      [ "$_g91_o" = "ps1" ] && { _g91_a="$G91_PS1"; _g91_b="$HOOK_SCRIPT"; }
+      g84_reset; G91_D=$(g91_proj u19)
+      g91_stop "$G91_D" "" "$_g91_a"; _g91_r=$(g91_silent); g84_wait 1 100 > /dev/null; sleep 0.5
+      g91_tool "$G91_D" "" "" "" "$_g91_b"; g84_wait 2 100 > /dev/null; sleep 1.5
+      assert_eq "91u: a turn's wait begun by one script ($_g91_o) is ended by the other" "0| 0| $G91_Q finished|" \
+        "$_g91_r $(g91_silent) $(g91_seen)|$(g91_files "$G91_D")"
+      jq -r .hex "$G84_LOG" > "$G91_DIR/hexu-$_g91_o"
+    done
+    assert_eq "91u: with the same request bytes" "$(cat "$G91_DIR/hexu-sh")" "$(cat "$G91_DIR/hexu-ps1")"
+  else
+    echo "  SKIP: 91u: pwsh not available for the shared cases"
+  fi
+  G91_ENV=""
 
   g84_reset
   kill "$G91_SRV_PID" 2>/dev/null; wait "$G91_SRV_PID" 2>/dev/null

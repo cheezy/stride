@@ -974,7 +974,7 @@ if [ "$_delegate_to_ps1" = "true" ]; then
   # (W3378) The waiting hooks run on PermissionRequest and Stop, where exit 2
   # would refuse the prompt or block the stop: silent, and always 0.
   case "$PHASE" in
-    user-wait | user-wait-end)
+    user-wait | user-wait-end | user-wait-stop)
       [ -f "$PS1_SCRIPT" ] && command -v powershell.exe > /dev/null 2>&1 \
         && powershell.exe -ExecutionPolicy Bypass -File "$PS1_SCRIPT" "$PHASE" > /dev/null 2>&1
       exit 0
@@ -1002,7 +1002,9 @@ fi
 # THIS PATH NEVER READS STDIN. The hook input carries the tool input, and the
 # tool input can hold a token. Nothing below touches fd 0; the post goes out
 # with </dev/null. The dispatch at the end of the block returns before the
-# `INPUT=$(cat)` far below.
+# `INPUT=$(cat)` far below. (W3405) One exception, after the post: while a turn's
+# wait is on, the waiting signal takes the event name and the agent id from the
+# input, inside jq.
 #
 # What it does, in order, each step cheap enough to run on every tool call:
 #   1. No .stride.md, or STRIDE_LIVE_REPORTING off: exit.
@@ -2028,8 +2030,8 @@ stride_heartbeat_main() {
 }
 
 # (W3189) hooks.json runs `heartbeat-post` on PostToolUse and `heartbeat` on
-# PreToolUse: the phase never reads stdin, so its argument is the only way it
-# can know which event fired, and only PostToolUse delivers a stop notice.
+# PreToolUse: neither reads stdin for this (only a turn's wait does, below), so
+# the argument is the only way it can know which event fired, and only PostToolUse delivers a stop notice.
 if [ "$PHASE" = "heartbeat-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_heartbeat_deliver_notice
   stride_heartbeat_main
@@ -2037,7 +2039,13 @@ if [ "$PHASE" = "heartbeat-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "heartbeat" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_heartbeat_main
-  exit 0
+  # (W3405) A tool call of the main session ends the wait of a turn that had
+  # ended. Only while there is one: go on to the waiting signal's dispatch.
+  _turn_on=""
+  for _turn_f in "$PROJECT_DIR"/.stride/.user-wait.*.turn; do
+    [ -e "$_turn_f" ] && _turn_on=1
+  done
+  [ -n "$_turn_on" ] || exit 0
 fi
 # (W3274) hooks.json runs `agent-step` on PreToolUse and `agent-step-post` on
 # PostToolUse of the Agent tool only. Silent, exit 0, the post in the
@@ -2074,8 +2082,22 @@ fi
 #
 # Only the event name, whether the tool is AskUserQuestion, the agent id and
 # the ids of the background tasks are taken from the hook input, inside jq.
+# (W3405) So are their status and whether session_crons is empty.
 # Without jq the path sends nothing. It never prints: output here could answer
 # the prompt.
+
+# (W3405) A turn that ends while the task is claimed is a question too, whatever
+# its text: with nothing of the session still running, only the user can start it
+# again. hooks.json runs `user-wait-stop` on Stop, which does what
+# `user-wait-end` does and then writes one more record:
+#   .user-wait.T.C.turn      <epoch of the Stop> <the Stop gate's counter line>
+# It counts as an open question once it is 15 seconds old, so a Stop that is
+# refused and gone on from is never shown. Ending it is deleting it: there is no
+# pending state to change over and so no race with an end. The counter line is
+# how the hook sees the gate's decision, which runs beside it: the gate writes a
+# new line when it refuses, and a record made before that never counts.
+# The main session's next prompt or tool call and the end of the session delete
+# it, and so does a Stop with something running.
 
 # The first line of $1, or nothing when it is not a plain file.
 stride_user_wait_read() {
@@ -2084,6 +2106,32 @@ stride_user_wait_read() {
     { IFS= read -r _l < "$1"; } 2>/dev/null || :
   fi
   printf '%s' "${_l%$'\r'}"
+}
+
+# How long a turn must have ended before it counts as a wait, in seconds.
+# STRIDE_TURN_WAIT_SECS can only shorten it, for tests.
+stride_turn_wait_secs() {
+  case "${STRIDE_TURN_WAIT_SECS:-}" in
+    [1-9] | 1[0-5]) printf '%s' "$STRIDE_TURN_WAIT_SECS" ;;
+    *) printf '15' ;;
+  esac
+}
+
+# True when turn record $1 counts: it is old enough, and the gate has refused
+# nothing since. The gate deletes its line when it permits, so no line is no
+# refusal.
+stride_turn_wait_counts() {
+  local _l _at _gate _now
+  _l=$(stride_user_wait_read "$1")
+  case "$_l" in [1-9]*' '*) : ;; *) return 1 ;; esac
+  _at=${_l%% *}
+  case "$_at" in *[!0-9]*) return 1 ;; esac
+  [ "${#_at}" -le 12 ] || return 1
+  _now=$(date +%s 2>/dev/null)
+  case "$_now" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$((_now - _at))" -ge "$(stride_turn_wait_secs)" ] || return 1
+  _gate=$(stride_user_wait_read "$PROJECT_DIR/.stride/.stop-gate-blocks")
+  [ -z "$_gate" ] || [ "$_gate" = "${_l#* }" ]
 }
 
 # What the open records under prefix $1 add up to: question when any agent asks
@@ -2095,6 +2143,10 @@ stride_user_wait_kind() {
     _a=${_f#"$1"}
     case "$_a" in
       *.*) continue ;;
+      turn)
+        if stride_turn_wait_counts "$_f"; then _want=question; fi
+        continue
+        ;;
       main | sub-*) : ;;
       *) continue ;;
     esac
@@ -2165,10 +2217,12 @@ stride_user_wait_sync() {
   return 0
 }
 
-# Prints `<event>/<kind>/<agent>/<ids>` from the hook input on stdin. <agent>
-# is empty for an agent_id outside its charset; <ids> is the background tasks'
-# ids between spaces, or - when the input has no such list. \z, not $: jq's $
-# also matches before a trailing newline.
+# Prints `<event>/<kind>/<agent>/<idle>/<ids>` from the hook input on stdin.
+# <agent> is empty for an agent_id outside its charset; <ids> is the background
+# tasks' ids between spaces, or - when the input has no such list. <idle> is
+# idle when that list is there, none of its tasks runs (one with no status
+# counts as running) and no prompt is scheduled, else -. \z, not $: jq's $ also
+# matches before a trailing newline.
 stride_user_wait_input() {
   [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
   jq -r '
@@ -2179,16 +2233,26 @@ stride_user_wait_input() {
       + "/" + (if .agent_id == null then "main"
                else (.agent_id | ok("^[A-Za-z0-9_-]{1,64}\\z") | if . == "" then "" else "sub-" + . end) end)
       + "/" + (if (.background_tasks | type) == "array"
+                  and ([.background_tasks[] | type == "object" and (.status | type) == "string" and .status != "running"] | all)
+                  and (.session_crons == null or .session_crons == [])
+               then "idle" else "-" end)
+      + "/" + (if (.background_tasks | type) == "array"
                then " " + ([.background_tasks[] | objects | .id | ok("^[A-Za-z0-9_-]{1,64}\\z") | select(. != "")] | join(" ")) + " "
                else "-" end)
     else empty end' 2>/dev/null | head -n 1
   return 0
 }
 
-# $1 is start or end. Never fails.
+# $1 is start, end, stop (an end that can also start a turn's wait) or resume
+# (a tool call, which ends a turn's wait and nothing else). Never fails.
 stride_user_wait_main() {
-  local _d="$PROJECT_DIR/.stride" _f _any="" _t _c _p _on _in _ev _kind _agent _ids _gone=""
+  local _d="$PROJECT_DIR/.stride" _f _any="" _t _c _p _on _in _ev _kind _agent _idle _ids _gone="" _at="" _gate=""
   stride_dir_ok || return 0
+  if [ "$1" = "stop" ]; then
+    # First of all: the gate runs beside this hook and may refuse at any moment.
+    _gate=$(stride_user_wait_read "$_d/.stop-gate-blocks")
+    _at=$(date +%s 2>/dev/null)
+  fi
   if [ "$1" = "end" ]; then
     # Nothing open, the usual case: leave before the input or the cache is read.
     for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
@@ -2198,7 +2262,7 @@ stride_user_wait_main() {
   fi
   if ! stride_step_gate ""; then
     # The claim ended or reporting is off: forget the wait, send nothing.
-    [ "$1" = "end" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* 2>/dev/null
+    [ "$1" != "start" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* 2>/dev/null
     return 0
   fi
   _t=$STRIDE_GATE_TID
@@ -2208,10 +2272,11 @@ stride_user_wait_main() {
   [ "$1" = "start" ] && [ -e "$_d/.user-wait-refused.$_t.$_c" ] && return 0
   [ -t 0 ] && return 0
   _in=$(stride_user_wait_input)
-  case "$_in" in */*/*/*) : ;; *) return 0 ;; esac
+  case "$_in" in */*/*/*/*) : ;; *) return 0 ;; esac
   _ev=${_in%%/*}; _in=${_in#*/}
   _kind=${_in%%/*}; _in=${_in#*/}
-  _agent=${_in%%/*}; _ids=${_in#*/}
+  _agent=${_in%%/*}; _in=${_in#*/}
+  _idle=${_in%%/*}; _ids=${_in#*/}
   [ -n "$_agent" ] || return 0
   if [ "$1" = "start" ]; then
     [ "$_ev" = "PermissionRequest" ] || return 0
@@ -2220,6 +2285,17 @@ stride_user_wait_main() {
     ( stride_user_wait_sync "$_t" "$_c" 1 ) < /dev/null > /dev/null 2>&1 &
     return 0
   fi
+  if [ "$1" = "resume" ]; then
+    [ "$_ev:$_agent" = "PreToolUse:main" ] || return 0
+    rm -f "${_p}turn" 2>/dev/null
+    ( stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
+    return 0
+  fi
+  case "$_ev:$_agent" in
+    PostToolBatch:main | Interrupt:main | UserPromptSubmit:main)
+      [ -e "${_p}turn" ] && rm -f "${_p}turn" 2>/dev/null && _gone=1
+      ;;
+  esac
   case "$_ev:$_agent" in
     SessionEnd:*)
       for _f in "$_p"*; do
@@ -2245,6 +2321,15 @@ stride_user_wait_main() {
       esac
     done
   fi
+  if [ "$1:$_ev:$_agent" = "stop:Stop:main" ]; then
+    if [ "$_idle" != "idle" ] || [ -e "$_d/.user-wait-refused.$_t.$_c" ]; then
+      [ -e "${_p}turn" ] && rm -f "${_p}turn" 2>/dev/null && _gone=1
+    # One that counts already is the same wait: it keeps its start.
+    elif ! stride_turn_wait_counts "${_p}turn" && stride_heartbeat_stamp "${_p}turn" "$_at $_gate"; then
+      # The hook is long gone when this one wakes.
+      ( trap '' HUP; stride_user_wait_sync "$_t" "$_c" "$(stride_turn_wait_secs)" ) < /dev/null > /dev/null 2>&1 &
+    fi
+  fi
   # A record went away, or an earlier end got no answer.
   if [ -n "$_gone" ] || { [ -e "$_on" ] && [ -z "$(stride_user_wait_kind "$_p")" ]; }; then
     ( stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
@@ -2260,6 +2345,15 @@ if [ "$PHASE" = "user-wait" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "user-wait-end" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_user_wait_main end
+  exit 0
+fi
+if [ "$PHASE" = "user-wait-stop" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_user_wait_main stop
+  exit 0
+fi
+# (W3405) The heartbeat dispatch above comes here only when a turn's wait is on.
+if [ "$PHASE" = "heartbeat" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_user_wait_main resume
   exit 0
 fi
 
@@ -7914,7 +8008,8 @@ if [ -z "$COMMAND" ]; then
   exit 0
 fi
 
-# (W3261) Leave the session key for the heartbeat path, which never reads stdin.
+# (W3261) Leave the session key for the heartbeat path, which never reads it
+# from stdin.
 write_session_key
 
 # --- W2131: refuse unsafe Stride API curl shapes (PreToolUse) --------------

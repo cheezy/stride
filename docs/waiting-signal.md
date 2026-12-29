@@ -3,7 +3,9 @@
 **Status:** tested on 2026-12-25 for task **W3373**. No product code changed.
 **Versions:** Claude Code 2.1.353 (the terminal program) and 2.1.354 (the copy
 the desktop app runs). Every trial but one ran on both, and the hooks
-behaved the same.
+behaved the same. The end of a turn was tested on 2026-12-29 for task **W3404**
+with 2.1.358, in
+[When the turn ends while a task is held](#when-the-turn-ends-while-a-task-is-held).
 
 ## The answer in short
 
@@ -13,6 +15,8 @@ behaved the same.
 - **The end is not always reported.** An answer of yes has no event of its own,
   and interrupting a background subagent while it waits runs no hook until the
   user's next prompt. The later tasks need an expiry for the signal.
+- **A turn that ends while a task is held can count as a wait**, if nothing the
+  agent started still runs and no other event comes for 15 seconds.
 - **Not tested:** a person clicking in either screen, and the yes answer. See
   [What was not tested](#what-was-not-tested).
 
@@ -202,7 +206,9 @@ start time, and two close events can still arrive out of order.
   of its own. After a stop, the main session's next `Stop` clears it a second or
   two later. After an interrupt, that `Stop` comes only once the user has sent
   another prompt, so the signal needs an expiry.
-- **A question in plain text.** It cannot be told from a finished turn.
+- **A question in plain text.** It cannot be told from a finished turn. While a
+  task is held it does not have to be: see
+  [below](#when-the-turn-ends-while-a-task-is-held).
 - **A sandboxed command's network prompt.** `PermissionRequest` does not run for
   it, only the `permission_prompt` notification (**docs**).
 - **An MCP server's form**, unless `Elicitation` is hooked as well (**docs**).
@@ -219,3 +225,186 @@ main session, answered a question, and refused a prompt of a background subagent
 after the main session's turn had ended. Each time the server got one start about
 a second after the prompt and one end within half a second of the answer
 (**seen**, one run each). A yes to a permission prompt is still not tested.
+
+## When the turn ends while a task is held
+
+**Tested** on 2026-12-29 for task **W3404** with Claude Code 2.1.358. On the test
+computer the `claude` command now runs the desktop app's own copy, so there was
+one program to test. Two of the trials were repeated and gave the same events.
+No product code changed. The marks are those of [How to read the results](#how-to-read-the-results),
+with the docs read on 2026-12-29.
+
+An agent often waits by ending its turn with a question in plain text. The only
+event is `Stop`, so the question is what `Stop` tells a hook.
+
+### What `Stop` carries
+
+- **`background_tasks`** lists what the agent started and is still running. It
+  was there on every `Stop`, and empty when nothing ran (**seen**).
+
+  | `type` | Started by | Fields besides `id`, `type`, `status` and `description` |
+  |---|---|---|
+  | `subagent` | `Agent` in the background | `agent_type` (**seen**) |
+  | `shell` | `Bash` in the background | `command` (**seen**) |
+  | `monitor` | `Monitor` | `command` (**seen**) |
+  | workflow, teammate, cloud session, MCP task | | Not tested (**docs**) |
+
+- **`status`** was `running` in every entry (**seen**). A task that had finished
+  or been stopped was no longer in the list (**seen**), so `running` is the only
+  status that means "still working". The docs name no others; whether there are
+  any is **not known**.
+- **`stop_hook_active`** is `false` on the first `Stop` of a turn and `true` on
+  each later one in the same turn, also when the agent used a tool in between.
+  The next prompt sets it back to `false` (**seen**).
+- **`session_crons`** lists the session's scheduled prompts (**docs**). It was
+  empty in every trial (**seen**).
+- **`SubagentStop` is not a substitute.** Its own `background_tasks` still lists
+  the subagent that is stopping, as `running` (**seen**).
+
+### A `Stop` that the Stride Stop gate refuses
+
+The plugin's own `stride-stop-gate.sh` ran against a stand-in server that said
+the task was held. All **seen**:
+
+| Step | `stop_hook_active` | Gate |
+|---|---|---|
+| The agent asks in text and stops | `false` | Refuses |
+| It asks again and stops, 2 to 3 seconds later | `true` | Lets it through |
+| The user answers, the agent asks again and stops | `false` | Refuses, for the second time |
+| It asks again and stops | `true` | Lets it through |
+| The user answers once more, the agent stops | `false` | Lets it through: it refuses one task twice at most |
+| The agent stops while a `stride:task-runner` runs | `false` | Lets it through |
+
+- **No event says that a `Stop` was refused**, and the input looks the same
+  either way. `false` came with refused and with allowed stops, and so did
+  `true`, with a stand-in gate that refused twice. A hook can tell them apart
+  only by what comes next, or by being the gate itself.
+- **Hooks for one event run in parallel** (**docs**). In the trials the logging
+  hook had finished before the gate decided, about a tenth of a second later
+  (**seen**).
+- **The next event** after a refused stop is the agent's next `PreToolUse`, or
+  the next `Stop` if it only writes text (**seen**).
+- **How long until then:** 1 to 3 seconds in the trials (**seen**). Those used a
+  small model, so the times in this project's own session records were read too.
+  They hold 281 refused stops, 280 of them with something after. The records do
+  not log hooks: the time of the next tool call, or of the turn's last text,
+  stands for the event.
+
+  | What came next | Count | Median | 9 in 10 within | Longest |
+  |---|---|---|---|---|
+  | A tool call | 23 | 3.2 s | 6.7 s | 9.7 s |
+  | The next stop | 257 | 1.8 s | 3.2 s | 7.6 s |
+
+  A long answer or long thinking after a refused stop could take longer, with no
+  event in between.
+
+### When a background task finishes
+
+- **The first event of the new turn is `UserPromptSubmit`**, although the user
+  typed nothing (**seen** for a subagent, a shell command and a monitor). For a
+  subagent, its own `PostToolBatch` and `SubagentStop` come just before.
+- The new turn then ends with a `Stop` of its own, which no longer lists the
+  finished task and has `stop_hook_active` `false` (**seen**).
+- If the task finishes while the agent still works, `UserPromptSubmit` comes in
+  the middle of that turn, with the same `prompt_id` (**seen**).
+- No field says that nobody typed. The prompt's text has
+  `<task-notification` near its start (**seen**), but a hook would have to read
+  the prompt.
+
+### A turn that ends while a task runner still works
+
+- `Stop` lists the runner: type `subagent`, status `running`, `agent_type`
+  `stride:task-runner`, and an `id` that ends in the same four characters as its
+  `agent_id` (**seen**).
+- The runner's own events go on after that `Stop`, each with its `agent_id`
+  (**seen**).
+- When the user writes in the meantime, `UserPromptSubmit` comes, and the next
+  `Stop` lists the runner again (**seen**).
+
+### The desktop app's next-step tool
+
+The app can offer the agent a tool, `mcp__ccd_turn__wrap_up`, that shows a
+question with buttons. It could not be hooked in the app, so a stand-in MCP
+server offered a tool with the same name and a `blocked` flag.
+
+- **The hooks** are those of any tool: `PreToolUse`, `PostToolUse` and
+  `PostToolBatch`, then the turn's `Stop` about a second later (**seen** with the
+  stand-in; for the app's own tool, **not known**).
+- **The flag can be read alone.** It is one field of `tool_input`, and a hook can
+  test just that field. The question, the recap and the buttons are in the same
+  input, so the hook receives them, but it need not use or log them (**seen**).
+- **The flag must not start the wait.** This project's session records hold 154
+  calls of the real tool. Of the 60 that asked something, 28 set `blocked` to
+  true and 32 left it out. An agent is not always given the tool, either. The
+  `Stop` that follows says the same for every agent.
+- **The refused pattern**, a call with `blocked`, a stop, the question again and
+  a second stop, gives `PreToolUse`, `PostToolUse`, `PostToolBatch`, `Stop`
+  (`false`, refused), `Stop` (`true`, allowed) (**seen**). Nothing follows the
+  second `Stop` until the user answers. The records show the same order: 12 of
+  the 28 blocked calls were followed by a refused stop.
+
+### How these results were obtained
+
+The method is that of [How the results were obtained](#how-the-results-were-obtained):
+a scratch project outside this repository, a logging hook on 18 events, a test
+host and harmless commands (`sleep`, `echo`). The hook logged event names, field
+names, true or false values, the type and status of each background task, hashes,
+and the last four characters of ids. For a prompt it logged the length, a hash and
+whether it was a task notification. The `stride:task-runner` was a scratch agent
+of that name that only slept. No permission prompt was answered with yes. From the session records only counts, field names, true or
+false values and times were read.
+
+Not tested: the app's and the terminal's own screens, a scheduled prompt, workflows,
+teammates, cloud sessions, and a session that is killed.
+
+### Recommendation for the turn-end wait
+
+**Start** a wait of kind `question` on the main session's `Stop` (no `agent_id`)
+when all of these hold:
+
+1. The session holds a task.
+2. No entry of `background_tasks` has the status `running`, whatever its type.
+3. `session_crons` is empty: a scheduled prompt starts the agent again by itself.
+4. The Stop gate let the stop through. Let the gate start the wait where it
+   permits the stop, rather than a second hook that cannot see its decision.
+5. **15 seconds** have passed with no other event of the main session. The gate
+   is not the only hook that can refuse a stop, and the longest gap measured was
+   9.7 seconds.
+
+Do not use `stop_hook_active`, the text of the last message or the next-step
+tool's flag to decide. Do not wait for the `idle_prompt` notification: none came
+in the 78 seconds after a question (**seen**).
+
+**End** it on the first of these:
+
+| Event | Why |
+|---|---|
+| `UserPromptSubmit` | The user answered, or a finished task started a new turn |
+| `PreToolUse` of the main session (no `agent_id`) | The agent went on after a refused stop. For a permission prompt this event must still not end the wait |
+| `SessionEnd` | Nobody is there to wait |
+
+A new `Stop` of the main session during the 15 seconds starts them again. Once
+the wait is shown, a later `Stop` leaves it as it is, unless it now lists a
+running task. An event with an `agent_id` never ends it.
+
+**Keep it apart from the permission wait.** Today a `Stop` ends the main agent's
+wait, and the hook that does so runs in parallel with the gate. If both used the
+same wait file, that hook could delete the wait the gate has just started. So the
+turn-end wait needs a file of its own, which `Stop` does not end.
+
+**What stays undetected:**
+
+- **A question while something still runs.** A development server started in the
+  background hides every wait until it is stopped.
+- **Any wait while a scheduled prompt exists**, however far off it is.
+- **The first 15 seconds** of a wait.
+- **A turn that ends with an API error or a usage limit.** `StopFailure` runs
+  instead of `Stop` (**docs**).
+- **A turn the user interrupts**: `Interrupt`, and no `Stop`. The user is there.
+- **Why the turn ended.** An agent that stops without a question while it holds a
+  task is shown as waiting too. That is right: only the user can start it again.
+- **A session that is killed** sends no event, so a wait already shown stays until
+  it expires. The turn-end wait needs the same expiry as the permission wait.
+
+**A false wait is still possible** when another hook refuses the stop and the
+agent then thinks or writes for more than 15 seconds. The next event ends it.

@@ -647,6 +647,10 @@ whose tool is `AskUserQuestion`. It ends on the first of these, which
 | `Stop` of the main agent | Also every subagent whose id is not in `background_tasks`. With no such list, none |
 | `SessionEnd` | Every agent |
 
+The end of a turn while a task is held is not reported yet. What `Stop` tells a
+hook then, and when to start and end that wait, is in
+[When the turn ends while a task is held](waiting-signal.md#when-the-turn-ends-while-a-task-is-held).
+
 `PostToolUse` is left out on purpose. A tool call that needed no permission runs
 and reports while the same agent's prompt is still open, so it would end the
 wait too early. Telling the two apart needs the tool input, which this path must

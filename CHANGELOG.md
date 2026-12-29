@@ -23,11 +23,13 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
-## [Unreleased]
+## [1.104.0] - 2026-12-29
+
+**Restart running sessions after you update.** A session that started before the update keeps the hooks it loaded, so it does not send the new signal.
 
 ### Added
 
-- **The board shows "Waiting for you" when the agent ends its turn while it holds a task** (W3405), for example after a question in plain text. The signal starts 15 seconds after the turn ends. It is not sent while something the agent started still runs, while a scheduled prompt will start it again, or when the Stop gate sent it back to work. It ends when you write, when the agent goes on, when you interrupt it, or when the session ends. The text of the turn is never read, sent or stored. `docs/porting-live-reporting.md` section 27 has the rules for the other plugins.
+- **The board shows "Waiting for you" when the agent ends its turn while it holds a task** (W3404, W3405), for example after a question in plain text. The signal starts 15 seconds after the turn ends. It is not sent while something the agent started still runs, while a scheduled prompt will start it again, or when the Stop gate sent it back to work. It ends when you write, when the agent goes on, when you interrupt it, or when the session ends. The text of the turn is never read, sent or stored. `docs/porting-live-reporting.md` section 27 has the rules for the other plugins.
 
 ## [1.103.0] - 2026-12-28
 
